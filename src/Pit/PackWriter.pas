@@ -1,0 +1,999 @@
+unit Pit.PackWriter;
+
+// Writes packs with deltas and their indexes, and makes the index of a pack that has none
+// (gitformat-pack).
+
+interface
+
+uses
+  Pit.Base,
+  Pit.Objects,
+  Pit.Oid,
+  Pit.Pack,
+  System.Generics.Collections,
+  System.SysUtils;
+
+type
+  // An object to pack. Objects with similar hints are tried as bases for each other.
+  TPackItem = record
+    Id: TOid;
+    // The path of a file or directory, for the hint
+    Name: string;
+  end;
+
+  TIndexItem = record
+    Id: TOid;
+    Offset: Integer;
+    Crc: Cardinal;
+  end;
+
+  TPackResult = record
+    Pack: TBytes;
+    Index: TBytes;
+    // The checksum at the end of the pack, which is its name
+    Name: string;
+    Count: Integer;
+    Deltas: Integer;
+  end;
+
+  TPackSettings = record
+    // How many objects are tried as the base of one
+    Window: Integer;
+    Depth: Integer;
+    // Take over what existing packs have
+    Reuse: Boolean;
+    // Bases that the receiver has but that are not in the pack are allowed
+    Thin: Boolean;
+    class function Default: TPackSettings; static;
+  end;
+
+function WritePack(
+  const Objects: TObjectStore;
+  const Items: TArray<TPackItem>;
+  const Settings: TPackSettings
+): TPackResult;
+
+// Reads a pack from the start to the end, checks it, and makes its index. Bases that are missing
+// in a thin pack are taken from Objects and added to the pack.
+function IndexPack(const Objects: TObjectStore; const Contents: TBytes): TPackResult;
+
+// Saves both files to the directory of the packs. Returns the path without the extension.
+function SavePack(const Objects: TObjectStore; const Pack: TPackResult): string;
+
+// The objects that can be reached from Tips but not from Hidden. Tips can be of any kind.
+function CollectObjects(const Objects: TObjectStore; const Tips, Hidden: TArray<TOid>): TArray<
+  TPackItem
+>;
+
+// The operations that make Target from Base, or an empty array when they take more than Limit
+function MakeDelta(const Base, Target: TBytes; Limit: Integer): TBytes;
+
+function Crc32(const Data: TBytes; Offset, Count: Integer): Cardinal;
+
+implementation
+
+uses
+  Pit.Files,
+  Pit.History,
+  Pit.Zlib,
+  System.Classes,
+  System.Generics.Defaults,
+  System.Hash,
+  System.Math,
+  System.ZLib;
+
+var
+  CrcTable: TArray<Cardinal>;
+
+class function TPackSettings.Default: TPackSettings;
+begin
+  Result := System.Default(TPackSettings);
+  Result.Window := 6;
+  Result.Depth := 50;
+  Result.Reuse := True;
+end;
+
+function Crc32(const Data: TBytes; Offset, Count: Integer): Cardinal;
+const
+  // From here on the stream is faster than the table
+  LargeSize = 400;
+begin
+  if Count >= LargeSize then
+  begin
+    // The library has no function for it, but writes it at the end of gzip data (F-18)
+    var Target := TMemoryStream.Create;
+    var Stream := TZCompressionStream.Create(TZCompressionLevel.zcNone, Target, 31);
+    Stream.WriteBuffer(Data, Offset, Count);
+    Stream.Close;
+    var Zipped := Target.ToBytes;
+    var At := Length(Zipped) - 8;
+    Exit(
+      Cardinal(Zipped[At]) or Cardinal(Zipped[At + 1]) shl 8 or Cardinal(Zipped[At + 2]) shl 16 or
+          Cardinal(Zipped[At + 3]) shl 24
+    );
+  end;
+  var Table := CrcTable;
+  if Table = nil then
+  begin
+    SetLength(Table, 256);
+    for var I := 0 to 255 do
+    begin
+      var Value := Cardinal(I);
+      for var Bit := 1 to 8 do
+        if Odd(Value) then
+          Value := Value shr 1 xor $EDB88320
+        else
+          Value := Value shr 1;
+      Table[I] := Value;
+    end;
+    CrcTable := Table;
+  end;
+  Result := $FFFFFFFF;
+  for var I := Offset to Offset + Count - 1 do
+    Result := Table[(Result xor Data[I]) and $FF] xor (Result shr 8);
+  Result := Result xor $FFFFFFFF;
+end;
+
+{ Deltas }
+
+type
+  // Collects the operations of a delta
+  TDeltaBuilder = record
+    Target: TByteBuilder;
+    Limit: Integer;
+    procedure AddSize(Value: Integer);
+    procedure AddCopy(Offset, Count: Integer);
+    procedure AddLiteral(const Data: TBytes; Start, Stop: Integer);
+    function IsFull: Boolean;
+  end;
+
+procedure TDeltaBuilder.AddSize(Value: Integer);
+begin
+  while Value >= $80 do
+  begin
+    Target.AddByte(Value and $7F or $80);
+    Value := Value shr 7;
+  end;
+  Target.AddByte(Value);
+end;
+
+procedure TDeltaBuilder.AddCopy(Offset, Count: Integer);
+begin
+  while Count > 0 do
+  begin
+    var Size := Min(Count, $10000);
+    var Bytes: TArray<Integer>;
+    SetLength(Bytes, 6);
+    var Used := 0;
+    var Op := $80;
+    for var I := 0 to 3 do
+    begin
+      var Part := Offset shr (8 * I) and $FF;
+      if Part <> 0 then
+      begin
+        Op := Op or 1 shl I;
+        Bytes[Used] := Part;
+        Inc(Used);
+      end;
+    end;
+    // No size at all means 65536
+    if Size <> $10000 then
+      for var I := 0 to 1 do
+      begin
+        var Part := Size shr (8 * I) and $FF;
+        if Part <> 0 then
+        begin
+          Op := Op or $10 shl I;
+          Bytes[Used] := Part;
+          Inc(Used);
+        end;
+      end;
+    Target.AddByte(Op);
+    for var I := 0 to Used - 1 do
+      Target.AddByte(Bytes[I]);
+    Inc(Offset, Size);
+    Dec(Count, Size);
+  end;
+end;
+
+procedure TDeltaBuilder.AddLiteral(const Data: TBytes; Start, Stop: Integer);
+begin
+  while Start < Stop do
+  begin
+    var Size := Min(Stop - Start, 127);
+    Target.AddByte(Size);
+    Target.Add(Data, Start, Size);
+    Inc(Start, Size);
+  end;
+end;
+
+function TDeltaBuilder.IsFull: Boolean;
+begin
+  Result := Target.Size > Limit;
+end;
+
+const
+  BlockSize = 16;
+  HashPrime = 16777619;
+  HashMask = $FFFFFFFF;
+
+function PowerOfPrime: Int64;
+begin
+  // The factor of the byte that leaves the window
+  Result := 1;
+  for var I := 1 to BlockSize - 1 do
+    Result := Result * HashPrime and HashMask;
+end;
+
+function MakeDelta(const Base, Target: TBytes; Limit: Integer): TBytes;
+begin
+  var BaseSize := Length(Base);
+  var TargetSize := Length(Target);
+  var Shorter := Min(BaseSize, TargetSize);
+  // Versions of a file mostly share the start and the end. Only what is between is searched.
+  var Head := 0;
+  while (Head < Shorter) and (Base[Head] = Target[Head]) do
+    Inc(Head);
+  var Tail := 0;
+  while (Tail < Shorter - Head) and
+      (Base[BaseSize - 1 - Tail] = Target[TargetSize - 1 - Tail]) do
+    Inc(Tail);
+  if Head < 8 then
+    Head := 0;
+  if Tail < 8 then
+    Tail := 0;
+
+  var Delta := Default(TDeltaBuilder);
+  Delta.Target := TByteBuilder.Create;
+  Delta.Limit := Limit;
+  Delta.AddSize(BaseSize);
+  Delta.AddSize(TargetSize);
+  if Head > 0 then
+    Delta.AddCopy(0, Head);
+  var Stop := TargetSize - Tail;
+  var Middle := Stop - Head;
+  if (Middle < 2 * BlockSize) or (BaseSize < BlockSize) then
+    Delta.AddLiteral(Target, Head, Stop)
+  else
+  begin
+    // The blocks of the base by a rolling hash
+    var Blocks := TDictionary<Int64, Integer>.Create;
+    try
+      var At := 0;
+      while At + BlockSize <= BaseSize do
+      begin
+        var Hash: Int64 := 0;
+        for var I := At to At + BlockSize - 1 do
+          Hash := (Hash * HashPrime + Base[I]) and HashMask;
+        Blocks.TryAdd(Hash, At);
+        Inc(At, BlockSize);
+      end;
+      var Power := PowerOfPrime;
+      var Literal := Head;
+      var Pos := Head;
+      var Hash: Int64 := 0;
+      var IsReady := False;
+      while Pos + BlockSize <= Stop do
+      begin
+        if not IsReady then
+        begin
+          Hash := 0;
+          for var I := Pos to Pos + BlockSize - 1 do
+            Hash := (Hash * HashPrime + Target[I]) and HashMask;
+          IsReady := True;
+        end;
+        var Found: Integer;
+        if Blocks.TryGetValue(Hash, Found) then
+        begin
+          var Size := 0;
+          while (Found + Size < BaseSize) and (Pos + Size < Stop) and
+              (Base[Found + Size] = Target[Pos + Size]) do
+            Inc(Size);
+          if Size >= BlockSize then
+          begin
+            // The match may start earlier
+            while (Found > 0) and (Pos > Literal) and (Base[Found - 1] = Target[Pos - 1]) do
+            begin
+              Dec(Found);
+              Dec(Pos);
+              Inc(Size);
+            end;
+            Delta.AddLiteral(Target, Literal, Pos);
+            Delta.AddCopy(Found, Size);
+            Inc(Pos, Size);
+            Literal := Pos;
+            IsReady := False;
+            if Delta.IsFull then
+              Exit([]);
+            Continue;
+          end;
+        end;
+        if Pos - Literal > Limit then
+          Exit([]);
+        if Pos + BlockSize < Stop then
+          Hash := (((Hash - Int64(Target[Pos]) * Power and HashMask) and HashMask) * HashPrime +
+              Target[Pos + BlockSize]) and HashMask;
+        Inc(Pos);
+      end;
+      Delta.AddLiteral(Target, Literal, Stop);
+    finally
+      Blocks.Free;
+    end;
+  end;
+  if Tail > 0 then
+    Delta.AddCopy(BaseSize - Tail, Tail);
+  if Delta.IsFull then
+    Exit([]);
+  Result := Delta.Target.ToBytes;
+end;
+
+{ Writing }
+
+procedure AddHeader(const Target: TByteBuilder; Code: Integer; Size: Integer);
+begin
+  var First := Code shl 4 or Size and 15;
+  Size := Size shr 4;
+  while Size > 0 do
+  begin
+    Target.AddByte(First or $80);
+    First := Size and $7F;
+    Size := Size shr 7;
+  end;
+  Target.AddByte(First);
+end;
+
+procedure AddDistance(const Target: TByteBuilder; Distance: Integer);
+begin
+  var Bytes: TArray<Integer>;
+  SetLength(Bytes, 10);
+  var Used := 1;
+  Bytes[0] := Distance and $7F;
+  Distance := Distance shr 7;
+  while Distance > 0 do
+  begin
+    Dec(Distance);
+    Bytes[Used] := Distance and $7F or $80;
+    Inc(Used);
+    Distance := Distance shr 7;
+  end;
+  for var I := Used - 1 downto 0 do
+    Target.AddByte(Bytes[I]);
+end;
+
+function Sha1(const Data: TBytes): TBytes;
+begin
+  var Hash := THashSHA1.Create;
+  Hash.Update(Data);
+  Result := Hash.HashAsBytes;
+end;
+
+function BuildIndex(const Items: TArray<TIndexItem>; const PackHash: TBytes): TBytes;
+begin
+  var Sorted := Copy(Items, 0, Length(Items));
+  TArray.Sort<TIndexItem>(
+    Sorted,
+    TComparer<TIndexItem>.Construct(
+      function(const X, Y: TIndexItem): Integer
+      begin
+        Result := X.Id.CompareTo(Y.Id);
+      end
+    )
+  );
+  var Target := TByteBuilder.Create;
+  Target.AddBE32($FF744F63);
+  Target.AddBE32(2);
+  var At := 0;
+  for var First := 0 to 255 do
+  begin
+    while (At < Length(Sorted)) and (Integer(Sorted[At].Id.A shr 56) <= First) do
+      Inc(At);
+    Target.AddBE32(At);
+  end;
+  for var Item in Sorted do
+    Item.Id.AppendTo(Target);
+  for var Item in Sorted do
+    Target.AddBE32(Int64(Item.Crc));
+  // Offsets are below 2 GiB (DECISIONS.md D-08), so the table of 64-bit offsets stays empty
+  for var Item in Sorted do
+    Target.AddBE32(Item.Offset);
+  Target.Add(PackHash);
+  Target.Add(Sha1(Target.ToBytes));
+  Result := Target.ToBytes;
+end;
+
+type
+  // What is known about an object while packs are written
+  TPackEntryPlan = class(TRefObject)
+  public
+    Id: TOid;
+    Kind: TObjectKind;
+    Name: string;
+    Size: Integer;
+    // Taken over from an existing pack
+    Source: TPack;
+    SourceEntry: TPackEntry;
+    SourceEnd: Integer;
+    // A delta to another object
+    Base: TPackEntryPlan;
+    Delta: TBytes;
+    Depth: Integer;
+    // 0 until it is written
+    Offset: Integer;
+  end;
+
+  TPackBuilder = class(TRefObject)
+  private
+    FObjects: TObjectStore;
+    FSettings: TPackSettings;
+    FPlans: TDictionary<TOid, TPackEntryPlan>;
+    // The offsets of the entries of an existing pack in order
+    FEnds: TDictionary<string, TArray<Integer>>;
+    FTarget: TByteBuilder;
+    FItems: TVec<TIndexItem>;
+    FDeltas: Integer;
+    function EndOf(const Pack: TPack; Offset: Integer): Integer;
+    procedure PlanReuse(const Plan: TPackEntryPlan);
+    procedure FindDeltas(const Plans: TArray<TPackEntryPlan>);
+    procedure WriteEntry(const Plan: TPackEntryPlan);
+  public
+    constructor Create(const AObjects: TObjectStore; const ASettings: TPackSettings);
+    destructor Destroy; override;
+    function Run(const Items: TArray<TPackItem>): TPackResult;
+  end;
+
+constructor TPackBuilder.Create(const AObjects: TObjectStore; const ASettings: TPackSettings);
+begin
+  inherited Create;
+  FObjects := AObjects;
+  FSettings := ASettings;
+  FPlans := TDictionary<TOid, TPackEntryPlan>.Create;
+  FEnds := TDictionary<string, TArray<Integer>>.Create;
+  FTarget := TByteBuilder.Create;
+  FItems := TVec<TIndexItem>.Create;
+end;
+
+destructor TPackBuilder.Destroy;
+begin
+  FPlans.Free;
+  FEnds.Free;
+  inherited Destroy;
+end;
+
+// Where the entry at the offset ends: at the next one
+function TPackBuilder.EndOf(const Pack: TPack; Offset: Integer): Integer;
+begin
+  var Offsets: TArray<Integer>;
+  if not FEnds.TryGetValue(Pack.Path, Offsets) then
+  begin
+    SetLength(Offsets, Pack.Count + 1);
+    for var I := 0 to Pack.Count - 1 do
+      Offsets[I] := Pack.OffsetAt(I);
+    Offsets[Pack.Count] := Integer(Pack.Stream.Size) - 20;
+    TArray.Sort<Integer>(Offsets);
+    FEnds.Add(Pack.Path, Offsets);
+  end;
+  var At: Integer;
+  if not TArray.BinarySearch<Integer>(Offsets, Offset, At) then
+    raise EPit.Create('corrupt pack index');
+  Result := Offsets[At + 1];
+end;
+
+procedure TPackBuilder.PlanReuse(const Plan: TPackEntryPlan);
+begin
+  for var Pack in FObjects.Packs do
+  begin
+    var Position := Pack.Find(Plan.Id);
+    if Position < 0 then
+      Continue;
+    var Offset := Pack.OffsetAt(Position);
+    Plan.SourceEntry := Pack.ReadEntry(Offset);
+    Plan.SourceEnd := EndOf(Pack, Offset);
+    Plan.Source := Pack;
+    Exit;
+  end;
+end;
+
+procedure TPackBuilder.FindDeltas(const Plans: TArray<TPackEntryPlan>);
+const
+  // Larger objects are stored as they are
+  MaxDeltaSize = 16 * 1024 * 1024;
+begin
+  // Similar objects next to each other: by kind, then by the name, then the largest first,
+  // because removing takes less than adding
+  var Sorted := Copy(Plans, 0, Length(Plans));
+  TArray.Sort<TPackEntryPlan>(
+    Sorted,
+    TComparer<TPackEntryPlan>.Construct(
+      function(const X, Y: TPackEntryPlan): Integer
+      begin
+        if X.Kind <> Y.Kind then
+          Result := Ord(X.Kind) - Ord(Y.Kind)
+        else if X.Name <> Y.Name then
+        begin
+          Result := 1;
+          if X.Name < Y.Name then
+            Result := -1;
+        end
+        else
+          Result := Y.Size - X.Size;
+      end
+    )
+  );
+  // The last objects with their contents
+  var Window: TArray<TPackEntryPlan>;
+  SetLength(Window, FSettings.Window);
+  var Contents: TArray<TBytes>;
+  SetLength(Contents, FSettings.Window);
+  var Next := 0;
+  for var Plan in Sorted do
+  begin
+    if (Plan.Size < 50) or (Plan.Size > MaxDeltaSize) then
+      Continue;
+    var Data := FObjects.Read(Plan.Id).Data;
+    if Plan.Source = nil then
+    begin
+      var Limit := Plan.Size div 2 - 20;
+      for var I := 1 to FSettings.Window do
+      begin
+        // The nearest one first
+        var At := (Next - I + 2 * FSettings.Window) mod FSettings.Window;
+        var Base := Window[At];
+        if (Base = nil) or (Base.Kind <> Plan.Kind) then
+          Break;
+        if (Base.Depth >= FSettings.Depth) or (Limit < 8) or (Base.Size < Plan.Size div 32) then
+          Continue;
+        var Delta := MakeDelta(Contents[At], Data, Limit);
+        if Length(Delta) = 0 then
+          Continue;
+        Plan.Base := Base;
+        Plan.Delta := Delta;
+        Plan.Depth := Base.Depth + 1;
+        Limit := Length(Delta) - 1;
+        // Good enough
+        if Length(Delta) < Plan.Size div 16 + 32 then
+          Break;
+      end;
+    end;
+    Window[Next] := Plan;
+    Contents[Next] := Data;
+    Next := (Next + 1) mod FSettings.Window;
+  end;
+end;
+
+procedure TPackBuilder.WriteEntry(const Plan: TPackEntryPlan);
+begin
+  if Plan.Offset > 0 then
+    Exit;
+  // A base comes before its deltas
+  var Chain := TVec<TPackEntryPlan>.Create;
+  var Current := Plan;
+  while (Current <> nil) and (Current.Offset = 0) do
+  begin
+    Chain.Add(Current);
+    Current := Current.Base;
+  end;
+  for var I := Chain.Count - 1 downto 0 do
+  begin
+    Current := Chain[I];
+    Current.Offset := FTarget.Size;
+    var Entry := TByteBuilder.Create;
+    if Current.Base <> nil then
+    begin
+      Inc(FDeltas);
+      if Current.Source <> nil then
+        AddHeader(Entry, 6, Current.SourceEntry.Size)
+      else
+        AddHeader(Entry, 6, Length(Current.Delta));
+      AddDistance(Entry, Current.Offset - Current.Base.Offset);
+    end
+    else
+      AddHeader(Entry, Ord(Current.Kind), Current.Size);
+    if Current.Source <> nil then
+    begin
+      var Source := Current.Source.Stream;
+      Source.Position := Current.SourceEntry.DataOffset;
+      var Stored: TBytes;
+      SetLength(Stored, Current.SourceEnd - Current.SourceEntry.DataOffset);
+      Source.ReadBuffer(Stored, Length(Stored));
+      Entry.Add(Stored);
+    end
+    else if Current.Base <> nil then
+      Entry.Add(Deflate(Current.Delta))
+    else
+      Entry.Add(Deflate(FObjects.Read(Current.Id).Data));
+    Current.Delta := nil;
+    var Bytes := Entry.ToBytes;
+    var Item := Default(TIndexItem);
+    Item.Id := Current.Id;
+    Item.Offset := Current.Offset;
+    Item.Crc := Crc32(Bytes, 0, Length(Bytes));
+    FItems.Add(Item);
+    FTarget.Add(Bytes);
+  end;
+end;
+
+function TPackBuilder.Run(const Items: TArray<TPackItem>): TPackResult;
+begin
+  var Plans := TVec<TPackEntryPlan>.Create;
+  for var Item in Items do
+  begin
+    if FPlans.ContainsKey(Item.Id) then
+      Continue;
+    var Plan := TPackEntryPlan.Create;
+    Plan.Id := Item.Id;
+    Plan.Name := NameOf(Item.Name);
+    FPlans.Add(Item.Id, Plan);
+    Plans.Add(Plan);
+  end;
+  for var Plan in Plans.ToArray do
+  begin
+    if FSettings.Reuse then
+      PlanReuse(Plan);
+    if (Plan.Source <> nil) and (Plan.SourceEntry.EntryKind = TPackEntryKind.Whole) then
+    begin
+      Plan.Kind := Plan.SourceEntry.Kind;
+      Plan.Size := Plan.SourceEntry.Size;
+    end
+    else if not FObjects.TryHead(Plan.Id, Plan.Kind, Plan.Size) then
+      raise EPit.CreateFmt('unable to read %s', [Plan.Id.ToHex]);
+  end;
+  // An old delta can be kept when its base is packed too
+  for var Plan in Plans.ToArray do
+    if (Plan.Source <> nil) and (Plan.SourceEntry.EntryKind <> TPackEntryKind.Whole) then
+    begin
+      var BaseId := Plan.SourceEntry.BaseId;
+      if Plan.SourceEntry.EntryKind = TPackEntryKind.OffsetDelta then
+        BaseId := Plan.Source.IdAtOffset(Plan.SourceEntry.BaseOffset);
+      var Base: TPackEntryPlan;
+      if FPlans.TryGetValue(BaseId, Base) and (Base.Source = Plan.Source) then
+        Plan.Base := Base
+      else
+        Plan.Source := nil;
+    end;
+  // The depth of what was taken over, for deltas on top of it
+  for var Plan in Plans.ToArray do
+  begin
+    var Depth := 0;
+    var Current := Plan.Base;
+    while Current <> nil do
+    begin
+      Inc(Depth);
+      Current := Current.Base;
+    end;
+    Plan.Depth := Depth;
+  end;
+  var NeedsDeltas := False;
+  for var Plan in Plans.ToArray do
+    if Plan.Source = nil then
+      NeedsDeltas := True;
+  if NeedsDeltas and (FSettings.Window > 0) then
+    FindDeltas(Plans.ToArray);
+
+  FTarget.AddText('PACK');
+  FTarget.AddBE32(2);
+  FTarget.AddBE32(Plans.Count);
+  for var Plan in Plans.ToArray do
+    WriteEntry(Plan);
+  var Hash := Sha1(FTarget.ToBytes);
+  FTarget.Add(Hash);
+  Result := Default(TPackResult);
+  Result.Pack := FTarget.ToBytes;
+  Result.Index := BuildIndex(FItems.ToArray, Hash);
+  Result.Name := BytesToHex(Hash);
+  Result.Count := Plans.Count;
+  Result.Deltas := FDeltas;
+end;
+
+function WritePack(
+  const Objects: TObjectStore;
+  const Items: TArray<TPackItem>;
+  const Settings: TPackSettings
+): TPackResult;
+begin
+  Result := TPackBuilder.Create(Objects, Settings).Run(Items);
+end;
+
+{ Indexing }
+
+type
+  // Finds bases among the objects of the pack that are known already, and then in the repository
+  TIndexSource = class(TBaseSource)
+  public
+    Objects: TObjectStore;
+    [weak]
+    Pack: TPack;
+    Offsets: TDictionary<TOid, Integer>;
+    // Bases that are not in the pack
+    Borrowed: TDictionary<TOid, TRawObject>;
+    constructor Create(const AObjects: TObjectStore);
+    destructor Destroy; override;
+    function Has(const Id: TOid): Boolean;
+    function ReadBase(const Id: TOid): TRawObject; override;
+  end;
+
+constructor TIndexSource.Create(const AObjects: TObjectStore);
+begin
+  inherited Create;
+  Objects := AObjects;
+  Offsets := TDictionary<TOid, Integer>.Create;
+  Borrowed := TDictionary<TOid, TRawObject>.Create;
+end;
+
+destructor TIndexSource.Destroy;
+begin
+  Offsets.Free;
+  Borrowed.Free;
+  inherited Destroy;
+end;
+
+function TIndexSource.Has(const Id: TOid): Boolean;
+begin
+  if Offsets.ContainsKey(Id) or Borrowed.ContainsKey(Id) then
+    Exit(True);
+  Result := (Objects <> nil) and Objects.Exists(Id);
+end;
+
+function TIndexSource.ReadBase(const Id: TOid): TRawObject;
+begin
+  var Offset: Integer;
+  if Offsets.TryGetValue(Id, Offset) then
+    Exit(Pack.ReadAt(Offset));
+  if Borrowed.TryGetValue(Id, Result) then
+    Exit;
+  Result := Objects.Read(Id);
+  Borrowed.Add(Id, Result);
+end;
+
+function IndexPack(const Objects: TObjectStore; const Contents: TBytes): TPackResult;
+begin
+  if (Length(Contents) < 32) or (TextOf(Contents, 0, 4) <> 'PACK') then
+    raise EPit.Create('pack signature mismatch');
+  var Version := BE32(Contents, 4);
+  if (Version <> 2) and (Version <> 3) then
+    raise EPit.CreateFmt('pack version %d unsupported', [Version]);
+  var Count := Integer(BE32(Contents, 8));
+  var Body := Length(Contents) - 20;
+  var Hash := THashSHA1.Create;
+  Hash.Update(Contents, Body);
+  var PackHash := Hash.HashAsBytes;
+  if TOid.FromBytes(PackHash, 0) <> TOid.FromBytes(Contents, Body) then
+    raise EPit.Create('pack is corrupted (SHA1 mismatch)');
+
+  var Source := TIndexSource.Create(Objects);
+  var Pack := TPack.CreateFromBytes(Contents, Source);
+  Source.Pack := Pack;
+  var Entries: TArray<TPackEntry>;
+  SetLength(Entries, Count);
+  var Items: TArray<TIndexItem>;
+  SetLength(Items, Count);
+  var Names := TDictionary<Integer, TOid>.Create;
+  try
+    // One pass for the borders of the entries and the objects that are stored whole
+    var At := 12;
+    var Waiting := TVec<Integer>.Create;
+    for var I := 0 to Count - 1 do
+    begin
+      Entries[I] := Pack.ReadEntry(At);
+      var Data := Pack.ReadStored(Entries[I]);
+      var Stop := Integer(Pack.Stream.Position);
+      if Stop > Body then
+        raise EPit.Create('pack is too short');
+      Items[I].Offset := At;
+      Items[I].Crc := Crc32(Contents, At, Stop - At);
+      At := Stop;
+      if Entries[I].EntryKind = TPackEntryKind.Whole then
+      begin
+        Items[I].Id := HashObject(Entries[I].Kind, Data);
+        Names.Add(Items[I].Offset, Items[I].Id);
+        Source.Offsets.AddOrSetValue(Items[I].Id, Items[I].Offset);
+      end
+      else
+        Waiting.Add(I);
+    end;
+    if At <> Body then
+      raise EPit.Create('pack has junk at the end');
+    // Then deltas whose base is known, until none is left
+    while Waiting.Count > 0 do
+    begin
+      var Left := TVec<Integer>.Create;
+      for var I in Waiting.ToArray do
+      begin
+        var IsReady := False;
+        if Entries[I].EntryKind = TPackEntryKind.OffsetDelta then
+          IsReady := Names.ContainsKey(Entries[I].BaseOffset)
+        else
+          IsReady := Source.Has(Entries[I].BaseId);
+        if not IsReady then
+        begin
+          Left.Add(I);
+          Continue;
+        end;
+        var Item := Pack.ReadAt(Entries[I].Offset);
+        Items[I].Id := HashObject(Item.Kind, Item.Data);
+        Names.Add(Items[I].Offset, Items[I].Id);
+        Source.Offsets.AddOrSetValue(Items[I].Id, Items[I].Offset);
+      end;
+      if Left.Count = Waiting.Count then
+        raise EPit.CreateFmt('pack has %d unresolved deltas', [Left.Count]);
+      Waiting := Left;
+    end;
+  finally
+    Names.Free;
+  end;
+
+  Result := Default(TPackResult);
+  Result.Pack := Contents;
+  var Missing := TVec<TOid>.Create;
+  for var Id in Source.Borrowed.Keys do
+    if not Source.Offsets.ContainsKey(Id) then
+      Missing.Add(Id);
+  if Missing.Count > 0 then
+  begin
+    // Makes a thin pack complete
+    var Target := TByteBuilder.Create;
+    Target.AddText('PACK');
+    Target.AddBE32(2);
+    Target.AddBE32(Count + Missing.Count);
+    Target.Add(Contents, 12, Body - 12);
+    for var Id in Missing.ToArray do
+    begin
+      var Item := Source.Borrowed[Id];
+      var Entry := TByteBuilder.Create;
+      AddHeader(Entry, Ord(Item.Kind), Length(Item.Data));
+      Entry.Add(Deflate(Item.Data));
+      var Bytes := Entry.ToBytes;
+      var Extra := Default(TIndexItem);
+      Extra.Id := Id;
+      Extra.Offset := Target.Size;
+      Extra.Crc := Crc32(Bytes, 0, Length(Bytes));
+      Items := Items + [Extra];
+      Target.Add(Bytes);
+    end;
+    PackHash := Sha1(Target.ToBytes);
+    Target.Add(PackHash);
+    Result.Pack := Target.ToBytes;
+  end;
+  Result.Index := BuildIndex(Items, PackHash);
+  Result.Name := BytesToHex(PackHash);
+  Result.Count := Length(Items);
+end;
+
+function SavePack(const Objects: TObjectStore; const Pack: TPackResult): string;
+begin
+  Result := Objects.Directory + '/pack/pack-' + Pack.Name;
+  MakeDirectories(ParentOf(Result));
+  if not IsFile(Result + '.idx') then
+  begin
+    // The index last: git looks for it first
+    WriteFile(Result + '.pack', Pack.Pack);
+    WriteFile(Result + '.idx', Pack.Index);
+    TFileSystem.Host.SetReadOnly(Result + '.pack', True);
+    TFileSystem.Host.SetReadOnly(Result + '.idx', True);
+  end;
+  Objects.Reload;
+end;
+
+{ Collecting }
+
+function CollectObjects(const Objects: TObjectStore; const Tips, Hidden: TArray<TOid>): TArray<
+  TPackItem
+>;
+begin
+  var Seen := THashSet<TOid>.Create;
+  var Found := TVec<TPackItem>.Create;
+  var Blobs := TVec<TPackItem>.Create;
+  var Trees := TVec<TPackItem>.Create;
+  try
+    var Add: TProc<TVec<TPackItem>, TOid, string> :=
+        procedure(List: TVec<TPackItem>; Id: TOid; Name: string)
+        begin
+          var Item := Default(TPackItem);
+          Item.Id := Id;
+          Item.Name := Name;
+          List.Add(Item);
+        end;
+    var AddTree: TProc<TOid, string, Boolean> := nil;
+    var Pending := TVec<TPackItem>.Create;
+    AddTree :=
+        procedure(Top: TOid; Name: string; IsHidden: Boolean)
+        begin
+          if not Seen.Add(Top) then
+            Exit;
+          Add(Pending, Top, Name);
+          while Pending.Count > 0 do
+          begin
+            var Current := Pending.Pop;
+            if not IsHidden then
+              Trees.Add(Current);
+            for var Entry in Objects.ReadTree(Current.Id) do
+            begin
+              if (Entry.Mode = ModeSubmodule) or not Seen.Add(Entry.Id) then
+                Continue;
+              if Entry.IsTree then
+                Add(Pending, Entry.Id, Entry.Name)
+              else if not IsHidden then
+                Add(Blobs, Entry.Id, Entry.Name);
+            end;
+          end;
+        end;
+
+    // Sorts the tips by kind
+    var Commits: TArray<TOid> := [];
+    var HiddenCommits: TArray<TOid> := [];
+    var Visit: TProc<TOid, Boolean> :=
+        procedure(Id: TOid; IsHidden: Boolean)
+        begin
+          var Current := Id;
+          while True do
+          begin
+            var Kind: TObjectKind;
+            var Size: Integer;
+            if not Objects.TryHead(Current, Kind, Size) then
+              // The other side may name objects that are not here
+              if IsHidden then
+                Exit
+              else
+                raise EPit.CreateFmt('bad object %s', [Current.ToHex]);
+            case Kind of
+              TObjectKind.Commit:
+              begin
+                if IsHidden then
+                  HiddenCommits := HiddenCommits + [Current]
+                else
+                  Commits := Commits + [Current];
+                Exit;
+              end;
+              TObjectKind.Tag:
+              begin
+                if Seen.Add(Current) and not IsHidden then
+                  Add(Found, Current, '');
+                Current := Objects.ReadTag(Current).Target;
+              end;
+              TObjectKind.Tree:
+              begin
+                AddTree(Current, '', IsHidden);
+                Exit;
+              end;
+            else
+              if Seen.Add(Current) and not IsHidden then
+                Add(Blobs, Current, '');
+              Exit;
+            end;
+          end;
+        end;
+    for var Id in Hidden do
+      Visit(Id, True);
+    for var Id in Tips do
+      Visit(Id, False);
+
+    var Wanted := WalkCommits(Objects, Commits, HiddenCommits, Default(TWalkOptions));
+    // The files of the commits just below the wanted ones are there already
+    if Length(HiddenCommits) > 0 then
+    begin
+      var New := THashSet<TOid>.Create;
+      try
+        for var Commit in Wanted do
+          New.Add(Commit.Id);
+        for var Id in HiddenCommits do
+          AddTree(Objects.ReadCommit(Id).Tree, '', True);
+        for var Commit in Wanted do
+          for var Parent in Commit.Parents do
+            if not New.Contains(Parent) then
+              AddTree(Objects.ReadCommit(Parent).Tree, '', True);
+      finally
+        New.Free;
+      end;
+    end;
+    var Heads := TVec<TPackItem>.Create;
+    for var Commit in Wanted do
+    begin
+      Add(Heads, Commit.Id, '');
+      AddTree(Commit.Tree, '', False);
+    end;
+    Result := Heads.ToArray + Found.ToArray + Trees.ToArray + Blobs.ToArray;
+  finally
+    Seen.Free;
+  end;
+end;
+
+end.

@@ -49,6 +49,8 @@ function CurrentOperation(const Repo: TRepo): TOperation;
 function ConflictCode(const Index: TIndex; const Path: string): string;
 // How the branch stands to its upstream, with line breaks, or an empty string
 function TrackingText(const Repo: TRepo; const Branch: string): string;
+// `HEAD detached at NAME`, or an empty string when the log does not say where
+function DetachedText(const Repo: TRepo): string;
 
 implementation
 
@@ -191,6 +193,35 @@ begin
     Emit(Text + NewLine);
 end;
 
+function DetachedText(const Repo: TRepo): string;
+begin
+  // As the last switch said
+  var Head := Repo.HeadCommit;
+  var Entries := Repo.Refs.ReadLog('HEAD');
+  for var I := High(Entries) downto 0 do
+  begin
+    if not Entries[I].Message.StartsWith('checkout: moving from ') then
+      Continue;
+    var Text := Entries[I].Message;
+    var Target := Text.Substring(Text.LastIndexOf(' to ') + 4);
+    var Name := Repo.Objects.Abbreviate(Entries[I].NewId);
+    // The reference that was given, as long as it has not moved
+    var Full := FullRefName(Repo, Target);
+    var Id: TOid;
+    if Full.StartsWith('refs/') and Repo.Refs.TryRead(Full, Id) and
+        Repo.Objects.TryPeel(Id, TObjectKind.Commit, Id) and (Id = Entries[I].NewId) then
+    begin
+      Name := Full;
+      if not Full.StartsWith('refs/heads/') then
+        Name := ShortRefName(Full);
+    end;
+    if Entries[I].NewId = Head then
+      Exit('HEAD detached at ' + Name);
+    Exit('HEAD detached from ' + Name);
+  end;
+  Result := '';
+end;
+
 procedure TStatus.Header(ForCommit: Boolean);
 begin
   var Branch := FRepo.Refs.HeadBranch;
@@ -202,32 +233,10 @@ begin
   end
   else if not IsRebasing then
   begin
-    // As the last switch said, when nothing has moved since then
-    var Head := FRepo.HeadCommit;
-    var Name := FRepo.Objects.Abbreviate(Head);
-    var Word := 'at';
-    var Entries := FRepo.Refs.ReadLog('HEAD');
-    for var I := High(Entries) downto 0 do
-      if Entries[I].Message.StartsWith('checkout: moving from ') then
-      begin
-        var Text := Entries[I].Message;
-        var Target := Text.Substring(Text.LastIndexOf(' to ') + 4);
-        Name := FRepo.Objects.Abbreviate(Entries[I].NewId);
-        // The reference that was given, as long as it has not moved
-        var Full := FullRefName(FRepo, Target);
-        var Id: TOid;
-        if Full.StartsWith('refs/') and FRepo.Refs.TryRead(Full, Id) and
-            FRepo.Objects.TryPeel(Id, TObjectKind.Commit, Id) and (Id = Entries[I].NewId) then
-        begin
-          Name := Full;
-          if not Full.StartsWith('refs/heads/') then
-            Name := ShortRefName(Full);
-        end;
-        if Entries[I].NewId <> Head then
-          Word := 'from';
-        Break;
-      end;
-    EmitLine('HEAD detached ' + Word + ' ' + Name);
+    var Text := DetachedText(FRepo);
+    if Text = '' then
+      Text := 'Not currently on any branch.';
+    EmitLine(Text);
   end;
   OperationLines;
   if FRepo.HeadCommit.IsZero then

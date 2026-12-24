@@ -18,6 +18,7 @@ uses
   Pit.Branches,
   Pit.Command,
   Pit.Files,
+  Pit.Maintenance,
   Pit.Merging,
   Pit.Output,
   Pit.Plumbing,
@@ -29,6 +30,7 @@ begin
   RegisterBasic;
   RegisterBranches;
   RegisterMerging;
+  RegisterMaintenance;
   RegisterPlumbing;
 end;
 

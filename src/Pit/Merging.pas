@@ -250,6 +250,15 @@ begin
       TIndex.Create(Repo.IndexPath, Repo.WorkTree)
     ) do
       Names := Names + ' ' + Change.Path;
+    // git puts the changes aside and brings them back, which leaves these traces
+    Repo.Refs.Update('HEAD', Head, 'merge ' + Settings.Name + ': updating HEAD');
+    for var Change in DiffTreeIndex(
+      Repo.Objects,
+      OldTree,
+      TIndex.Create(Repo.IndexPath, Repo.WorkTree)
+    ) do
+      if (Change.Status = 'D') and not StateOf(Repo.FullPath(Change.Path)).Exists then
+        RemoveEmptyDirectories(ParentOf(Repo.FullPath(Change.Path)), Repo.WorkTree);
     raise EPit.CreateError(
       'Your local changes to the following files would be overwritten by merge:'#10' ' + Names +
           #10'Merge with strategy ort failed.',
@@ -574,8 +583,11 @@ begin
     end
     else if not (Options.KeepRedundant or (Options.AllowEmpty and WasEmpty)) then
     begin
-      WriteText(Repo.GitPath('MERGE_MSG'), Message);
-      WriteText(Repo.GitPath(HeadName), Id.ToHex + NewLine);
+      if Options.Action = TPickAction.Pick then
+      begin
+        WriteText(Repo.GitPath('MERGE_MSG'), Message);
+        WriteText(Repo.GitPath(HeadName), Id.ToHex + NewLine);
+      end;
       Exit(TPickResult.Empty);
     end;
   end;
@@ -863,9 +875,11 @@ begin
     OldTree := Repo.Objects.ReadCommit(Commit.Parents[0]).Tree;
   for var Change in DiffTrees(Repo.Objects, OldTree, Commit.Tree) do
   begin
-    Hash.Update(
-      BytesOf(Change.Path + #0 + Change.OldMode.ToString + ' ' + Change.NewMode.ToString + #0)
-    );
+    // The mode only counts for files that are new or gone
+    var Modes := '';
+    if (Change.OldMode = 0) or (Change.NewMode = 0) then
+      Modes := Change.OldMode.ToString + ' ' + Change.NewMode.ToString;
+    Hash.Update(BytesOf(Change.Path + #0 + Modes + #0));
     if (Change.OldMode = ModeSubmodule) or (Change.NewMode = ModeSubmodule) then
     begin
       Hash.Update(BytesOf(Change.OldId.ToHex + Change.NewId.ToHex));
