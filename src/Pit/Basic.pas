@@ -605,12 +605,33 @@ begin
     // The first commit may not be empty either; an amended merge may
     if (Details.Tree = ParentTree) and (Length(Details.Parents) < 2) then
     begin
-      if Paths <> nil then
-        Index.Save
-      else if Args.Has('all') then
+      // The status tells about the index that would have been committed; the file then goes back to
+      // what it was
+      var Before: TBytes := [];
+      var HadIndex := IsFile(Repo.IndexPath);
+      var Changed := (Paths <> nil) or Args.Has('all');
+      if Changed then
+      begin
+        if HadIndex then
+          Before := ReadFile(Repo.IndexPath);
         Index.Save;
+      end;
+      var GoBack: TProc :=
+          procedure
+          begin
+            if not Changed then
+              Exit;
+            if HadIndex then
+            begin
+              var Lock := TLockFile.Create(Repo.IndexPath);
+              Lock.Commit(Before);
+            end
+            else
+              RemoveFile(Repo.IndexPath);
+          end;
       if Amend then
       begin
+        GoBack();
         if Repo.Refs.HeadBranch <> '' then
           EmitLine('On branch ' + ShortRefName(Repo.Refs.HeadBranch));
         EmitLine('No changes');
@@ -629,6 +650,7 @@ begin
           TUntrackedMode.Normal,
           False
         ).ShowLong(True);
+      GoBack();
       Exit(1);
     end;
   end;
@@ -758,8 +780,10 @@ begin
   var Target := 'HEAD';
   var Id: TOid;
   if Length(Names) > 0 then
-    if TryResolve(Repo, Names[0], Id) then
+    if TryResolve(Repo, Names[0], Id) or
+        (Names[0] = 'HEAD') and Args.HasDashes and Repo.HeadCommit.IsZero then
     begin
+      // Before the first commit HEAD stands for no files
       Target := Names[0];
       Names := Copy(Names, 1, Length(Names));
     end
@@ -1201,8 +1225,8 @@ end;
 const
   LogFlags = ShowFlags + 'n|max-count= skip= # oneline pretty=? format= abbrev-commit ' +
       'no-abbrev-commit reverse merges no-merges first-parent all branches tags date= decorate=? ' +
-      'no-decorate topo-order date-order count author= grep= since= until= parents no-walk ' +
-      'left-right follow not';
+      'no-decorate topo-order date-order count author= grep= since= until= parents ' +
+      'not';
 
 function FormatFrom(const Repo: TRepo; const Args: TArgs): TCommitFormat;
 begin

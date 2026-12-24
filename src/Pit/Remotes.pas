@@ -220,6 +220,12 @@ end;
 function DoFetch(const Repo: TRepo; const Directory: string; const Options: TFetchOptions): Integer;
 begin
   Result := 0;
+  var Tags := Options.Tags;
+  if Tags = '' then
+    case Repo.Config.Get('remote.' + Options.Remote + '.tagopt') of
+      '--no-tags': Tags := 'none';
+      '--tags': Tags := 'all';
+    end;
   var Url := RemoteUrl(Repo, Options.Remote, False);
   var Remote := OpenRemote(Url, Directory, Repo.Config);
   var Refs := Remote.ListRefs(False);
@@ -324,7 +330,7 @@ begin
   var Wanted: TArray<TOid> := [];
   for var Item in Sources.ToArray do
     Wanted := Wanted + [Item.Id];
-  if Options.Tags = 'all' then
+  if Tags = 'all' then
     for var Item in Refs do
       if Item.Name.StartsWith('refs/tags/') then
         Wanted := Wanted + [Item.Id];
@@ -334,17 +340,17 @@ begin
   var HasTracking := False;
   for var Target in Targets.ToArray do
     HasTracking := HasTracking or (Target <> '');
-  if (Options.Tags = 'all') or (Options.Tags = '') and HasTracking then
+  if (Tags = 'all') or (Tags = '') and HasTracking then
   begin
     var TagIds: TArray<TOid> := [];
     for var Item in Refs do
       if Item.Name.StartsWith('refs/tags/') and
-          (not Repo.Refs.Exists(Item.Name) or (Options.Tags = 'all')) then
+          (not Repo.Refs.Exists(Item.Name) or (Tags = 'all')) then
       begin
         var Object_ := Item.Id;
         if not Item.Peeled.IsZero then
           Object_ := Item.Peeled;
-        if (Options.Tags <> 'all') and not Repo.Objects.Exists(Object_) then
+        if (Tags <> 'all') and not Repo.Objects.Exists(Object_) then
           Continue;
         TagIds := TagIds + [Item.Id];
         AddTarget(Item, Item.Name, False);
@@ -736,6 +742,11 @@ begin
         'remote.' + OriginName + '.fetch',
         '+refs/heads/*:refs/remotes/' + OriginName + '/*'
       );
+    var NoTags := False;
+    for var Text in Context.Arguments do
+      NoTags := NoTags or (Text = '--no-tags');
+    if NoTags then
+      SetConfigValue(ConfigPath, 'remote.' + OriginName + '.tagOpt', '--no-tags');
     for var Text in Args.GetAll('config') do
       SetConfigValue(
         ConfigPath,
@@ -747,9 +758,6 @@ begin
     var Repo := Context.Repo;
 
     var Wanted: TArray<TOid> := [];
-    var NoTags := False;
-    for var Text in Context.Arguments do
-      NoTags := NoTags or (Text = '--no-tags');
     var Local := TVec<TRef>.Create;
     for var Item in Refs do
     begin

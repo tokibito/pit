@@ -302,7 +302,7 @@ begin
   for var X in L do Write(X, ' '); // 期待: 10 12 13   実際: 10 11 12 13
   WriteLn;
   L := [10, 11, 12, 13];
-  Delete(L, At, Count); // 期待: 10 12 13   実際: ERangeError (index 13)
+  Delete(L, At, 1); // 期待: 10 12 13   実際: ERangeError (array index 13 is out of range 0..3)
 end;
 begin
   Remove(1, 1);
@@ -347,3 +347,20 @@ begin
   Exchange(X, Y); // E0705: wrong number of arguments: expected 3, found 2
 end.
 ```
+
+## F-20 不足・低: 小さな定番の関数がない
+
+配列に値があるかを調べる `TArray.Contains<T>` と、失敗時の値を渡せる `StrToInt64Def` がない。
+Delphi にはあるので、つい書いてコンパイルエラーになる。
+
+```pascal
+program F20;
+uses System.SysUtils, System.Generics.Collections;
+begin
+  var A: TArray<string> := ['x', 'y'];
+  WriteLn(TArray.Contains<string>(A, 'x')); // E0700: `TArray` has no member `Contains`
+  WriteLn(StrToInt64Def('12', 0)); // E0700: undeclared identifier `StrToInt64Def`
+end.
+```
+
+迂回: ループを書く。数値は `Int64.TryParse` を使う。

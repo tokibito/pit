@@ -10,6 +10,93 @@ uses
   System.SysUtils;
 
 [Test]
+procedure ReplacesIgnoredFilesInTheWay;
+begin
+  TPair.Create.Script(
+    '''
+    write doc 'a file\n'
+    git add .
+    git commit -m one
+    git switch -c x
+    git rm doc
+    write .gitignore 'doc/\n'
+    write b 'b\n'
+    git add .
+    git commit -m two
+    write doc/a 'ignored\n'
+    write doc/deep/b 'ignored\n'
+    git switch main
+    git status -s
+    git switch x
+    write doc/a 'ignored\n'
+    git rebase --onto main HEAD~1
+    git status -s
+    '''
+  );
+end;
+
+[Test]
+procedure KeepsTheIndexWhenNothingIsCommitted;
+begin
+  TPair.Create.Script(
+    '''
+    write d '1\n'
+    git add d
+    rm d
+    git commit -a -m one
+    git ls-files -s
+    git reset HEAD -- d
+    git ls-files -s
+    write d '1\n'
+    git add d
+    git reset HEAD d
+    git reset HEAD~1 -- d
+    git commit -m one
+    write e '2\n'
+    git add e
+    rm e
+    git commit -a -m two
+    git ls-files -s
+    git commit -m two -- e
+    git ls-files -s
+    git commit --amend -a -m two
+    git ls-files -s
+    git status
+    '''
+  );
+end;
+
+[Test]
+procedure WantsABranchToSwitchTo;
+begin
+  TPair.Create.Script(
+    '''
+    write a '1\n'
+    git add .
+    git commit -m one
+    git tag t
+    git switch t
+    git switch HEAD
+    git switch --detach
+    git switch -c y
+    git switch main
+    git switch -
+    git switch --detach
+    git switch main
+    git switch -
+    git switch @{-1}
+    git switch @{-2}
+    git switch --detach -
+    write n 'new\n'
+    git add -N n
+    git restore n
+    git status
+    git diff
+    '''
+  );
+end;
+
+[Test]
 procedure Branches;
 begin
   TPair.Create.Script(

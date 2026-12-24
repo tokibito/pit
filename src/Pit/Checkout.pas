@@ -233,7 +233,11 @@ begin
     FIndex.Remove(Path);
   end;
   for var Change in Written.ToArray do
+  begin
+    // What may still be in the way is ignored
+    FTree.ClearWay(Change.Path);
     FIndex.Put(FTree.WriteEntry(Change.Path, Change.NewMode, Change.NewId));
+  end;
   FTree.FinishWrites;
 end;
 
