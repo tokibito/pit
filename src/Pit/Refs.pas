@@ -69,6 +69,8 @@ type
     procedure LogOnly(const Name: string; const OldId, NewId: TOid; const Message: string);
     // Moves all loose references to packed-refs. Peel gives the target of a tag, or zero
     procedure PackAll(const Peel: TFunc<TOid, TOid>);
+    // Adds references to packed-refs without logs, for a new clone
+    procedure StorePacked(const Items: TArray<TRef>);
     // HEAD: the full name of the branch, or an empty string when it is detached
     function HeadBranch: string;
   end;
@@ -489,6 +491,15 @@ begin
   finally
     Loose.Free;
   end;
+end;
+
+procedure TRefStore.StorePacked(const Items: TArray<TRef>);
+begin
+  LoadPacked;
+  for var Item in Items do
+    FPacked.AddOrSetValue(Item.Name, Item.Id);
+  if Length(Items) > 0 then
+    SavePacked;
 end;
 
 function TRefStore.HeadBranch: string;

@@ -22,6 +22,7 @@ uses
   Pit.Merging,
   Pit.Output,
   Pit.Plumbing,
+  Pit.Remotes,
   System.IOUtils,
   System.SysUtils;
 
@@ -30,6 +31,7 @@ begin
   RegisterBasic;
   RegisterBranches;
   RegisterMerging;
+  RegisterRemotes;
   RegisterMaintenance;
   RegisterPlumbing;
 end;

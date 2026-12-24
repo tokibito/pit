@@ -5,13 +5,22 @@ unit Pit.Merging;
 interface
 
 uses
+  Pit.Command,
   Pit.Oid,
   Pit.Repo;
 
 procedure RegisterMerging;
 
-// What `git merge` does with a commit, for pull. Name is how the message calls it.
-function MergeInto(const Repo: TRepo; const Id: TOid; const Name, Message: string): Integer;
+// The rebase of a pull
+function RebaseForPull(const Context: TContext; const Onto: TOid; const Action: string): Integer;
+
+// The merge of a pull. Action is how the log calls the command
+function MergeForPull(
+  const Repo: TRepo;
+  const Id: TOid;
+  const Action, Message: string;
+  NoFastForward, Quiet: Boolean
+): Integer;
 
 implementation
 
@@ -19,7 +28,6 @@ uses
   Pit.Base,
   Pit.Changes,
   Pit.Checkout,
-  Pit.Command,
   Pit.Committing,
   Pit.Diff,
   Pit.Files,
@@ -38,6 +46,10 @@ uses
   System.Generics.Collections,
   System.Hash,
   System.SysUtils;
+
+var
+  // How the log calls a rebase
+  RebaseAction: string;
 
 { Applying a merged tree }
 
@@ -152,8 +164,10 @@ end;
 
 type
   TMergeSettings = record
-    // How the log calls the other side
+    // How the conflicts call the other side
     Name: string;
+    // How the log calls the command
+    Action: string;
     Message: string;
     NoFastForward: Boolean;
     OnlyFastForward: Boolean;
@@ -197,7 +211,7 @@ begin
       TCheckoutReason.ByMerge
     );
     Index.Save;
-    Repo.Refs.Update('HEAD', Id, 'initial pull');
+    Repo.Refs.Update('HEAD', Id, Settings.Action + ': initial pull');
     Exit(0);
   end;
   var Bases := MergeBases(Repo.Objects, Head, Id);
@@ -232,7 +246,7 @@ begin
       SetOrigHead(Repo);
       if not Settings.Quiet then
         EmitLine('Fast-forward');
-      Repo.Refs.Update('HEAD', Id, 'merge ' + Settings.Name + ': Fast-forward');
+      Repo.Refs.Update('HEAD', Id, Settings.Action + ': Fast-forward');
     end;
     if not Settings.Quiet then
       ShowMerged(Repo, OldTree, NewTree);
@@ -251,7 +265,7 @@ begin
     ) do
       Names := Names + ' ' + Change.Path;
     // git puts the changes aside and brings them back, which leaves these traces
-    Repo.Refs.Update('HEAD', Head, 'merge ' + Settings.Name + ': updating HEAD');
+    Repo.Refs.Update('HEAD', Head, Settings.Action + ': updating HEAD');
     for var Change in DiffTreeIndex(
       Repo.Objects,
       OldTree,
@@ -318,7 +332,7 @@ begin
   Repo.Refs.Update(
     'HEAD',
     Repo.Objects.Write(TObjectKind.Commit, Data),
-    'merge ' + Settings.Name + ': Merge made by the ''ort'' strategy.'
+    Settings.Action + ': Merge made by the ''ort'' strategy.'
   );
   if not Settings.Quiet then
   begin
@@ -353,14 +367,6 @@ begin
     Result := ' into ' + ShortRefName(Branch);
 end;
 
-function MergeInto(const Repo: TRepo; const Id: TOid; const Name, Message: string): Integer;
-begin
-  var Settings := Default(TMergeSettings);
-  Settings.Name := Name;
-  Settings.Message := Message;
-  Result := DoMerge(Repo, Id, Settings);
-end;
-
 procedure RequireNoOperation(const Repo: TRepo; const Doing: string);
 begin
   if IsFile(Repo.GitPath('MERGE_HEAD')) then
@@ -377,6 +383,23 @@ begin
     );
   if TIndex.Create(Repo.IndexPath, Repo.WorkTree).HasConflicts then
     raise EPit.Create('Exiting because of an unresolved conflict.');
+end;
+
+function MergeForPull(
+  const Repo: TRepo;
+  const Id: TOid;
+  const Action, Message: string;
+  NoFastForward, Quiet: Boolean
+): Integer;
+begin
+  RequireNoOperation(Repo, 'merge');
+  var Settings := Default(TMergeSettings);
+  Settings.Name := Id.ToHex;
+  Settings.Action := Action;
+  Settings.Message := Message;
+  Settings.NoFastForward := NoFastForward;
+  Settings.Quiet := Quiet;
+  Result := DoMerge(Repo, Id, Settings);
 end;
 
 function RunMerge(const Context: TContext): Integer;
@@ -426,6 +449,7 @@ begin
     raise EPit.CreateError('merge: ' + Names[0] + ' - not something we can merge');
   var Settings := Default(TMergeSettings);
   Settings.Name := Names[0];
+  Settings.Action := 'merge ' + Names[0];
   Settings.NoFastForward := Args.Has('no-ff');
   Settings.OnlyFastForward := Args.Has('ff-only');
   Settings.Squash := Args.Has('squash');
@@ -604,7 +628,7 @@ begin
     TPickAction.Pick: Details.Action := 'cherry-pick';
     TPickAction.Undo: Details.Action := 'revert';
   else
-    Details.Action := 'rebase (pick)';
+    Details.Action := RebaseAction + ' (pick)';
   end;
   Details.Verbose := not Options.Quiet;
   Details.ShowDate := True;
@@ -964,9 +988,14 @@ begin
     if OldId <> Head then
       Repo.Refs.SetDirect(Branch, Head);
     if OldId <> Head then
-      Repo.Refs.LogOnly(Branch, OldId, Head, 'rebase (finish): ' + Branch + ' onto ' + Onto);
+      Repo.Refs.LogOnly(
+        Branch,
+        OldId,
+        Head,
+        RebaseAction + ' (finish): ' + Branch + ' onto ' + Onto
+      );
     Repo.Refs.SetSymbolic('HEAD', Branch);
-    Repo.Refs.LogOnly('HEAD', Head, Head, 'rebase (finish): returning to ' + Branch);
+    Repo.Refs.LogOnly('HEAD', Head, Head, RebaseAction + ' (finish): returning to ' + Branch);
   end;
   RemoveTree(Repo.GitPath(StateFolder));
   RemoveFile(Repo.GitPath('REBASE_HEAD'));
@@ -1012,7 +1041,7 @@ begin
       var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
       TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Commit.Tree);
       Index.Save;
-      Repo.Refs.UpdateDirect('HEAD', Id, 'rebase: fast-forward');
+      Repo.Refs.UpdateDirect('HEAD', Id, RebaseAction + ': fast-forward');
       Continue;
     end;
     var Options := Default(TPickOptions);
@@ -1088,7 +1117,7 @@ begin
   Details.Parents := [Repo.HeadCommit];
   Details.Author := Name + ' <' + Email + '> ' + Date;
   Details.Message := CleanMessage(EditText(Repo, Repo.GitPath('COMMIT_EDITMSG'), Message), True);
-  Details.Action := 'rebase (continue)';
+  Details.Action := RebaseAction + ' (continue)';
   Details.Verbose := True;
   if Details.Message = '' then
     raise EPit.CreateError('Aborting commit due to empty commit message.');
@@ -1131,10 +1160,14 @@ begin
       if Branch.StartsWith('refs/') then
       begin
         Repo.Refs.SetSymbolic('HEAD', Branch);
-        Repo.Refs.LogOnly('HEAD', Head, OldId, 'rebase (abort): returning to ' + Branch);
+        Repo.Refs.LogOnly('HEAD', Head, OldId, RebaseAction + ' (abort): returning to ' + Branch);
       end
       else
-        Repo.Refs.UpdateDirect('HEAD', OldId, 'rebase (abort): returning to ' + OldId.ToHex);
+        Repo.Refs.UpdateDirect(
+          'HEAD',
+          OldId,
+          RebaseAction + ' (abort): returning to ' + OldId.ToHex
+        );
       ClearOperation(Repo);
       RemoveFile(Repo.GitPath('REBASE_HEAD'));
       RemoveTree(Repo.GitPath(StateFolder));
@@ -1208,7 +1241,7 @@ begin
         TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(Head).Tree);
         Index.Save;
         var OldId := Repo.HeadCommit;
-        var Text := 'rebase: checkout ' + Names[1];
+        var Text := RebaseAction + ': checkout ' + Names[1];
         if Branch = '' then
           Repo.Refs.UpdateDirect('HEAD', Head, Text)
         else
@@ -1249,8 +1282,15 @@ begin
   SaveState(Repo, 'git-rebase-todo', Text);
   SaveState(Repo, 'git-rebase-todo.backup', Text);
   Repo.Refs.SetDirect('ORIG_HEAD', Head);
-  Repo.Refs.UpdateDirect('HEAD', Onto, 'rebase (start): checkout ' + OntoName);
+  Repo.Refs.UpdateDirect('HEAD', Onto, RebaseAction + ' (start): checkout ' + OntoName);
   Result := ContinueRebase(Repo);
+end;
+
+function RebaseForPull(const Context: TContext; const Onto: TOid; const Action: string): Integer;
+begin
+  RebaseAction := Action;
+  Context.Arguments := [Onto.ToHex];
+  Result := RunRebase(Context);
 end;
 
 { merge-file }
@@ -1302,4 +1342,6 @@ begin
   RegisterCommand('merge-file', 'Merge the changes of two files', RunMergeFile);
 end;
 
+initialization
+  RebaseAction := 'rebase';
 end.
