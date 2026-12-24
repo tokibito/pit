@@ -137,6 +137,148 @@ begin
 end;
 
 [Test]
+procedure MovesWithOptions;
+begin
+  TPair.Create.Script(
+    '''
+    write d/a 'a\n'
+    write d/b 'b\n'
+    write e/keep 'k\n'
+    write f 'f\n'
+    write g 'g\n'
+    git add .
+    git commit -m start
+    git mv -n f d e
+    git mv -k -v untracked f missing e
+    git mv g e/f
+    git mv -f -v g e/f
+    git mv e/f nope/x
+    git mv e/f nope/
+    git mv e/f e/f d
+    git mv -k e/f e/keep
+    git mv d d/x
+    git mv -v d new
+    git ls-files -s
+    git status -s
+    rm new/a
+    git mv new e
+    git mv -k new e
+    git ls-files -s
+    git status -s
+    '''
+  );
+end;
+
+[Test]
+procedure ResetsAndKeepsChanges;
+begin
+  TPair.Create.Script(
+    '''
+    write a '1\n'
+    write same '1\n'
+    git add .
+    git commit -m one
+    write a '2\n'
+    write n 'n\n'
+    git add .
+    git commit -m two
+    append same 'more\n'
+    git reset --keep HEAD~1
+    git status -s
+    git reset --hard HEAD@{1}
+    append a 'more\n'
+    git reset --keep HEAD~1
+    git add a
+    git reset --keep HEAD~1
+    git status -s
+    git reset --hard
+    git rm --cached n
+    git reset --keep HEAD~1
+    git reset -q
+    git rm --cached a
+    git reset --keep HEAD~1
+    git reset --keep HEAD a
+    git status -s
+    '''
+  );
+end;
+
+[Test]
+procedure ListsWhatWasAskedFor;
+begin
+  TPair.Create.Script(
+    '''
+    git branch --contains HEAD
+    git branch --merged
+    write a '1\n'
+    write s/b '1\n'
+    git add .
+    git commit -m one
+    git tag -m note t1
+    git switch -c x
+    write s/b '2\n'
+    git commit -a -m two
+    git tag t2
+    git branch --contains t1
+    git branch --contains t2
+    git branch --no-contains t2
+    git branch --merged main
+    git branch --no-merged main
+    git branch --sort=-refname
+    git tag --merged main
+    git tag --points-at t2
+    git tag --sort=-refname
+    git for-each-ref --sort=-refname --contains HEAD
+    git rev-list --objects x
+    git rev-list --objects x ^main
+    git rev-list --objects t1 -- s
+    git rev-list --objects --count x
+    git rev-list x --not main
+    git rev-list --not main --not x
+    git rev-list x --not --all
+    git log --oneline --not ^x main
+    rm a
+    append s/b 'more\n'
+    git ls-files -m -d
+    git ls-files -m -d -c
+    git ls-files -m -o -s
+    git switch --detach
+    git branch --no-merged main
+    git branch --merged main
+    '''
+  );
+end;
+
+[Test]
+procedure FindsRenamesInTheWorkTree;
+begin
+  TPair.Create.Script(
+    '''
+    write a 'one\ntwo\nthree\nfour\nfive\nsix\n'
+    write b 'red\ngreen\nblue\n'
+    git add .
+    git commit -m start
+    rm a
+    rm b
+    write c 'one\ntwo\nthree\nfour\nfive\nsix\nseven\n'
+    write d 'red\ngreen\nblue\n'
+    git add -N c d
+    git status
+    git status -s
+    git diff
+    git diff --raw
+    git diff --numstat HEAD
+    git diff --name-status HEAD
+    git switch --detach
+    git switch main
+    git switch -c x
+    git checkout -b y
+    git checkout -B x
+    '''
+  );
+end;
+
+[Test]
 procedure RemovesAndMoves;
 begin
   TPair.Create.Script(

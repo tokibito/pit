@@ -217,7 +217,7 @@ begin
   Result := TPackSettings.Default;
   Result.Window := Args.GetInt('window', Result.Window);
   Result.Depth := Args.GetInt('depth', Result.Depth);
-  Result.Reuse := not Args.Has('f');
+  Result.Reuse := not (Args.Has('f') or Args.Has('F'));
 end;
 
 procedure PackRefs(const Repo: TRepo);
@@ -387,7 +387,7 @@ end;
 
 function RunCountObjects(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'v|verbose H|human-readable');
+  var Args := TArgs.Create(Context.Arguments, 'v|verbose');
   var Repo := Context.Repo;
   var Loose := Repo.Objects.LooseIds;
   var Size: Int64 := 0;
@@ -552,7 +552,7 @@ end;
 
 function RunVerifyPack(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'v|verbose s|stat-only');
+  var Args := TArgs.Create(Context.Arguments, 'v|verbose');
   Result := 0;
   for var Name in Args.All do
   begin
@@ -961,7 +961,7 @@ function RunFsck(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'strict full dangling unreachable reflogs connectivity-only progress v|verbose'
+    'strict full dangling unreachable reflogs progress v|verbose'
   );
   var Checker := TChecker.Create(Context.Repo);
   Checker.Strict := Args.Has('strict');

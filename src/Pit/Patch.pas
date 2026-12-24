@@ -30,9 +30,6 @@ type
     function HasAny: Boolean;
   end;
 
-  // Gives the new contents of a change that is not in the object database
-  TContentReader = reference to function(const Change: TChange): TBytes;
-
 procedure ShowChanges(
   const Repo: TRepo;
   const Changes: TArray<TChange>;
@@ -357,6 +354,11 @@ begin
   if Files <> 1 then
     Line := Line + 's';
   Line := Line + ' changed';
+  if Files = 0 then
+  begin
+    EmitLine(Line);
+    Exit;
+  end;
   if (Added > 0) or (Deleted = 0) then
   begin
     Line := Line + ', ' + Added.ToString + ' insertion';
@@ -444,8 +446,8 @@ begin
     for var Change in Changes do
     begin
       var NewId := Change.NewId;
-      // The work tree has no names of objects
-      if Assigned(ReadNew) and (Change.OldId <> Change.NewId) then
+      // The work tree has no names of objects, except where the contents had to be compared
+      if Assigned(ReadNew) and (Change.OldId <> Change.NewId) and (Change.Status <> 'R') then
         NewId := TOid.Zero;
       var Line := ':' + IntToOctal(Change.OldMode).PadLeft(6, '0') + ' ' +
           IntToOctal(Change.NewMode).PadLeft(6, '0') + ' ' + Repo.Objects.Abbreviate(Change.OldId) +

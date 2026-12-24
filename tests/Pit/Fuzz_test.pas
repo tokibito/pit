@@ -69,12 +69,33 @@ end;
 [TestCase(1139)]
 [TestCase(1210)]
 [TestCase(1226)]
+[TestCase(2120)]
+[TestCase(2132)]
 procedure AgreesOnRarerForms(Seed: Integer);
 begin
   var Options := OptionsOf(Seed);
   Options.Merges := True;
   Options.Packs := True;
   Options.More := True;
+  RunFuzz(Options);
+end;
+
+[TestCase(3001)]
+[TestCase(3006)]
+[TestCase(3008)]
+[TestCase(3016)]
+[TestCase(3018)]
+[TestCase(3023)]
+[TestCase(3110)]
+[TestCase(3129)]
+[TestCase(3133)]
+procedure AgreesOnFurtherOptions(Seed: Integer);
+begin
+  var Options := OptionsOf(Seed);
+  Options.Merges := True;
+  Options.Packs := True;
+  Options.More := True;
+  Options.Wider := True;
   RunFuzz(Options);
 end;
 

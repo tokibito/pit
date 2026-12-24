@@ -22,6 +22,7 @@ uses
   Pit.Output,
   Pit.Pack,
   Pit.PathSpec,
+  Pit.RefList,
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
@@ -81,7 +82,7 @@ end;
 
 function RunHashObject(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'w stdin t= literally no-filters stdin-paths');
+  var Args := TArgs.Create(Context.Arguments, 'w stdin t= no-filters stdin-paths');
   var Kind := KindFromName(Args.Get('t', 'blob'));
   if Kind = TObjectKind.Unknown then
     raise EPit.CreateFmt('invalid object type "%s"', [Args.Get('t')]);
@@ -327,7 +328,7 @@ end;
 
 function RunLsTree(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'r t d name-status|name-only full-tree');
+  var Args := TArgs.Create(Context.Arguments, 'r t d name-status|name-only');
   if Length(Args.Free) = 0 then
     raise EPit.CreateError('usage: pit ls-tree [-r] [-t] [-d] <tree-ish> [<path>...]', 129);
   var Repo := Context.Repo;
@@ -382,24 +383,44 @@ begin
       if InScope(Path) then
         Emit(Name(Path) + Stop);
   end;
-  if Args.Has('deleted') or Args.Has('modified') then
-  begin
-    Repo.NeedWorkTree;
-    for var Change in TWorkTree.Create(Repo).Changes(Index, nil, False) do
-      if InScope(Change.Path) and (Args.Has('modified') or (Change.Status = 'D')) then
-        Emit(Name(Change.Path) + Stop);
-  end
-  else if not Args.Has('others') or Args.Has('cached') then
+  // An entry is listed once for each reason
+  var ShowsStage := Args.Has('stage') or Args.Has('unmerged');
+  var ShowsAll := Args.Has('cached') or ShowsStage or
+      not (Args.Has('others') or Args.Has('deleted') or Args.Has('modified'));
+  var Changed := TDictionary<string, string>.Create;
+  try
+    if Args.Has('deleted') or Args.Has('modified') then
+    begin
+      Repo.NeedWorkTree;
+      for var Change in TWorkTree.Create(Repo).Changes(Index, nil, False) do
+        Changed.AddOrSetValue(Change.Path, Change.Status);
+    end;
     for var Entry in Index.Entries do
     begin
       if Args.Has('unmerged') and (Entry.Stage = 0) or not InScope(Entry.Path) then
         Continue;
-      if Args.Has('stage') or Args.Has('unmerged') then
-        Emit(
-          IntToOctal(Entry.Mode) + ' ' + Entry.Id.ToHex + ' ' + Entry.Stage.ToString + #9
-        );
-      Emit(Name(Entry.Path) + Stop);
+      var Status := '';
+      if not Changed.TryGetValue(Entry.Path, Status) then
+        Status := '';
+      var Times := 0;
+      if ShowsAll then
+        Inc(Times);
+      if Args.Has('deleted') and (Status = 'D') then
+        Inc(Times);
+      if Args.Has('modified') and (Status <> '') then
+        Inc(Times);
+      for var I := 1 to Times do
+      begin
+        if ShowsStage then
+          Emit(
+            IntToOctal(Entry.Mode) + ' ' + Entry.Id.ToHex + ' ' + Entry.Stage.ToString + #9
+          );
+        Emit(Name(Entry.Path) + Stop);
+      end;
     end;
+  finally
+    Changed.Free;
+  end;
   if Args.Has('error-unmatch') then
     Spec.CheckAllMatched;
   Result := 0;
@@ -565,7 +586,7 @@ end;
 
 function RunUpdateRef(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'd m= no-deref create-reflog');
+  var Args := TArgs.Create(Context.Arguments, 'd m= no-deref');
   var Repo := Context.Repo;
   var Names := Args.All;
   if Length(Names) = 0 then
@@ -694,11 +715,11 @@ end;
 
 function RunForEachRef(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'format= count= sort=');
+  var Args := TArgs.Create(Context.Arguments, 'format= count=' + RefListFlags);
   var Repo := Context.Repo;
   var Template := Args.Get('format', '%(objectname) %(objecttype)'#9'%(refname)');
   var Shown := 0;
-  for var Item in Repo.Refs.List do
+  for var Item in SelectRefs(Repo, Args, Repo.Refs.List) do
   begin
     var Wanted := Length(Args.All) = 0;
     for var Name in Args.All do
@@ -773,7 +794,7 @@ function RunConfig(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'get get-all add unset l|list global local f|file= bool int remove-section rename-section'
+    'get get-all add unset l|list global local f|file= bool remove-section rename-section'
   );
   var Names := Args.All;
   Result := 0;
