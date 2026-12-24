@@ -1,0 +1,120 @@
+unit Pit.App;
+
+// Runs the command of a command line.
+
+interface
+
+const
+  PitVersion = '0.1.0';
+
+// Returns the exit code
+function RunPit(const Arguments: TArray<string>): Integer;
+
+implementation
+
+uses
+  Pit.Base,
+  Pit.Command,
+  Pit.Files,
+  Pit.Output,
+  Pit.Plumbing,
+  System.IOUtils,
+  System.SysUtils;
+
+procedure RegisterAll;
+begin
+  RegisterPlumbing;
+end;
+
+function UsageText: string;
+begin
+  Result := 'usage: pit [-C <path>] [-c <name>=<value>] <command> [<args>]'#10#10 +
+      'Git repositories in Puy. The commands take the arguments of git.'#10#10 + CommandList;
+end;
+
+function RunCommand(const Arguments: TArray<string>): Integer;
+begin
+  var Context := TContext.Create;
+  Context.Directory := TDirectory.GetCurrentDirectory;
+  var I := 0;
+  while (I < Length(Arguments)) and Arguments[I].StartsWith('-') do
+  begin
+    case Arguments[I] of
+      '-C':
+      begin
+        Inc(I);
+        if I < Length(Arguments) then
+        begin
+          Context.Directory := TPath.GetFullPath(Context.FullPath(Arguments[I]));
+          if not IsDirectory(Context.Directory) then
+            raise EPit.CreateFmt(
+              'cannot change to ''%s'': No such file or directory',
+              [Arguments[I]]
+            );
+        end;
+      end;
+      '-c':
+      begin
+        Inc(I);
+        if I < Length(Arguments) then
+          Context.Overrides := Context.Overrides + [Arguments[I]];
+      end;
+      '--no-pager': ;
+      '--version', '-v':
+      begin
+        EmitLine('pit version ' + PitVersion);
+        Exit(0);
+      end;
+      '--help', '-h':
+      begin
+        Emit(UsageText);
+        Exit(0);
+      end;
+    else
+      raise EPit.CreateError('unknown option: ' + Arguments[I], 129);
+    end;
+    Inc(I);
+  end;
+  if I >= Length(Arguments) then
+  begin
+    Emit(UsageText);
+    Exit(1);
+  end;
+  if Arguments[I] = 'help' then
+  begin
+    Emit(UsageText);
+    Exit(0);
+  end;
+  var Proc: TCommandProc;
+  if not FindCommand(Arguments[I], Proc) then
+    raise EPit.CreateError(
+      Format('pit: ''%s'' is not a pit command. See ''pit --help''.', [Arguments[I]])
+    );
+  Context.Arguments := Copy(Arguments, I + 1, Length(Arguments));
+  Result := Proc(Context);
+end;
+
+function RunPit(const Arguments: TArray<string>): Integer;
+begin
+  RegisterAll;
+  try
+    Result := RunCommand(Arguments);
+    FlushOutput;
+  except
+    on E: EPit do
+    begin
+      if E.Message <> '' then
+        Note(E.Prefix + E.Message)
+      else
+        FlushOutput;
+      Result := E.ExitCode;
+    end;
+    on E: EInOutError do
+    begin
+      Note('fatal: ' + E.Message);
+      Result := 128;
+    end;
+  end;
+end;
+
+end.

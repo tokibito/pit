@@ -1,0 +1,5 @@
+[package]
+name = "pit"
+version = "0.1.0"
+edition = "2027"
+toolchain = "0.3.0"
