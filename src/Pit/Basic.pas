@@ -114,14 +114,46 @@ begin
   var Refused: TArray<string> := [];
   for var Item in Spec.Items do
   begin
-    if Item.Used or Item.Excluded or (Item.Path = '') then
+    if Item.Excluded or (Item.Path = '') or Args.Has('update') then
       Continue;
     var State := StateOf(Repo.FullPath(Item.Path));
-    if not State.Exists then
+    if not Item.Used and not State.Exists then
       raise EPit.CreateFmt('pathspec ''%s'' did not match any files', [Item.Text]);
-    if Ignore.IsIgnored(Item.Path, State.Kind = TFileKind.fkDirectory) and
-        not Args.Has('force') then
-      Refused := Refused + [Item.Text];
+    if Args.Has('force') then
+      Continue;
+    // An ignored directory is refused even when files in it are tracked
+    var Fixed := Item.Path;
+    if Item.Wild then
+    begin
+      Fixed := Fixed.Substring(0, Fixed.IndexOfAny(['*', '?', '[', '\']));
+      Fixed := Fixed.Substring(0, Fixed.LastIndexOf('/') + 1);
+    end;
+    var Parts := Fixed.Split(['/']);
+    var Folder := '';
+    var Blocked := '';
+    for var Part in Parts do
+    begin
+      if Part = '' then
+        Break;
+      Folder := JoinPath(Folder, Part);
+      var Kind := StateOf(Repo.FullPath(Folder));
+      if not Kind.Exists or (Kind.Kind <> TFileKind.fkDirectory) then
+        Break;
+      if Ignore.IsIgnored(Folder, True) then
+      begin
+        Blocked := Folder;
+        Break;
+      end;
+    end;
+    if (Blocked = '') and not Item.Used and Ignore.IsIgnored(Item.Path, False) then
+      Blocked := Item.Path;
+    if Blocked <> '' then
+    begin
+      Blocked := RelativeTo(Repo.Prefix, Blocked);
+      var Known := NewLine + string.Join(NewLine, Refused) + NewLine;
+      if not Known.Contains(NewLine + Blocked + NewLine) then
+        Refused := Refused + [Blocked];
+    end;
   end;
 
   if not Args.Has('intent-to-add') then
@@ -936,10 +968,20 @@ begin
     var Files := TVec<TFileEntry>.Create;
     for var Entry in Index.Entries do
     begin
-      if Entry.Stage > 0 then
-        Continue;
       var Item := Default(TFileEntry);
       Item.Path := Entry.Path;
+      if Entry.Stage > 0 then
+      begin
+        // The file of a conflict counts as it is, whatever the index has
+        var State := StateOf(Repo.FullPath(Entry.Path));
+        if (Files.Count > 0) and (Files.Last.Path = Entry.Path) or not State.Exists or
+            (State.Kind = TFileKind.fkDirectory) then
+          Continue;
+        Item.Mode := Tree.ModeOf(Entry.Path, State);
+        Item.Id := HashObject(TObjectKind.Blob, Tree.ReadContents(Entry.Path, State));
+        Files.Add(Item);
+        Continue;
+      end;
       Item.Mode := Entry.Mode;
       Item.Id := Entry.Id;
       var Change: TChange;
@@ -969,6 +1011,10 @@ begin
   var Change := Default(TChange);
   Change.Status := 'U';
   Change.Path := Path;
+  var State := StateOf(Repo.FullPath(Path));
+  var IsThere := State.Exists and (State.Kind <> TFileKind.fkDirectory);
+  if IsThere then
+    Change.NewMode := Tree.ModeOf(Path, State);
   Result := [Change];
   var Ours: TIndexEntry;
   if not Index.TryGetStage(Path, 2, Ours) then
@@ -976,8 +1022,8 @@ begin
   Change.OldPath := Path;
   Change.OldMode := Ours.Mode;
   Change.OldId := Ours.Id;
-  var State := StateOf(Repo.FullPath(Path));
-  if not State.Exists or (State.Kind = TFileKind.fkDirectory) then
+  Change.NewMode := 0;
+  if not IsThere then
     Change.Status := 'D'
   else
   begin
@@ -993,19 +1039,20 @@ begin
 end;
 
 // The patch of an unmerged path: against both sides when there are two
-procedure ShowUnmerged(
+// Shows how the file differs from both sides. False when one of the three is missing.
+function ShowUnmerged(
   const Repo: TRepo;
   const Index: TIndex;
   const Tree: TWorkTree;
   const Path: string
-);
+): Boolean;
 begin
   var Parents: TArray<TParentFile> := [];
   for var Stage := 2 to 3 do
   begin
     var Entry: TIndexEntry;
     if not Index.TryGetStage(Path, Stage, Entry) then
-      Continue;
+      Exit(False);
     var Parent := Default(TParentFile);
     Parent.Mode := Entry.Mode;
     Parent.Id := Entry.Id;
@@ -1013,11 +1060,9 @@ begin
     Parents := Parents + [Parent];
   end;
   var State := StateOf(Repo.FullPath(Path));
-  if (Length(Parents) < 2) or not State.Exists or (State.Kind = TFileKind.fkDirectory) then
-  begin
-    EmitLine('* Unmerged path ' + QuotePath(Path));
-    Exit;
-  end;
+  if not State.Exists or (State.Kind = TFileKind.fkDirectory) then
+    Exit(False);
+  Result := True;
   ShowCombined(
     Repo,
     Path,
@@ -1045,6 +1090,7 @@ begin
   var Changes: TArray<TChange> := [];
   var Reader: TContentReader := nil;
   var Combined: TProc<TChange> := nil;
+  var Shown := False;
   var Cached := Args.Has('cached') or Args.Has('staged');
 
   var Trees: TArray<TOid> := [];
@@ -1074,12 +1120,29 @@ begin
       Tree := Trees[0];
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
     Changes := DiffTreeIndex(Repo.Objects, Tree, Index);
-    for var Path in Index.UnmergedPaths do
+    var Unmerged := Index.UnmergedPaths;
+    if Length(Unmerged) > 0 then
     begin
-      var Change := Default(TChange);
-      Change.Status := 'U';
-      Change.Path := Path;
-      Changes := Changes + [Change];
+      var Known := TDictionary<string, TFileEntry>.Create;
+      try
+        for var Item in FlattenTree(Repo.Objects, Tree) do
+          Known.Add(Item.Path, Item);
+        for var Path in Unmerged do
+        begin
+          var Change := Default(TChange);
+          Change.Status := 'U';
+          Change.Path := Path;
+          var Old: TFileEntry;
+          if Known.TryGetValue(Path, Old) then
+          begin
+            Change.OldMode := Old.Mode;
+            Change.OldId := Old.Id;
+          end;
+          Changes := Changes + [Change];
+        end;
+      finally
+        Known.Free;
+      end;
     end;
     SortChanges(Changes);
   end
@@ -1101,13 +1164,18 @@ begin
     else
     begin
       Changes := Tree.Changes(Index, nil, True);
+      // The combined patches come before everything else
       for var Path in Index.UnmergedPaths do
-        Changes := Changes + UnmergedChanges(Repo, Index, Tree, Path);
+        if not Options.Patch or not Spec.IsEmpty and not Spec.Matches(Path) or
+            Args.Has('quiet') or not ShowUnmerged(Repo, Index, Tree, Path) then
+          Changes := Changes + UnmergedChanges(Repo, Index, Tree, Path)
+        else
+          Shown := True;
       SortChanges(Changes);
       Combined :=
           procedure(Change: TChange)
           begin
-            ShowUnmerged(Repo, Index, Tree, Change.Path);
+            EmitLine('* Unmerged path ' + QuotePath(Change.Path));
           end;
     end;
   end;
@@ -1118,7 +1186,7 @@ begin
   if not Args.Has('quiet') then
     ShowChanges(Repo, Changes, Options, Reader, Combined);
   Result := 0;
-  if (Args.Has('quiet') or Args.Has('exit-code')) and (Length(Changes) > 0) then
+  if (Args.Has('quiet') or Args.Has('exit-code')) and (Shown or (Length(Changes) > 0)) then
     Result := 1;
 end;
 

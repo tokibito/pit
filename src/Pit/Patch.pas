@@ -443,11 +443,18 @@ begin
   end;
 
   if Options.Raw then
+  begin
+    // A search for renames has read the new files
+    var IsRead := False;
+    if Options.RenameScore > 0 then
+      for var Change in Changes do
+        IsRead := IsRead or (Change.Status = 'D') or (Change.Status = 'R');
     for var Change in Changes do
     begin
       var NewId := Change.NewId;
       // The work tree has no names of objects, except where the contents had to be compared
-      if Assigned(ReadNew) and (Change.OldId <> Change.NewId) and (Change.Status <> 'R') then
+      if Assigned(ReadNew) and (Change.OldId <> Change.NewId) and (Change.Status <> 'R') and
+          not (IsRead and (Change.Status = 'A')) then
         NewId := TOid.Zero;
       var Line := ':' + IntToOctal(Change.OldMode).PadLeft(6, '0') + ' ' +
           IntToOctal(Change.NewMode).PadLeft(6, '0') + ' ' + Repo.Objects.Abbreviate(Change.OldId) +
@@ -457,6 +464,7 @@ begin
         Line := Line + #9 + QuotePath(Change.OldPath);
       EmitLine(Line + #9 + QuotePath(Change.Path));
     end;
+  end;
 
   if Options.NumStat or Options.Stat or Options.ShortStat then
   begin

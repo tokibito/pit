@@ -214,9 +214,11 @@ begin
       if State = TWorkState.Deleted then
         Change.Status := 'D'
       else
+      begin
         Change.Status := 'A';
-      Change.OldMode := 0;
-      Change.OldId := TOid.Zero;
+        Change.OldMode := 0;
+        Change.OldId := TOid.Zero;
+      end;
     end
     else
       case State of
@@ -303,7 +305,9 @@ begin
       end;
       if DirectoryExists(FRepo.FullPath(Path + '/.git')) then
         Found.Add(Path + '/')
-      else if Mode = TUntrackedMode.All then
+      else if (Mode = TUntrackedMode.All) or
+          (Spec <> nil) and not Spec.IsEmpty and not Spec.Matches(Path + '/') then
+        // Not all of the directory was asked for
         Walk(Path, False, Index, Spec, Ignore, Mode, Found, Ignored)
       else if HasFilesBelow(Path, Ignore) then
       begin

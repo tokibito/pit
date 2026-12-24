@@ -55,6 +55,8 @@ type
     function TryGetStage(const Path: string; Stage: Integer; out Entry: TIndexEntry): Boolean;
     // Whether the path has an entry of any stage
     function Contains(const Path: string): Boolean;
+    // Whether it was added with --intent-to-add
+    function IsAnnounced(const Path: string): Boolean;
     function IsUnmerged(const Path: string): Boolean;
     // Sets an entry. One of stage 0 replaces the stages of a conflict, and also an entry for one
     // of its parent directories. The caller removes entries below a path that becomes a file.
@@ -310,6 +312,12 @@ end;
 function TIndex.TryGetStage(const Path: string; Stage: Integer; out Entry: TIndexEntry): Boolean;
 begin
   Result := FMap.TryGetValue(KeyOf(Path, Stage), Entry);
+end;
+
+function TIndex.IsAnnounced(const Path: string): Boolean;
+begin
+  var Entry: TIndexEntry;
+  Result := TryGet(Path, Entry) and Entry.IntentToAdd;
 end;
 
 function TIndex.IsUnmerged(const Path: string): Boolean;

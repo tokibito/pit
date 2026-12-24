@@ -405,7 +405,9 @@ begin
       var Times := 0;
       if ShowsAll then
         Inc(Times);
-      if Args.Has('deleted') and (Status = 'D') then
+      // Where a directory has taken the place the file is not deleted but modified
+      if Args.Has('deleted') and (Status = 'D') and
+          not IsDirectory(Repo.FullPath(Entry.Path)) then
         Inc(Times);
       if Args.Has('modified') and (Status <> '') then
         Inc(Times);

@@ -279,6 +279,89 @@ begin
 end;
 
 [Test]
+procedure RefusesIgnoredDirectories;
+begin
+  TPair.Create.Script(
+    '''
+    write doc/x '1\n'
+    write doc/y '2\n'
+    write t.o '1\n'
+    git add .
+    git commit -m start
+    write .gitignore 'doc/\n*.o\n'
+    git add doc
+    write doc/n 'new\n'
+    write doc/x '3\n'
+    git add doc
+    git status -s
+    git add -v doc/x
+    git add 'doc/*'
+    git add doc/n doc/x .gitignore
+    git status -s
+    git add t.o
+    git add -u doc
+    git add -A doc
+    write doc/x '5\n'
+    git add -v .
+    git status -s
+    git add -f doc/n
+    git status -s
+    git add -n doc
+    '''
+  );
+end;
+
+[Test]
+procedure ShowsFilesThatWereOnlyAnnounced;
+begin
+  TPair.Create.Script(
+    '''
+    write e ''
+    write f '1\n'
+    git add -N e f
+    git diff
+    rm e
+    git diff
+    git diff --raw
+    git status
+    git diff --stat --summary
+    write k 'k\n'
+    git add k
+    git commit -m k
+    git diff HEAD
+    git add f
+    rm f
+    git switch --detach
+    git checkout --detach
+    git status -s -- f
+    git add -u
+    git ls-files
+    '''
+  );
+end;
+
+[Test]
+procedure ListsUntrackedFilesOfAPath;
+begin
+  TPair.Create.Script(
+    '''
+    write src/deep/x.c '1\n'
+    write src/y.c '1\n'
+    write src/z '2\n'
+    git status -s -- src
+    git status -s -- src/deep
+    git status -s -- 'src/*'
+    git status -s -- '*.c'
+    git status -s -- 'src/d*'
+    git status -s -- src/deep/x.c
+    git status -s -- src/nope
+    git status -s -- '*/deep'
+    git status -s -- .
+    '''
+  );
+end;
+
+[Test]
 procedure RemovesAndMoves;
 begin
   TPair.Create.Script(
