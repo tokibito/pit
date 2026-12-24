@@ -527,7 +527,7 @@ end;
 
 function RunUnpackObjects(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'n q r strict');
+  var Args := TArgs.Create(Context.Arguments, 'n q strict');
   var Repo := Context.Repo;
   var Pack := IndexPack(Repo.Objects, ReadInput);
   Result := 0;

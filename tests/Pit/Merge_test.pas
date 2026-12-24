@@ -26,6 +26,60 @@ const
       ''';
 
 [Test]
+procedure QuitsAndSwitchesDuringAnOperation;
+begin
+  TPair.Create.Script(
+    '''
+    write a '1\n'
+    git add .
+    git commit -m one
+    git switch -c x
+    write a '2\n'
+    git commit -a -m two
+    write a '4\n'
+    git commit -a -m four
+    git switch main
+    write a '3\n'
+    git commit -a -m three
+    git merge --quit
+    git cherry-pick --quit
+    git revert --quit
+    git rebase --quit
+    git merge x
+    git switch x
+    git switch -c y
+    git switch --detach
+    git merge --quit
+    git status
+    git switch -c k1
+    git reset -q --hard
+    git cherry-pick x~1 x
+    git switch main
+    git cherry-pick --quit
+    git status
+    git reset -q --hard
+    git revert HEAD~1
+    git switch main
+    git revert --quit
+    git status
+    git reset -q --hard
+    git rebase x
+    git switch main
+    git checkout -b during
+    git status
+    git rebase --quit
+    git reset -q --hard
+    git switch main
+    git merge x
+    git checkout -b dirty
+    git status
+    git checkout -B dirty
+    git checkout main
+    '''
+  );
+end;
+
+[Test]
 procedure Merges;
 begin
   TPair.Create.Script(

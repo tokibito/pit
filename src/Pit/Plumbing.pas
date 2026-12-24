@@ -626,7 +626,7 @@ end;
 
 function RunSymbolicRef(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'short q|quiet d|delete m=');
+  var Args := TArgs.Create(Context.Arguments, 'short q|quiet d|delete');
   var Repo := Context.Repo;
   var Names := Args.All;
   Result := 0;

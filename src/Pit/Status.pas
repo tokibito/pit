@@ -352,7 +352,8 @@ begin
       var Folder := FRepo.GitPath('rebase-merge');
       var Onto := TOid.Parse(ReadText(Folder + '/onto').Trim);
       var Branch := ReadText(Folder + '/head-name').Trim;
-      EmitLine('interactive rebase in progress; onto ' + FRepo.Objects.Abbreviate(Onto));
+      if FRepo.Refs.HeadBranch = '' then
+        EmitLine('interactive rebase in progress; onto ' + FRepo.Objects.Abbreviate(Onto));
       TodoLines(Folder);
       if Branch.StartsWith('refs/heads/') then
         EmitLine(
