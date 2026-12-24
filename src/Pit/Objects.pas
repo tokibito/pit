@@ -58,10 +58,12 @@ type
     FPacksLoaded: Boolean;
     FCommits: TDictionary<TOid, TCommit>;
     FTrees: TDictionary<TOid, TArray<TTreeEntry>>;
+    FLoose: TDictionary<Integer, TArray<TOid>>;
     function LoosePath(const Id: TOid): string;
     function GetPacks: TArray<TPack>;
     procedure StoreLoose(const Id: TOid; Kind: TObjectKind; const Data: TBytes);
     function TryReadLoose(const Id: TOid; out Item: TRawObject): Boolean;
+    function LooseNames(First: Integer): TArray<TOid>;
     function FindPacked(const Id: TOid; out Pack: TPack): Integer;
   public
     constructor Create(const ADirectory: string);
@@ -122,6 +124,7 @@ uses
   Pit.Zlib,
   System.Classes,
   System.Hash,
+  System.Math,
   System.ZLib;
 
 const
@@ -276,12 +279,35 @@ begin
     Result := 0;
 end;
 
+// Whether the text is in the bytes at the offset
+function StartsAt(const Data: TBytes; Offset: Integer; const Text: string): Boolean;
+begin
+  if Offset + Length(Text) > Length(Data) then
+    Exit(False);
+  for var I := 1 to Length(Text) do
+    if Data[Offset + I - 1] <> Ord(Text[I]) then
+      Exit(False);
+  Result := True;
+end;
+
 function ParseCommit(const Id: TOid; const Data: TBytes): TCommit;
 begin
   Result := TCommit.Create;
   Result.Id := Id;
-  var Text := TextOf(Data);
+  // The fixed part from the bytes, without making text of the names
   var At := 0;
+  if StartsAt(Data, 0, 'tree ') then
+  begin
+    Result.Tree := TOid.FromHexBytes(Data, 5);
+    At := 46;
+  end;
+  while StartsAt(Data, At, 'parent ') do
+  begin
+    Result.Parents := Result.Parents + [TOid.FromHexBytes(Data, At + 7)];
+    Inc(At, 48);
+  end;
+  var Text := TextOf(Data, At, Length(Data) - At);
+  At := 0;
   while At < Length(Text) do
   begin
     var Stop := Text.IndexOf(NewLine, At);
@@ -294,11 +320,7 @@ begin
     end;
     var Line := Text.Substring(At, Stop - At);
     At := Stop + 1;
-    if Line.StartsWith('tree ') then
-      Result.Tree := TOid.Parse(Line.Substring(5))
-    else if Line.StartsWith('parent ') then
-      Result.Parents := Result.Parents + [TOid.Parse(Line.Substring(7))]
-    else if Line.StartsWith('author ') then
+    if Line.StartsWith('author ') then
       Result.Author := Line.Substring(7)
     else if Line.StartsWith('committer ') then
       Result.Committer := Line.Substring(10)
@@ -351,12 +373,14 @@ begin
   FDirectory := ADirectory;
   FCommits := TDictionary<TOid, TCommit>.Create;
   FTrees := TDictionary<TOid, TArray<TTreeEntry>>.Create;
+  FLoose := TDictionary<Integer, TArray<TOid>>.Create;
 end;
 
 destructor TObjectStore.Destroy;
 begin
   FCommits.Free;
   FTrees.Free;
+  FLoose.Free;
   inherited Destroy;
 end;
 
@@ -364,6 +388,7 @@ procedure TObjectStore.Reload;
 begin
   FPacksLoaded := False;
   FPacks := [];
+  FLoose.Clear;
 end;
 
 function TObjectStore.LoosePath(const Id: TOid): string;
@@ -557,6 +582,8 @@ begin
   Stream.Close;
   WriteFile(Path, Target.ToBytes);
   TFileSystem.Host.SetReadOnly(Path, True);
+  if FLoose.ContainsKey(Integer(Id.A shr 56)) then
+    FLoose.Remove(Integer(Id.A shr 56));
 end;
 
 function TObjectStore.ReadLoose(const Id: TOid): TRawObject;
@@ -646,22 +673,68 @@ begin
   end;
 end;
 
+// How many digits two names have in common from the start
+function CommonDigits(const X, Y: TOid): Integer;
+begin
+  Result := 0;
+  var Difference := X.A xor Y.A;
+  if Difference = 0 then
+  begin
+    Result := 16;
+    Difference := X.B xor Y.B;
+    if Difference = 0 then
+    begin
+      Result := 32;
+      Difference := UInt64(X.C xor Y.C) shl 32;
+      if Difference = 0 then
+        Exit(40);
+    end;
+  end;
+  while Difference shr 60 = 0 do
+  begin
+    Inc(Result);
+    Difference := Difference shl 4;
+  end;
+end;
+
+// The loose objects of one directory, read once
+function TObjectStore.LooseNames(First: Integer): TArray<TOid>;
+begin
+  if FLoose.TryGetValue(First, Result) then
+    Exit;
+  Result := [];
+  var Name := LowerCase(IntToHex(First, 2));
+  var Folder := FDirectory + '/' + Name;
+  if DirectoryExists(Folder) then
+    for var Entry in TFileSystem.Host.ListDirectory(Folder) do
+    begin
+      var Id: TOid;
+      if TOid.TryParse(Name + Entry.Name, Id) then
+        Result := Result + [Id];
+    end;
+  FLoose.Add(First, Result);
+end;
+
 function TObjectStore.Abbreviate(const Id: TOid; MinDigits: Integer): string;
 begin
-  var Hex := Id.ToHex;
   if MinDigits >= 40 then
-    Exit(Hex);
-  if MinDigits < 4 then
-    MinDigits := 4;
-  var Digits := MinDigits;
-  for var Other in FindByPrefix(Copy(Hex, 1, MinDigits)) do
+    Exit(Id.ToHex);
+  var Digits := Max(MinDigits, 4);
+  // In a pack only the neighbors can have more digits in common
+  for var Pack in GetPacks do
+  begin
+    var Position := Pack.LowerBound(Id);
+    if Position > 0 then
+      Digits := Max(Digits, CommonDigits(Id, Pack.IdAt(Position - 1)) + 1);
+    if (Position < Pack.Count) and (Pack.IdAt(Position) = Id) then
+      Inc(Position);
+    if Position < Pack.Count then
+      Digits := Max(Digits, CommonDigits(Id, Pack.IdAt(Position)) + 1);
+  end;
+  for var Other in LooseNames(Integer(Id.A shr 56)) do
     if Other <> Id then
-    begin
-      var OtherHex := Other.ToHex;
-      while Copy(Hex, 1, Digits) = Copy(OtherHex, 1, Digits) do
-        Inc(Digits);
-    end;
-  Result := Copy(Hex, 1, Digits);
+      Digits := Max(Digits, CommonDigits(Id, Other) + 1);
+  Result := Copy(Id.ToHex, 1, Digits);
 end;
 
 function TObjectStore.LooseIds: TArray<TOid>;

@@ -1006,7 +1006,18 @@ end;
 // Whether the files that match are the same in both trees
 function SameIn(const Repo: TRepo; const OldTree, NewTree: TOid; const Spec: TPathSpec): Boolean;
 begin
-  Result := Length(FilterChanges(DiffTrees(Repo.Objects, OldTree, NewTree), Spec)) = 0;
+  if OldTree = NewTree then
+    Exit(True);
+  // Only the directories that lead to the paths are read
+  var Filter: TPathFilter :=
+      function(const Path: string; IsDirectory: Boolean): Boolean
+      begin
+        if IsDirectory then
+          Result := Spec.CanMatchBelow(Path)
+        else
+          Result := Spec.Matches(Path);
+      end;
+  Result := Length(FilterChanges(DiffTrees(Repo.Objects, OldTree, NewTree, Filter), Spec)) = 0;
 end;
 
 function WalkOptions(const Repo: TRepo; const Args: TArgs; const Spec: TPathSpec): TWalkOptions;

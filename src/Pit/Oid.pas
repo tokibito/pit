@@ -17,6 +17,8 @@ type
     class function FromBytes(const Bytes: TBytes; Offset: Integer): TOid; static;
     class function TryParse(const Hex: string; out Value: TOid): Boolean; static;
     class function Parse(const Hex: string): TOid; static;
+    // 40 digits at the offset of a text in bytes
+    class function FromHexBytes(const Bytes: TBytes; Offset: Integer): TOid; static;
     function IsZero: Boolean;
     function ToHex: string;
     function Short(Digits: Integer = 7): string;
@@ -106,6 +108,46 @@ begin
       ParseHex(Hex, 33, 8, Last);
   if Result then
     Value.C := Cardinal(Last);
+end;
+
+var
+  // The values of hexadecimal digits by character, or 16
+  HexValues: TArray<Integer>;
+
+function ReadHex(const Bytes: TBytes; Offset, Count: Integer): UInt64;
+begin
+  var Values := HexValues;
+  Result := 0;
+  var Bad := 0;
+  for var I := Offset to Offset + Count - 1 do
+  begin
+    var Value := Values[Bytes[I]];
+    Bad := Bad or Value;
+    Result := Result shl 4 or UInt64(Value and 15);
+  end;
+  if Bad > 15 then
+    raise EPit.Create('malformed object name');
+end;
+
+class function TOid.FromHexBytes(const Bytes: TBytes; Offset: Integer): TOid;
+begin
+  if HexValues = nil then
+  begin
+    SetLength(HexValues, 256);
+    for var I := 0 to 255 do
+    begin
+      var Value := HexDigit(Chr(I));
+      if Value < 0 then
+        Value := 16;
+      HexValues[I] := Value;
+    end;
+  end;
+  if Offset + 40 > Length(Bytes) then
+    raise EPit.Create('malformed object name');
+  Result := Default(TOid);
+  Result.A := ReadHex(Bytes, Offset, 16);
+  Result.B := ReadHex(Bytes, Offset + 16, 16);
+  Result.C := Cardinal(ReadHex(Bytes, Offset + 32, 8));
 end;
 
 class function TOid.Parse(const Hex: string): TOid;

@@ -213,18 +213,20 @@ end.
 
 迂回: 共通の処理を `Init` に出す。
 
-## F-13 書きにくさ・低: `repeat..until False` の後を到達できると判断する
+## F-13 書きにくさ・低: 終わらないループの後を到達できると判断する
 
-`while True do` なら `Result` の代入は要らないが、`repeat..until False` では `E2001` になる。
+`while True do` も `repeat..until False` も、`Exit(値)` でしか抜けないのに `E2001` になる。
+使われない `Result := ...` を最初に書くことになる。
 
 ```pascal
 program F13;
 function Next(N: Integer): Integer;
 begin // E2001: function `Next` may return without assigning `Result`
-  repeat
+  while True do
+  begin
     if N > 10 then Exit(N);
     Inc(N);
-  until False;
+  end;
 end;
 begin
   WriteLn(Next(1));

@@ -46,8 +46,8 @@ type
     FPath: string;
     FIndex: TBytes;
     FCount: Integer;
-    FStream: TMemoryStream;
-    FHead: TBytes;
+    FBytes: TBytes;
+    FStop: Integer;
     FCache: TDictionary<Integer, TRawObject>;
     FCacheSize: Integer;
     FByOffset: TDictionary<Integer, Integer>;
@@ -72,13 +72,17 @@ type
     // The first position whose name is not below Id
     function LowerBound(const Id: TOid): Integer;
     function ReadEntry(Offset: Integer): TPackEntry;
-    // The contents of the entry as stored; the stream is after it then
+    // The contents of the entry as stored; Stop is after it then
     function ReadStored(const Entry: TPackEntry): TBytes;
     function ReadAt(Offset: Integer): TRawObject;
+    // The kind, which is the one of the first base
+    function KindAt(Offset: Integer): TObjectKind;
     // The kind and size without building the contents
     function HeadAt(Offset: Integer; out Size: Integer): TObjectKind;
-    // The bytes of the pack file
-    function Stream: TMemoryStream;
+    function SizeAt(Offset: Integer): Integer;
+    // The contents of the pack file
+    function Bytes: TBytes;
+    property Stop: Integer read FStop;
     property Path: string read FPath;
     property Count: Integer read FCount;
     property IndexBytes: TBytes read FIndex;
@@ -102,7 +106,6 @@ uses
 
 const
   MaxCacheSize = 48 * 1024 * 1024;
-  HeadSize = 40;
 
 function KindFromName(const Name: string): TObjectKind;
 begin
@@ -129,12 +132,18 @@ begin
 end;
 
 function ApplyDelta(const Base, Delta: TBytes): TBytes;
+const
+  // Below this many bytes a loop is faster
+  LoopSize = 64;
 begin
   var At := 0;
   if ReadDeltaSize(Delta, At) <> Length(Base) then
     raise EPit.Create('delta does not fit its base');
   var Size := ReadDeltaSize(Delta, At);
-  var Target := TMemoryStream.Create;
+  SetLength(Result, Size);
+  // Reading a stream is the only way to copy a block into an array (FRICTION.md F-04)
+  var Blocks: TBytesStream := nil;
+  var Used := 0;
   var Last := High(Delta);
   while At <= Last do
   begin
@@ -183,18 +192,31 @@ begin
         Count := $10000;
       if (Offset < 0) or (Offset + Count > Length(Base)) then
         raise EPit.Create('corrupt delta');
-      Target.WriteBuffer(Base, Offset, Count);
+      if Used + Count > Size then
+        raise EPit.Create('corrupt delta');
+      if Count < LoopSize then
+        for var I := 0 to Count - 1 do
+          Result[Used + I] := Base[Offset + I]
+      else
+      begin
+        if Blocks = nil then
+          Blocks := TBytesStream.Create(Base);
+        Blocks.Position := Offset;
+        Blocks.ReadBuffer(Result, Used, Count);
+      end;
+      Inc(Used, Count);
     end
     else
     begin
-      if (Op = 0) or (At + Op > Length(Delta)) then
+      if (Op = 0) or (At + Op > Length(Delta)) or (Used + Op > Size) then
         raise EPit.Create('corrupt delta');
-      Target.WriteBuffer(Delta, At, Op);
+      for var I := 0 to Op - 1 do
+        Result[Used + I] := Delta[At + I];
+      Inc(Used, Op);
       Inc(At, Op);
     end;
   end;
-  Result := Target.ToBytes;
-  if Length(Result) <> Size then
+  if Used <> Size then
     raise EPit.Create('corrupt delta');
 end;
 
@@ -206,7 +228,6 @@ begin
   FPath := APath;
   FSource := ASource;
   FCache := TDictionary<Integer, TRawObject>.Create;
-  SetLength(FHead, HeadSize);
   LoadIndex;
 end;
 
@@ -215,8 +236,7 @@ begin
   inherited Create;
   FSource := ASource;
   FCache := TDictionary<Integer, TRawObject>.Create;
-  SetLength(FHead, HeadSize);
-  FStream := TBytesStream.Create(Contents);
+  FBytes := Contents;
 end;
 
 destructor TPack.Destroy;
@@ -237,14 +257,15 @@ begin
     raise EPit.CreateFmt('index file %s.idx is too small', [FPath]);
 end;
 
-function TPack.Stream: TMemoryStream;
+function TPack.Bytes: TBytes;
 begin
-  if FStream = nil then
+  if FBytes = nil then
   begin
-    FStream := TMemoryStream.Create;
-    FStream.LoadFromFile(FPath + '.pack');
+    FBytes := ReadFile(FPath + '.pack');
+    if Length(FBytes) < 32 then
+      raise EPit.CreateFmt('pack %s.pack is too short', [FPath]);
   end;
-  Result := FStream;
+  Result := FBytes;
 end;
 
 function TPack.IdAt(Position: Integer): TOid;
@@ -314,19 +335,18 @@ function TPack.ReadEntry(Offset: Integer): TPackEntry;
 begin
   Result := Default(TPackEntry);
   Result.Offset := Offset;
-  var Source := Stream;
-  Source.Position := Offset;
-  if Source.Read(FHead, HeadSize) < 2 then
+  var Source := Bytes;
+  if (Offset < 12) or (Offset + 22 > Length(Source)) then
     raise EPit.Create('pack is too short');
-  var At := 0;
-  var B := Integer(FHead[0]);
+  var At := Offset;
+  var B := Integer(Source[At]);
   Inc(At);
   var Code := (B shr 4) and 7;
   var Size := Int64(B and 15);
   var Shift := 4;
   while B >= $80 do
   begin
-    B := FHead[At];
+    B := Source[At];
     Inc(At);
     Size := Size or Int64(B and $7F) shl Shift;
     Inc(Shift, 7);
@@ -339,12 +359,12 @@ begin
     6:
     begin
       Result.EntryKind := TPackEntryKind.OffsetDelta;
-      B := FHead[At];
+      B := Source[At];
       Inc(At);
       var Distance := Int64(B and $7F);
       while B >= $80 do
       begin
-        B := FHead[At];
+        B := Source[At];
         Inc(At);
         Distance := ((Distance + 1) shl 7) or (B and $7F);
       end;
@@ -355,19 +375,19 @@ begin
     7:
     begin
       Result.EntryKind := TPackEntryKind.RefDelta;
-      Result.BaseId := TOid.FromBytes(FHead, At);
+      Result.BaseId := TOid.FromBytes(Source, At);
       Inc(At, 20);
     end;
   else
     raise EPit.CreateFmt('unknown object type %d at offset %d in pack', [Code, Offset]);
   end;
-  Result.DataOffset := Offset + At;
+  Result.DataOffset := At;
 end;
 
 function TPack.ReadStored(const Entry: TPackEntry): TBytes;
 begin
-  Stream.Position := Entry.DataOffset;
-  Result := InflateSized(Stream, Entry.Size);
+  FStop := Entry.DataOffset;
+  Result := InflateAt(Bytes, FStop, Length(FBytes) - 20, Entry.Size);
 end;
 
 procedure TPack.Remember(Offset: Integer; const Item: TRawObject);
@@ -433,15 +453,43 @@ begin
   end;
 end;
 
-function TPack.HeadAt(Offset: Integer; out Size: Integer): TObjectKind;
+function TPack.KindAt(Offset: Integer): TObjectKind;
+begin
+  Result := TObjectKind.Unknown;
+  var At := Offset;
+  while True do
+  begin
+    var Entry := ReadEntry(At);
+    case Entry.EntryKind of
+      TPackEntryKind.Whole: Exit(Entry.Kind);
+      TPackEntryKind.OffsetDelta: At := Entry.BaseOffset;
+    else
+      var Position := -1;
+      if FCount > 0 then
+        Position := Find(Entry.BaseId);
+      if Position < 0 then
+        Exit(FSource.ReadBase(Entry.BaseId).Kind);
+      At := OffsetAt(Position);
+    end;
+  end;
+end;
+
+function TPack.SizeAt(Offset: Integer): Integer;
 begin
   var Entry := ReadEntry(Offset);
-  Size := Entry.Size;
   if Entry.EntryKind = TPackEntryKind.Whole then
-    Exit(Entry.Kind);
-  var Item := ReadAt(Offset);
-  Size := Length(Item.Data);
-  Result := Item.Kind;
+    Exit(Entry.Size);
+  // A delta starts with the sizes of its base and of its result
+  var Delta := ReadStored(Entry);
+  var At := 0;
+  ReadDeltaSize(Delta, At);
+  Result := ReadDeltaSize(Delta, At);
+end;
+
+function TPack.HeadAt(Offset: Integer; out Size: Integer): TObjectKind;
+begin
+  Size := SizeAt(Offset);
+  Result := KindAt(Offset);
 end;
 
 end.

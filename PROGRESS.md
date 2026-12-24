@@ -10,7 +10,7 @@
 - [x] 4. 3-way merge、コンフリクト、cherry-pick, rebase(非対話)
 - [x] 5. pack の読み書き(デルタ含む), gc, fsck
 - [x] 6. smart HTTP での clone, fetch, push
-- [ ] 7. 性能
+- [x] 7. 性能
 
 ## 動かし方
 
