@@ -54,9 +54,14 @@ procedure ShowLocalChanges(const Repo: TRepo; const Index: TIndex; const Tree: T
 begin
   // One line for each path that differs from the new commit
   var Lines := TDictionary<string, Char>.Create;
+  // The modes in the commit
+  var Modes := TDictionary<string, Integer>.Create;
   try
     for var Change in DiffTreeIndex(Repo.Objects, Repo.HeadTree, Index) do
+    begin
       Lines.AddOrSetValue(Change.Path, Change.Status);
+      Modes.AddOrSetValue(Change.Path, Change.OldMode);
+    end;
     for var Change in Tree.Changes(Index, nil, False) do
       if (Change.Status = 'D') and Lines.ContainsKey(Change.Path) and
           (Lines[Change.Path] = 'A') then
@@ -65,13 +70,16 @@ begin
       else if (Change.Status = 'D') and Index.IsAnnounced(Change.Path) then
         Continue
       else if not Lines.ContainsKey(Change.Path) or (Change.Status = 'D') then
-        Lines.AddOrSetValue(Change.Path, Change.Status);
+        Lines.AddOrSetValue(Change.Path, Change.Status)
+      else if Modes[Change.Path] <> 0 then
+        Lines[Change.Path] := StatusOf(Modes[Change.Path], Change.NewMode);
     var Paths := Lines.Keys.ToArray;
     TArray.Sort<string>(Paths);
     for var Path in Paths do
       EmitLine(Lines[Path] + #9 + QuotePath(Path));
   finally
     Lines.Free;
+    Modes.Free;
   end;
 end;
 
@@ -557,6 +565,8 @@ begin
             Index.Remove(Entry.Path);
           Inc(Result);
         end;
+    if Options.Staged then
+      Index.MakeRoom(Names.ToArray);
   finally
     Names.Free;
   end;

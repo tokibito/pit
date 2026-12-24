@@ -47,27 +47,36 @@ procedure UpdateTracked(
   const Report: TProc<string>
 );
 begin
+  var Changes := Tree.Changes(Index, Spec, False);
   for var Path in Index.UnmergedPaths do
     if Spec.Matches(Path) then
     begin
-      var State := StateOf(Tree.FullPath(Path));
-      if State.Exists and (State.Kind <> TFileKind.fkDirectory) then
-        Index.Put(Tree.StoreFile(Path))
-      else
-        Index.Remove(Path);
-      Report('add ''' + Path + '''');
+      var Change := Default(TChange);
+      Change.Path := Path;
+      Change.Status := 'U';
+      Changes := Changes + [Change];
     end;
-  for var Change in Tree.Changes(Index, Spec, False) do
-    if Change.Status = 'D' then
+  SortChanges(Changes);
+  for var Change in Changes do
+  begin
+    var IsGone := Change.Status = 'D';
+    if Change.Status = 'U' then
+    begin
+      var State := StateOf(Tree.FullPath(Change.Path));
+      IsGone := not State.Exists or (State.Kind = TFileKind.fkDirectory);
+    end;
+    if IsGone then
     begin
       Index.Remove(Change.Path);
       Report('remove ''' + Change.Path + '''');
-    end
-    else
-    begin
-      Index.Put(Tree.StoreFile(Change.Path, Change.OldMode));
-      Report('add ''' + Change.Path + '''');
+      Continue;
     end;
+    if Change.Status = 'U' then
+      Index.Put(Tree.StoreFile(Change.Path))
+    else
+      Index.Put(Tree.StoreFile(Change.Path, Change.OldMode));
+    Report('add ''' + Change.Path + '''');
+  end;
 end;
 
 function RunAdd(const Context: TContext): Integer;
@@ -267,15 +276,27 @@ begin
     if Text <> '' then
       raise EPit.CreateError(Text);
   end;
-  for var Path in Paths.ToArray do
-  begin
-    if not Args.Has('quiet') then
-      EmitLine('rm ''' + Path + '''');
-    if Args.Has('dry-run') then
-      Continue;
-    Index.Remove(Path);
-    if not Args.Has('cached') then
-      Tree.Remove(Path);
+  var Versions := TDictionary<string, Integer>.Create;
+  try
+    for var Path in Paths.ToArray do
+      Versions.Add(Path, 0);
+    for var Entry in Index.Entries do
+      if Versions.ContainsKey(Entry.Path) then
+        Versions[Entry.Path] := Versions[Entry.Path] + 1;
+    for var Path in Paths.ToArray do
+    begin
+      if not Args.Has('quiet') then
+        // One line for each version of an unmerged file
+        for var I := 1 to Versions[Path] do
+          EmitLine('rm ''' + Path + '''');
+      if Args.Has('dry-run') then
+        Continue;
+      Index.Remove(Path);
+      if not Args.Has('cached') then
+        Tree.Remove(Path);
+    end;
+  finally
+    Versions.Free;
   end;
   if not Args.Has('dry-run') then
     Index.Save;
@@ -812,6 +833,7 @@ begin
       for var Entry in Index.Entries do
         if Spec.Matches(Entry.Path) and not Files.ContainsKey(Entry.Path) then
           Index.Remove(Entry.Path);
+      Index.MakeRoom(Files.Keys.ToArray);
       for var Item in Files.Values do
       begin
         var Entry: TIndexEntry;

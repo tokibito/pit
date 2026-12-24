@@ -246,7 +246,11 @@ begin
         end;
     else
       if Chance(20) then
-        FPair.Write('.gitignore', Pick(['*.o'#10, 'doc/'#10'!doc/a'#10, '/a'#10'*.txt'#10]));
+      begin
+        var Text := Pick(['*.o'#10, 'doc/'#10'!doc/a'#10, '/a'#10'*.txt'#10]);
+        if not DirectoryExists(FPair.Sandbox.PathOf('g/.gitignore')) then
+          FPair.Write('.gitignore', Text);
+      end;
     end;
 end;
 

@@ -70,6 +70,9 @@ function DetectRenames(
   const ReadNew: TContentReader = nil
 ): TArray<TChange>;
 
+// M, or T when a file became a link or the other way round
+function StatusOf(OldMode, NewMode: Integer): Char;
+
 // How much of the contents is the same, from 0 to MaxSimilarity
 function Similarity(const A, B: TBytes): Integer;
 
@@ -144,7 +147,6 @@ begin
   Result.NewId := NewId;
 end;
 
-// M, or T when a file became a link or the other way round
 function StatusOf(OldMode, NewMode: Integer): Char;
 begin
   Result := 'M';

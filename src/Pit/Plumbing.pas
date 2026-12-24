@@ -452,6 +452,7 @@ begin
       raise EPit.Create(
         Parts[2] + ': cannot add to the index - missing --add option?'
       );
+    Index.MakeRoom([Parts[2]]);
     Index.Put(MakeEntry(Parts[2], OctalToInt(Parts[0]), TOid.Parse(Parts[1])));
     Index.Save;
     Exit(0);
