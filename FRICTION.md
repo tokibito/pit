@@ -285,3 +285,32 @@ end.
 ```
 
 迂回: Git の書き方に合わせた `TArgs`(`src/Pit/Output.pas`)を書いた。
+
+## F-17 不具合・高: 動的配列の `Delete` と `Insert` に変数の位置や個数を渡すと、別の値が使われる
+
+位置か個数がローカル変数や引数のとき、間違った要素を消す、何も消さない、または範囲外の例外になる。
+警告もエラーもなく配列の中身が壊れる。定数や式(`At + 0`)なら正しい。
+
+```pascal
+program F17;
+procedure Remove(At, Count: Integer);
+begin
+  var L: TArray<Integer> := [10, 11, 12, 13];
+  Delete(L, 1, Count);
+  for var X in L do Write(X, ' '); // 期待: 10 12 13   実際: 10 11 12 13
+  WriteLn;
+  L := [10, 11, 12, 13];
+  Delete(L, At, Count); // 期待: 10 12 13   実際: ERangeError (index 13)
+end;
+begin
+  Remove(1, 1);
+end.
+```
+
+`puy check --dump ir` には引数を連続したレジスターへ移す `Move t10, t7` があるが、
+`--dump bytecode` では `ArrDelete r7` の前の `r8` と `r9` への `Move` が消えている。命令が後続の
+レジスターを読むことを、不要な `Move` を消す処理が知らないように見える(`crates/puy-core/src/codegen/`)。
+`Insert(X, L, At)` にも同じ症状がある。文字列の `Delete` / `Insert`、`Exchange` は正しい。
+
+迂回: `Copy(L, 0, At) + Copy(L, At + Count, Length(L))` と書く。`pit` では配列の `Delete` と `Insert` を
+使わない。

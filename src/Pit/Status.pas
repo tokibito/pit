@@ -21,6 +21,7 @@ type
     procedure Header(ForCommit: Boolean);
     procedure TrackingLines(const Branch: string);
     procedure OperationLines;
+    procedure TodoLines(const Folder: string);
     procedure ShowPath(const Mark, Path: string);
   public
     Index: TIndex;
@@ -56,6 +57,7 @@ uses
   Pit.History,
   Pit.Oid,
   Pit.Output,
+  Pit.Pack,
   Pit.Refs,
   Pit.Revisions,
   System.Generics.Collections,
@@ -110,7 +112,7 @@ begin
     ARepo.Objects,
     DiffTreeIndex(ARepo.Objects, ARepo.HeadTree, Index)
   );
-  if not Spec.IsEmpty then
+  if (Spec <> nil) and not Spec.IsEmpty then
   begin
     var Kept := TVec<TChange>.Create;
     for var Change in Staged do
@@ -121,7 +123,7 @@ begin
   var Tree := TWorkTree.Create(ARepo);
   Unstaged := Tree.Changes(Index, Spec, True);
   for var Path in Index.UnmergedPaths do
-    if Spec.Matches(Path) then
+    if (Spec = nil) or Spec.Matches(Path) then
       Unmerged := Unmerged + [Path];
   if ShowUntracked then
   begin
@@ -210,13 +212,17 @@ begin
       begin
         var Text := Entries[I].Message;
         var Target := Text.Substring(Text.LastIndexOf(' to ') + 4);
-        if TOid.TryParse(Target, Entries[I].OldId) then
-          Name := FRepo.Objects.Abbreviate(Entries[I].NewId)
-        else if FRepo.Refs.Exists('refs/tags/' + Target) or
-            FRepo.Refs.Exists('refs/remotes/' + Target) then
-          Name := Target
-        else
-          Name := FRepo.Objects.Abbreviate(Entries[I].NewId);
+        Name := FRepo.Objects.Abbreviate(Entries[I].NewId);
+        // The reference that was given, as long as it has not moved
+        var Full := FullRefName(FRepo, Target);
+        var Id: TOid;
+        if Full.StartsWith('refs/') and FRepo.Refs.TryRead(Full, Id) and
+            FRepo.Objects.TryPeel(Id, TObjectKind.Commit, Id) and (Id = Entries[I].NewId) then
+        begin
+          Name := Full;
+          if not Full.StartsWith('refs/heads/') then
+            Name := ShortRefName(Full);
+        end;
         if Entries[I].NewId <> Head then
           Word := 'from';
         Break;
@@ -229,6 +235,60 @@ begin
       Emit(#10'Initial commit'#10#10)
     else
       Emit(#10'No commits yet'#10#10);
+end;
+
+// What a rebase has done and what is left
+procedure TStatus.TodoLines(const Folder: string);
+const
+  Shown = 2;
+begin
+  var Load: TFunc<string, TArray<string>> :=
+      function(Name: string): TArray<string>
+      begin
+        Result := [];
+        if not IsFile(Folder + '/' + Name) then
+          Exit;
+        for var Line in ReadText(Folder + '/' + Name).Split([NewLine]) do
+        begin
+          if (Line = '') or Line.StartsWith('#') then
+            Continue;
+          var Words := Line.Split([' ']);
+          var Id: TOid;
+          if (Length(Words) > 1) and TOid.TryParse(Words[1], Id) then
+            Words[1] := FRepo.Objects.Abbreviate(Id);
+          Result := Result + ['   ' + string.Join(' ', Words)];
+        end;
+      end;
+  var Done := Load('done');
+  var Next := Load('git-rebase-todo');
+  if Length(Done) = 0 then
+    EmitLine('No commands done.')
+  else
+  begin
+    if Length(Done) = 1 then
+      EmitLine('Last command done (1 command done):')
+    else
+      EmitLine('Last commands done (' + Length(Done).ToString + ' commands done):');
+    var First := Length(Done) - Shown;
+    if First < 0 then
+      First := 0;
+    for var Line in Copy(Done, First, Shown) do
+      EmitLine(Line);
+    if Length(Done) > Shown then
+      EmitLine('  (see more in file .git/rebase-merge/done)');
+  end;
+  if Length(Next) = 0 then
+    EmitLine('No commands remaining.')
+  else
+  begin
+    if Length(Next) = 1 then
+      EmitLine('Next command to do (1 remaining command):')
+    else
+      EmitLine('Next commands to do (' + Length(Next).ToString + ' remaining commands):');
+    for var Line in Copy(Next, 0, Shown) do
+      EmitLine(Line);
+    EmitLine('  (use "git rebase --edit-todo" to view and edit)');
+  end;
 end;
 
 procedure TStatus.OperationLines;
@@ -272,7 +332,8 @@ begin
       var Folder := FRepo.GitPath('rebase-merge');
       var Onto := TOid.Parse(ReadText(Folder + '/onto').Trim);
       var Branch := ReadText(Folder + '/head-name').Trim;
-      EmitLine('rebase in progress; onto ' + FRepo.Objects.Abbreviate(Onto));
+      EmitLine('interactive rebase in progress; onto ' + FRepo.Objects.Abbreviate(Onto));
+      TodoLines(Folder);
       if Branch.StartsWith('refs/heads/') then
         EmitLine(
           'You are currently rebasing branch ''' + ShortRefName(Branch) + ''' on ''' +

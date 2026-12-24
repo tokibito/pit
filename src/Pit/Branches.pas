@@ -83,7 +83,7 @@ begin
   if Index.HasConflicts and not Force then
   begin
     for var Path in Index.UnmergedPaths do
-      EmitLine(Path + ': needs merge');
+      Note(Path + ': needs merge');
     raise EPit.CreateError('you need to resolve your current index first');
   end;
   var OldName := HeadName(Repo);
@@ -100,7 +100,7 @@ begin
     Repo.Refs.SetSymbolic('HEAD', Branch);
     Repo.Refs.LogOnly('HEAD', OldId, Id, 'checkout: moving from ' + OldName + ' to ' + Given);
   end
-  else
+  else if (Repo.Refs.HeadBranch <> '') or (Id <> OldId) then
     Repo.Refs.UpdateDirect('HEAD', Id, 'checkout: moving from ' + OldName + ' to ' + Given);
   if Force or (CurrentOperation(Repo) <> TOperation.Rebasing) then
     ClearOperation(Repo);
@@ -900,8 +900,11 @@ begin
     Repo.Refs.SetSymbolic('HEAD', NewFull);
     // The branch goes and comes back in the log of HEAD
     var Id := Repo.HeadCommit;
+    var Between := TOid.Zero;
+    if OldName = NewName then
+      Between := Id;
     Repo.Refs.LogOnly('HEAD', Id, TOid.Zero, Message);
-    Repo.Refs.LogOnly('HEAD', TOid.Zero, Id, Message);
+    Repo.Refs.LogOnly('HEAD', Between, Id, Message);
   end;
   if OldName <> NewName then
     RenameConfigSection(Repo.GitPath('config'), 'branch.' + OldName, 'branch.' + NewName);

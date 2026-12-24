@@ -18,6 +18,7 @@ uses
   Pit.Branches,
   Pit.Command,
   Pit.Files,
+  Pit.Merging,
   Pit.Output,
   Pit.Plumbing,
   System.IOUtils,
@@ -27,6 +28,7 @@ procedure RegisterAll;
 begin
   RegisterBasic;
   RegisterBranches;
+  RegisterMerging;
   RegisterPlumbing;
 end;
 

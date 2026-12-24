@@ -25,6 +25,8 @@ type
     FTree: TWorkTree;
     FDirty: TVec<string>;
     FUntracked: TVec<string>;
+    // Untracked files that would be deleted
+    FLost: TVec<string>;
     procedure CheckAbsent(const Path: string; const Ignored: TIgnoreTest);
     function IsClean(const Path: string): Boolean;
     procedure RaiseBlocked(Reason: TCheckoutReason);
@@ -62,6 +64,7 @@ begin
   FTree := TWorkTree.Create(ARepo);
   FDirty := TVec<string>.Create;
   FUntracked := TVec<string>.Create;
+  FLost := TVec<string>.Create;
 end;
 
 function TCheckout.IsClean(const Path: string): Boolean;
@@ -117,7 +120,7 @@ end;
 
 procedure TCheckout.RaiseBlocked(Reason: TCheckoutReason);
 begin
-  if (FDirty.Count = 0) and (FUntracked.Count = 0) then
+  if (FDirty.Count = 0) and (FUntracked.Count = 0) and (FLost.Count = 0) then
     Exit;
   var Operation := 'checkout';
   var Before := 'switch branches';
@@ -138,6 +141,14 @@ begin
     Text := Text + 'The following untracked working tree files would be overwritten by ' +
         Operation + ':'#10#9 + string.Join(#10#9, FUntracked.ToArray) +
         #10'Please move or remove them before you ' + Before + '.'#10;
+  end;
+  if FLost.Count > 0 then
+  begin
+    if Text <> '' then
+      Text := Text + 'error: ';
+    Text := Text + 'The following untracked working tree files would be removed by ' + Operation +
+        ':'#10#9 + string.Join(#10#9, FLost.ToArray) + #10'Please move or remove them before you ' +
+        Before + '.'#10;
   end;
   raise EPit.CreateError(Text + 'Aborting');
 end;
@@ -168,7 +179,12 @@ begin
     if Change.Status = 'D' then
     begin
       if not InIndex then
+      begin
+        if StateOf(FRepo.FullPath(Change.Path)).Exists and
+            not Ignore.IsIgnored(Change.Path, False) then
+          FLost.Add(Change.Path);
         Continue;
+      end;
       if (Entry.Id <> Change.OldId) or (Entry.Mode <> Change.OldMode) or
           not IsClean(Change.Path) then
         FDirty.Add(Change.Path)
