@@ -407,6 +407,8 @@ type
     FFolders: THashSet<string>;
     // Files that were moved because their directory was renamed, with the side they are from
     FMoved: TDictionary<string, Integer>;
+    // Where these files were
+    FMovedFrom: TDictionary<string, string>;
     FHasOther: Boolean;
     function TripleOf(const Path: string): TTriple;
     procedure Say(const Path, Text: string);
@@ -481,6 +483,7 @@ begin
   FMessages := TDictionary<string, string>.Create;
   FFolders := THashSet<string>.Create;
   FMoved := TDictionary<string, Integer>.Create;
+  FMovedFrom := TDictionary<string, string>.Create;
 end;
 
 destructor TTreeMerger.Destroy;
@@ -492,6 +495,7 @@ begin
   FMessages.Free;
   FFolders.Free;
   FMoved.Free;
+  FMovedFrom.Free;
   inherited Destroy;
 end;
 
@@ -633,10 +637,18 @@ begin
   end;
   var Options := FOptions;
   // The names of the file when they are not the same
-  if OursPath <> TheirsPath then
+  var OurName := OursPath;
+  var TheirName := TheirsPath;
+  var Side: Integer;
+  if FMoved.TryGetValue(Path, Side) then
+    if (Side = 1) and (OurName = Path) then
+      OurName := FMovedFrom[Path]
+    else if (Side = 2) and (TheirName = Path) then
+      TheirName := FMovedFrom[Path];
+  if OurName <> TheirName then
   begin
-    Options.Labels.Ours := Options.Labels.Ours + ':' + OursPath;
-    Options.Labels.Theirs := Options.Labels.Theirs + ':' + TheirsPath;
+    Options.Labels.Ours := Options.Labels.Ours + ':' + OurName;
+    Options.Labels.Theirs := Options.Labels.Theirs + ':' + TheirName;
     Options.Labels.Base := Options.Labels.Base + ':' + BasePath;
   end;
   var Merged := MergeTexts(BaseData, OurData, TheirData, Options);
@@ -1211,6 +1223,7 @@ begin
       Changes[I].OldPath := NewPath;
       Moves.Add(Path, NewPath);
       FMoved.AddOrSetValue(NewPath, Side);
+      FMovedFrom.AddOrSetValue(NewPath, Path);
       Put(Path, Default(TVersion), 0);
       if Side = 1 then
         Put(NewPath, VersionOf(Changes[I].NewMode, Changes[I].NewId), 1);

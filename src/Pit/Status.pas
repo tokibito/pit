@@ -111,10 +111,8 @@ begin
   FRepo := ARepo;
   ARepo.NeedWorkTree;
   Index := TIndex.Create(ARepo.IndexPath, ARepo.WorkTree);
-  Staged := DetectRenames(
-    ARepo.Objects,
-    DiffTreeIndex(ARepo.Objects, ARepo.HeadTree, Index)
-  );
+  // As for a diff only the renames between the wanted paths count
+  Staged := DiffTreeIndex(ARepo.Objects, ARepo.HeadTree, Index);
   if (Spec <> nil) and not Spec.IsEmpty then
   begin
     var Kept := TVec<TChange>.Create;
@@ -123,6 +121,7 @@ begin
         Kept.Add(Change);
     Staged := Kept.ToArray;
   end;
+  Staged := DetectRenames(ARepo.Objects, Staged);
   var Tree := TWorkTree.Create(ARepo);
   Unstaged := DetectRenames(
     ARepo.Objects,

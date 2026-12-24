@@ -26,6 +26,141 @@ const
       ''';
 
 [Test]
+procedure ComparesDuringAConflict;
+begin
+  TPair.Create.Script(
+    '''
+    write a '1\n'
+    write b '1\n'
+    write m '1\n'
+    write e '1\n'
+    write z '1\n'
+    git add .
+    git commit -m one
+    git switch -c x
+    write b '2\n'
+    write m '2\n'
+    write n '2\n'
+    git rm e
+    git add .
+    git commit -m x
+    git switch main
+    git rm b
+    write m '3\n'
+    write n '3\n'
+    write e '3\n'
+    git add .
+    git commit -m three
+    git merge x
+    append a 'more\n'
+    append z 'more\n'
+    git diff
+    git diff --stat
+    git diff --raw
+    git diff --name-status
+    git diff -p --stat
+    git diff HEAD
+    git diff --stat HEAD
+    git diff --raw HEAD
+    git diff --name-status HEAD
+    git diff -p --stat HEAD
+    git diff HEAD~1
+    git diff --stat HEAD~1
+    git diff --raw HEAD~1
+    git diff --name-status HEAD~1
+    git diff -p --stat HEAD~1
+    git diff --cached
+    git diff --stat --cached
+    git diff --raw --cached
+    git diff --name-status --cached
+    git diff -p --stat --cached
+    git diff --cached HEAD~1
+    git diff --stat --cached HEAD~1
+    git diff --raw --cached HEAD~1
+    git diff --name-status --cached HEAD~1
+    git diff -p --stat --cached HEAD~1
+    '''
+  );
+end;
+
+[Test]
+procedure RestoresUnmergedPaths;
+begin
+  TPair.Create.Script(
+    '''
+    write a '1\n'
+    write b '1\n'
+    write c '1\n'
+    git add .
+    git commit -m one
+    git switch -c x
+    write a '2\n'
+    write b '2\n'
+    write n '2\n'
+    git add .
+    git commit -m x
+    git switch main
+    write a '3\n'
+    git rm b
+    write n '3\n'
+    git add .
+    git commit -m three
+    git merge x
+    git restore --source HEAD --staged --worktree .
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    git restore --source HEAD~1 --staged .
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    git restore --source x --staged --worktree .
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    git restore --source HEAD~1 a
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    git restore --source HEAD~1 n
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    git restore .
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    git restore --ignore-unmerged .
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    git checkout HEAD~1 -- .
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    git checkout --no-overlay HEAD~1 -- .
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    git checkout -f -- a c
+    git ls-files -s
+    git diff
+    git reset -q --hard main
+    git merge x
+    '''
+  );
+end;
+
+[Test]
 procedure QuitsAndSwitchesDuringAnOperation;
 begin
   TPair.Create.Script(

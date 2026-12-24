@@ -58,7 +58,13 @@ begin
     for var Change in DiffTreeIndex(Repo.Objects, Repo.HeadTree, Index) do
       Lines.AddOrSetValue(Change.Path, Change.Status);
     for var Change in Tree.Changes(Index, nil, False) do
-      if not Lines.ContainsKey(Change.Path) or (Change.Status = 'D') then
+      if (Change.Status = 'D') and Lines.ContainsKey(Change.Path) and
+          (Lines[Change.Path] = 'A') then
+        // Neither in the commit nor in the work tree
+        Lines.Remove(Change.Path)
+      else if (Change.Status = 'D') and Index.IsAnnounced(Change.Path) then
+        Continue
+      else if not Lines.ContainsKey(Change.Path) or (Change.Status = 'D') then
         Lines.AddOrSetValue(Change.Path, Change.Status);
     var Paths := Lines.Keys.ToArray;
     TArray.Sort<string>(Paths);
@@ -455,6 +461,8 @@ begin
   var Spec := TPathSpec.Create(Repo, Paths);
   var Wanted := TVec<TIndexEntry>.Create;
   var Names := THashSet<string>.Create;
+  // The paths of conflicts that cannot be restored
+  var Blocked: TArray<string> := [];
   Result := 0;
   try
     if Options.Tree.IsZero then
@@ -486,8 +494,8 @@ begin
           end;
           Wanted.Add(Side);
         end
-        else if not Options.IgnoreUnmerged then
-          raise EPit.CreateError('path ''' + Entry.Path + ''' is unmerged');
+        else if Names.Add(Entry.Path) then
+          Blocked := Blocked + [Entry.Path];
       end;
     end
     else
@@ -501,9 +509,17 @@ begin
       // A path that is only in the index is known too
       if Options.Exact then
         for var Entry in Index.Entries do
-          Spec.Matches(Entry.Path);
+          if Spec.Matches(Entry.Path) and (Entry.Stage > 0) and Names.Add(Entry.Path) then
+            Blocked := Blocked + [Entry.Path];
     end;
     Spec.CheckAllMatched;
+    var Severity := 'error';
+    if Options.IgnoreUnmerged then
+      Severity := 'warning';
+    for var Path in Blocked do
+      Note(Severity + ': path ''' + Path + ''' is unmerged');
+    if (Length(Blocked) > 0) and not Options.IgnoreUnmerged then
+      raise EPit.CreateSilent(1);
 
     if Options.Exact and not Options.Tree.IsZero then
       for var Entry in Index.Entries do
