@@ -1014,16 +1014,16 @@ begin
     Resolve(Triple);
 end;
 
-// Where a deleted file went matters when the other side has changed it, or has added files to its
-// directory, which may have been renamed
+// Where a deleted file went matters when the other side has changed or deleted it, or has added
+// files to its directory, which may have been renamed
 function RelevantFor(const Others: TArray<TChange>): TSourceFilter;
 begin
   var Paths: TArray<string> := [];
   var Folders: TArray<string> := [];
   for var Change in Others do
-    if (Change.Status = 'M') or (Change.Status = 'T') then
+    if Change.Status <> 'A' then
       Paths := Paths + [Change.Path]
-    else if Change.Status = 'A' then
+    else
     begin
       var Parent := ParentOf(Change.Path);
       while Parent <> '' do
