@@ -1174,7 +1174,7 @@ begin
         Repo.Refs.SetSymbolic('HEAD', Branch);
         Repo.Refs.LogOnly('HEAD', Head, OldId, RebaseAction + ' (abort): returning to ' + Branch);
       end
-      else
+      else if (Repo.Refs.HeadBranch <> '') or (Head <> OldId) then
         Repo.Refs.UpdateDirect(
           'HEAD',
           OldId,

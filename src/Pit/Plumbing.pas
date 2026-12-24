@@ -388,11 +388,13 @@ begin
   var ShowsAll := Args.Has('cached') or ShowsStage or
       not (Args.Has('others') or Args.Has('deleted') or Args.Has('modified'));
   var Changed := TDictionary<string, string>.Create;
+  var Tree: TWorkTree := nil;
   try
     if Args.Has('deleted') or Args.Has('modified') then
     begin
       Repo.NeedWorkTree;
-      for var Change in TWorkTree.Create(Repo).Changes(Index, nil, False) do
+      Tree := TWorkTree.Create(Repo);
+      for var Change in Tree.Changes(Index, nil, False) do
         Changed.AddOrSetValue(Change.Path, Change.Status);
     end;
     for var Entry in Index.Entries do
@@ -402,6 +404,17 @@ begin
       var Status := '';
       if not Changed.TryGetValue(Entry.Path, Status) then
         Status := '';
+      // Each version of a conflict is compared with the file on its own
+      if (Entry.Stage > 0) and (Args.Has('deleted') or Args.Has('modified')) then
+      begin
+        var State := StateOf(Repo.FullPath(Entry.Path));
+        if not State.Exists then
+          Status := 'D'
+        else if (State.Kind = TFileKind.fkDirectory) or
+            (Tree.ModeOf(Entry.Path, State) <> Entry.Mode) or
+            (HashObject(TObjectKind.Blob, Tree.ReadContents(Entry.Path, State)) <> Entry.Id) then
+          Status := 'M';
+      end;
       var Times := 0;
       if ShowsAll then
         Inc(Times);

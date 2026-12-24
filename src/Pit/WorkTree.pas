@@ -179,7 +179,8 @@ begin
     Exit(TWorkState.TypeChanged);
   if (NewId <> Entry.Id) or (NewMode <> Entry.Mode) or Entry.IntentToAdd then
     Exit(TWorkState.Modified);
-  if (State.Size <> Entry.Size) or (State.Modified <> Entry.Modified) then
+  if (State.Size <> Entry.Size) or (State.Modified <> Entry.Modified) or
+      Index.IsTouched(Entry.Path) then
   begin
     Entry.SetState(State);
     Refreshed := True;

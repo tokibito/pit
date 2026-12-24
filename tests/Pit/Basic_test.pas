@@ -528,4 +528,43 @@ begin
   Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
 end;
 
+[Test]
+procedure FindsChangesThatKeepTheTime;
+begin
+  // As cp -p and rsync -t do it, long after the index was written
+  var Pair := TPair.Create;
+  Pair.Script(
+    '''
+    write a 1
+    write b 1
+    '''
+  );
+  Sleep(1100);
+  Pair.Script(
+    '''
+    git add a
+    git commit -m one
+    '''
+  );
+  var Sides: TArray<string> := ['g', 'p'];
+  var Stamp: TArray<string> := ['-r', 'a', 'stamp'];
+  var Back: TArray<string> := ['-r', 'stamp', 'a'];
+  for var Side in Sides do
+    Pair.Sandbox.Tool('touch', Side, Stamp);
+  Pair.Write('a', '2');
+  for var Side in Sides do
+    Pair.Sandbox.Tool('touch', Side, Back);
+  Pair.Remove('stamp');
+  Pair.Script('git status -s');
+  // The next index is newer than the change
+  Pair.Ok('add b');
+  Pair.Script(
+    '''
+    git status -s
+    git diff
+    '''
+  );
+  Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
+end;
+
 end.
