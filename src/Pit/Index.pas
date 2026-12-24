@@ -41,6 +41,8 @@ type
     FIsSorted: Boolean;
     FModified: Int64;
     FConflicts: Integer;
+    // The files that were changed after the index was written; nil before it is needed
+    FTouched: THashSet<string>;
     function GetEntries: TArray<TIndexEntry>;
     procedure Parse(const Data: TBytes);
     procedure PutKey(const Key: string; const Entry: TIndexEntry);
@@ -68,6 +70,8 @@ type
     procedure Clear;
     // Whether there is an entry below the directory
     function HasBelow(const Directory: string): Boolean;
+    // Whether the file was changed after the index was written, even when its time tells nothing
+    function IsTouched(const Path: string): Boolean;
     function UnmergedPaths: TArray<string>;
     function HasConflicts: Boolean;
     // Whether the file may have changed after the entry was made without a different time
@@ -141,6 +145,7 @@ end;
 
 destructor TIndex.Destroy;
 begin
+  FTouched.Free;
   FMap.Free;
   inherited Destroy;
 end;
@@ -211,7 +216,7 @@ end;
 function TIndex.MayHideChange(const Entry: TIndexEntry): Boolean;
 begin
   if Entry.Fresh or (Entry.Stage > 0) or (Entry.Size = 0) or (FModified = 0) or
-      (FWorkTree = '') or (Entry.Modified div Second < FModified div Second) then
+      (FWorkTree = '') or not IsRacy(Entry) then
     Exit(False);
   var State := StateOf(JoinPath(FWorkTree, Entry.Path));
   if not State.Exists or (State.Kind <> TFileKind.fkFile) or (State.Size <> Entry.Size) or
@@ -275,6 +280,8 @@ begin
   Target.Add(Hash.HashAsBytes);
   TLockFile.Create(FPath).Commit(Target.ToBytes);
   FModified := StateOf(FPath).Modified;
+  FTouched.Free;
+  FTouched := nil;
 end;
 
 function TIndex.GetEntries: TArray<TIndexEntry>;
@@ -440,8 +447,20 @@ end;
 
 function TIndex.IsRacy(const Entry: TIndexEntry): Boolean;
 begin
-  // By the second: a tool may have set the time back, and ctime is not there to tell
-  Result := Entry.Modified div Second >= FModified div Second;
+  Result := (Entry.Modified div Second >= FModified div Second) or IsTouched(Entry.Path);
+end;
+
+function TIndex.IsTouched(const Path: string): Boolean;
+begin
+  if (FWorkTree = '') or (FModified = 0) then
+    Exit(False);
+  if FTouched = nil then
+  begin
+    FTouched := THashSet<string>.Create;
+    for var Name in ChangedSince(FWorkTree, FPath) do
+      FTouched.Add(Name);
+  end;
+  Result := FTouched.Contains(Path);
 end;
 
 function WriteTreeOf(const Index: TIndex; const Objects: TObjectStore): TOid;

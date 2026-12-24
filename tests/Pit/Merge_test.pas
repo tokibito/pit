@@ -26,6 +26,41 @@ const
       ''';
 
 [Test]
+procedure NestsConflictsOfRenames;
+begin
+  TPair.Create.Script(
+    '''
+    write a '1\n2\n3\n4\n5\n6\n7\n8\n9\n'
+    git add .
+    git commit -m one
+    git switch -c x
+    git mv a b
+    write b '1\n2\n3\n4\nX\n6\n7\n8\n9\n'
+    git commit -a -m x
+    git switch main
+    git mv a c
+    write c '1\n2\n3\n4\nM\n6\n7\n8\n9\n'
+    git commit -a -m c
+    git merge x
+    git ls-files -s -d -m
+    git reset -q --hard
+    git switch -c two HEAD~1
+    write a '1\n2\n3\n4\nM\n6\n7\n8\n9\n'
+    write b 'another\n'
+    git add .
+    git commit -m two
+    git merge x
+    git ls-files -s
+    git reset -q --hard
+    git switch x
+    git merge two
+    rm b
+    git ls-files -d -m
+    '''
+  );
+end;
+
+[Test]
 procedure MergesARenameWithAChangeOfType;
 begin
   TPair.Create.Script(

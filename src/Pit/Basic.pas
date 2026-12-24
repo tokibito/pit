@@ -168,10 +168,20 @@ begin
   if not Args.Has('intent-to-add') then
     UpdateTracked(Index, Tree, Spec, Report)
   else
+  begin
     // Contents are not stored, but files that are gone are taken out
     for var Change in Tree.Changes(Index, Spec, False) do
       if Change.Status = 'D' then
         Index.Remove(Change.Path);
+    for var Path in Index.UnmergedPaths do
+      if Spec.Matches(Path) then
+      begin
+        Index.Remove(Path);
+        var State := StateOf(Repo.FullPath(Path));
+        if State.Exists and (State.Kind <> TFileKind.fkDirectory) then
+          Untracked := Untracked + [Path];
+      end;
+  end;
   for var Path in Untracked do
   begin
     if Path.EndsWith('/') then
@@ -283,6 +293,15 @@ begin
     for var Entry in Index.Entries do
       if Versions.ContainsKey(Entry.Path) then
         Versions[Entry.Path] := Versions[Entry.Path] + 1;
+    // Except when only its own name was given
+    for var Path in Paths.ToArray do
+    begin
+      var IsExact := True;
+      for var Item in Spec.Items do
+        IsExact := IsExact and ((Item.Path = Path) or not Item.Matches(Path));
+      if IsExact then
+        Versions[Path] := 1;
+    end;
     for var Path in Paths.ToArray do
     begin
       if not Args.Has('quiet') then
@@ -787,8 +806,7 @@ begin
   SortChanges(Changes);
   var Lines := '';
   for var Change in Changes do
-    if Change.Status <> 'A' then
-      Lines := Lines + Change.Status + #9 + Change.Path + NewLine;
+    Lines := Lines + Change.Status + #9 + Change.Path + NewLine;
   if Lines <> '' then
     Emit('Unstaged changes after reset:'#10 + Lines);
 end;

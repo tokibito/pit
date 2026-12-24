@@ -33,6 +33,8 @@ type
     Favor: TFavor;
     // How deep in the merge of merge bases this is
     Depth: Integer;
+    // Added to the length of the marks, for a result that is merged once more
+    MoreMarks: Integer;
   end;
 
   TMergedFile = record
@@ -314,7 +316,7 @@ begin
   var AddMark: TProc<Char, string> :=
       procedure(Mark: Char; Name: string)
       begin
-        var Line := StringOfChar(Mark, MarkSize + 2 * Options.Depth);
+        var Line := StringOfChar(Mark, MarkSize + 2 * Options.Depth + Options.MoreMarks);
         if Name <> '' then
           Line := Line + ' ' + Name;
         Target.AddLine(Line);
@@ -409,6 +411,7 @@ type
     FMoved: TDictionary<string, Integer>;
     // Where these files were
     FMovedFrom: TDictionary<string, string>;
+    FMoreMarks: Integer;
     FHasOther: Boolean;
     function TripleOf(const Path: string): TTriple;
     procedure Say(const Path, Text: string);
@@ -636,6 +639,7 @@ begin
     Exit;
   end;
   var Options := FOptions;
+  Options.MoreMarks := FMoreMarks;
   // The names of the file when they are not the same
   var OurName := OursPath;
   var TheirName := TheirsPath;
@@ -669,6 +673,13 @@ begin
       if Change.Status = 'R' then
         TheirRenames.Add(Change.OldPath, Change.Path);
 
+    var SayMerging: TProc<string, TVersion, TVersion, TVersion> :=
+        procedure(Path: string; Base, Ours, Theirs: TVersion)
+        begin
+          if Ours.IsText and not Ours.Same(Theirs) and (Base.Id <> Ours.Id) and
+              (Base.Id <> Theirs.Id) then
+            Say(Path, 'Auto-merging ' + Path);
+        end;
     var Handle: TProc<string, string, Boolean> :=
         procedure(OldPath, NewPath: string; IsOurs: Boolean)
         begin
@@ -710,6 +721,7 @@ begin
             if not New.Ours.Same(Other.Theirs) then
             begin
               var IsClean: Boolean;
+              SayMerging(OldPath, Old.Base, New.Ours, Other.Theirs);
               Merged := MergeContents(
                 OldPath,
                 Old.Base,
@@ -809,6 +821,8 @@ begin
             var IsClean := True;
             var Merged := Mine;
             if not Kept.Same(Old.Base) and not Kept.Same(Mine) then
+            begin
+              SayMerging(OldPath, Old.Base, Mine, Kept);
               if IsOurs then
                 Merged := MergeContents(
                   NewPath,
@@ -831,6 +845,14 @@ begin
                   NewPath,
                   IsClean
                 );
+            end;
+            if not IsClean then
+              Say(
+                OldPath,
+                'CONFLICT (rename involved in collision): rename of ' + OldPath + ' -> ' + NewPath +
+                    ' has content conflicts AND collides with another path; this may result in ' +
+                    'nested conflict markers.'
+              );
             if IsOurs then
               New.Ours := Merged
             else
@@ -855,6 +877,7 @@ begin
           Put(OldPath, Default(TVersion), 0);
         end;
 
+    FMoreMarks := 1;
     for var Change in OurChanges do
       if Change.Status = 'R' then
         Handle(Change.OldPath, Change.Path, True);
@@ -862,6 +885,7 @@ begin
       if Change.Status = 'R' then
         Handle(Change.OldPath, Change.Path, False);
   finally
+    FMoreMarks := 0;
     OurRenames.Free;
     TheirRenames.Free;
   end;

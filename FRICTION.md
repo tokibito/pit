@@ -26,6 +26,9 @@ end.
 
 迂回: `find -printf`、`chmod`、`ln -s` を `Puy.Process` で呼ぶ(`src/Pit/Files.pas`)。
 
+ctime がないことは、不便なだけでなく誤りの元にもなる。更新日時を保ったまま書き換えたファイル(`cp -p` など)を
+見分けられず、`pit` は一時、変更を見落としていた。`find -cnewer` で補っている(DECISIONS.md D-06)。
+
 ## F-02 不足・高: ファイルを排他的に作れない
 
 `TFileMode.fmCreateNew` は「存在を調べてから作る」実装で、`O_CREAT | O_EXCL` ではない。

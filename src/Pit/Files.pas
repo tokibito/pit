@@ -59,6 +59,9 @@ procedure RemoveEmptyDirectories(const Directory, Top: string);
 // The executable files and the links below the given paths of Root (all when there are none).
 // The keys are paths from Root.
 function ReadModes(const Root: string; const Paths: TArray<string>): THostModes;
+// The files below Root whose contents, mode or time was changed (their ctime) after the file
+// Reference was written
+function ChangedSince(const Root, Reference: string): TArray<string>;
 procedure SetExecutable(const Root: string; const Paths: TArray<string>; Executable: Boolean);
 procedure MakeLink(const Target, Path: string);
 
@@ -305,6 +308,25 @@ begin
     end;
     Inc(Start, BatchSize);
   until Start >= Length(Paths);
+end;
+
+function ChangedSince(const Root, Reference: string): TArray<string>;
+begin
+  var Args: TArray<string> := [
+    '.',
+    '-name',
+    '.git',
+    '-prune',
+    '-o',
+    '-not',
+    '-type',
+    'd',
+    '-cnewer',
+    Reference,
+    '-printf',
+    '%P\0'
+  ];
+  Result := TextOf(RunTool('find', Root, Args).Stdout).Split([#0]);
 end;
 
 procedure SetExecutable(const Root: string; const Paths: TArray<string>; Executable: Boolean);
