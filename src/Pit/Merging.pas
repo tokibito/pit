@@ -432,6 +432,11 @@ begin
     Context.Arguments := [];
     Exit(Proc(Context));
   end;
+  if Args.Has('quit') then
+  begin
+    ClearOperation(Repo);
+    Exit(0);
+  end;
   RequireNoOperation(Repo, 'merge');
   var Names := Args.All;
   if Length(Names) = 0 then
@@ -535,6 +540,9 @@ begin
   MergeSettings.Style := StyleOf(Repo);
   MergeSettings.Favor := Options.Favor;
   MergeSettings.Labels.Ours := 'HEAD';
+  var ParentLabel := 'parent of ' + DescribeCommit(Repo, Commit);
+  if Length(Commit.Parents) = 0 then
+    ParentLabel := '(empty tree)';
   var Message := Commit.Message;
   var Base := ParentTree;
   var Theirs := Commit.Tree;
@@ -543,7 +551,7 @@ begin
     Base := Commit.Tree;
     Theirs := ParentTree;
     MergeSettings.Labels.Base := DescribeCommit(Repo, Commit);
-    MergeSettings.Labels.Theirs := 'parent of ' + DescribeCommit(Repo, Commit);
+    MergeSettings.Labels.Theirs := ParentLabel;
     var Title := 'Revert "' + Commit.Subject + '"';
     // Taking back a revert
     if Commit.Subject.StartsWith('Revert "') and
@@ -557,7 +565,7 @@ begin
   end
   else
   begin
-    MergeSettings.Labels.Base := 'parent of ' + DescribeCommit(Repo, Commit);
+    MergeSettings.Labels.Base := ParentLabel;
     MergeSettings.Labels.Theirs := DescribeCommit(Repo, Commit);
     if Options.AddOrigin then
       Message := Chomp(Message) + NewLine + NewLine + '(cherry picked from commit ' + Id.ToHex +
@@ -751,7 +759,7 @@ begin
   Options.AllowEmpty := Args.Has('allow-empty');
   Options.KeepRedundant := Args.Has('keep-redundant-commits');
   Options.Favor := FavorOf(Args);
-  if (Args.Has('abort') or Args.Has('continue') or Args.Has('skip') or Args.Has('quit')) and
+  if (Args.Has('abort') or Args.Has('continue') or Args.Has('skip')) and
       not InProgress then
     raise EPit.CreateError(
       'no cherry-pick or revert in progress'#10'fatal: ' + WordOf(Action) + ' failed',
@@ -759,6 +767,7 @@ begin
     );
   if Args.Has('quit') then
   begin
+    ClearOperation(Repo);
     RemoveTree(Repo.GitPath(Sequencer));
     Exit(0);
   end;

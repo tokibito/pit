@@ -282,6 +282,9 @@ begin
         var Known: TIndexEntry;
         if Index.TryGet(Path, Known) and (Known.Mode = ModeSubmodule) then
           Continue;
+        // A directory where the index has a file is only looked into when all files are wanted
+        if (Mode <> TUntrackedMode.All) and not Ignore.IsIgnoredHere(Path, True) then
+          Continue;
       end;
       var IsIgnored := Inside or Ignore.IsIgnoredHere(Path, True);
       if Index.HasBelow(Path) then

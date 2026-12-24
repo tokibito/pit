@@ -78,15 +78,20 @@ begin
     Result := Repo.HeadCommit.ToHex;
 end;
 
+procedure CheckNoConflicts(const Index: TIndex);
+begin
+  if not Index.HasConflicts then
+    Exit;
+  for var Path in Index.UnmergedPaths do
+    EmitLine(Path + ': needs merge');
+  raise EPit.CreateError('you need to resolve your current index first');
+end;
+
 procedure SwitchTo(const Repo: TRepo; const Id: TOid; const Branch, Given: string; Force: Boolean);
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
-  if Index.HasConflicts and not Force then
-  begin
-    for var Path in Index.UnmergedPaths do
-      Note(Path + ': needs merge');
-    raise EPit.CreateError('you need to resolve your current index first');
-  end;
+  if not Force then
+    CheckNoConflicts(Index);
   var OldName := HeadName(Repo);
   var OldId := Repo.HeadCommit;
   var NewTree := Repo.Objects.ReadCommit(Id).Tree;
@@ -226,15 +231,18 @@ begin
       raise EPit.CreateFmt('''%s'' is not a valid branch name', [Name]);
     // The files first: nothing is made when they cannot be changed
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
-    if Index.HasConflicts then
-      raise EPit.CreateError('you need to resolve your current index first');
+    // Without a starting point the files and their conflicts stay as they are
+    var Moves := (Given <> '') or Force;
+    if Moves then
+      CheckNoConflicts(Index);
     var Checkout := TCheckout.Create(Repo, Index);
     var NewTree := Repo.Objects.ReadCommit(Id).Tree;
     if Force then
       Checkout.Force(NewTree)
-    else
+    else if Moves then
       Checkout.Move(Repo.HeadTree, NewTree);
-    Index.Save;
+    if Moves then
+      Index.Save;
     var OldName := HeadName(Repo);
     CreateBranch(Repo, Name, Start, ForceCreate, Quiet, Track);
     // After a reset of the current branch this is the new commit
@@ -354,6 +362,18 @@ begin
   Repo.NeedWorkTree;
   var Names := Args.All;
   var Force := Args.Has('discard-changes');
+  var Command := '';
+  case CurrentOperation(Repo) of
+    TOperation.Merging: Command := 'merge';
+    TOperation.CherryPicking: Command := 'cherry-pick';
+    TOperation.Reverting: Command := 'revert';
+    TOperation.Rebasing: Command := 'rebase';
+  end;
+  if Command <> '' then
+    raise EPit.CreateFmt(
+      'cannot switch branch while %sing'#10'Consider "git %s --quit" or "git worktree add".',
+      [Command.TrimRight(['e']), Command]
+    );
   var Quiet := Args.Has('quiet');
   if Args.Has('orphan') then
   begin
