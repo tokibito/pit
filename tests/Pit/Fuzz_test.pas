@@ -107,6 +107,10 @@ end;
 [TestCase(4053)]
 [TestCase(4155)]
 [TestCase(4210)]
+[TestCase(6129)]
+[TestCase(6216)]
+[TestCase(6315)]
+[TestCase(7024)]
 procedure AgreesOnFurtherOptions(Seed: Integer);
 begin
   var Options := OptionsOf(Seed);

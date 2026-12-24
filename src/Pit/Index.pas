@@ -61,6 +61,8 @@ type
     // Sets an entry. One of stage 0 replaces the stages of a conflict, and also an entry for one
     // of its parent directories. The caller removes entries below a path that becomes a file.
     procedure Put(const Entry: TIndexEntry);
+    // Removes the entries below paths that are about to become files
+    procedure MakeRoom(const Paths: TArray<string>);
     // Removes all stages
     procedure Remove(const Path: string);
     procedure Clear;
@@ -357,6 +359,30 @@ begin
   if not FMap.ContainsKey(KeyOf(Entry.Path, Entry.Stage)) then
     Inc(FConflicts);
   PutKey(KeyOf(Entry.Path, Entry.Stage), Entry);
+end;
+
+procedure TIndex.MakeRoom(const Paths: TArray<string>);
+begin
+  var Names := THashSet<string>.Create;
+  try
+    for var Path in Paths do
+      Names.Add(Path);
+    for var Entry in Entries do
+    begin
+      var Parent := ParentOf(Entry.Path);
+      while Parent <> '' do
+      begin
+        if Names.Contains(Parent) then
+        begin
+          Remove(Entry.Path);
+          Break;
+        end;
+        Parent := ParentOf(Parent);
+      end;
+    end;
+  finally
+    Names.Free;
+  end;
 end;
 
 procedure TIndex.Remove(const Path: string);

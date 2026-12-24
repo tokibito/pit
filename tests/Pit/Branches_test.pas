@@ -10,6 +10,46 @@ uses
   System.SysUtils;
 
 [Test]
+procedure RestoresAFileInPlaceOfADirectory;
+begin
+  TPair.Create.Script(
+    '''
+    write src 'a file\n'
+    git add .
+    git commit -m one
+    rm src
+    write src/a 'a\n'
+    write src/b 'b\n'
+    git add .
+    git commit -m two
+    git checkout HEAD~1 -- src
+    git ls-files -s
+    git write-tree
+    git reset -q --hard
+    git reset -q HEAD~1 -- src
+    git ls-files -s
+    git reset -q --hard
+    git restore --source HEAD~1 --staged -- src
+    git ls-files -s
+    git reset -q --hard
+    git restore --source HEAD~1 --staged --worktree -- src
+    git ls-files -s
+    git reset -q --hard HEAD~1
+    git checkout HEAD@{1} -- src
+    git ls-files -s
+    git reset -q --hard
+    rm src
+    write src/a 'a\n'
+    write src/b 'b\n'
+    git add src/a
+    git ls-files -s
+    git reset -q --hard HEAD@{1}
+    git reset -q --hard main@{1}
+    '''
+  );
+end;
+
+[Test]
 procedure ReplacesIgnoredFilesInTheWay;
 begin
   TPair.Create.Script(
