@@ -62,6 +62,10 @@ function CompareNumbers(
 // Gives the lines of several texts numbers that are equal for equal lines
 function NumberLines(const Texts: array of TTextLines): TArray<TArray<Integer>>;
 
+// The heading after the second @@: the last line before the hunk that looks like the start of a
+// function, that is with a letter, `_` or `$` in the first column
+function HeadingBefore(const Lines: TTextLines; At: Integer): string;
+
 // Writes the hunks in the unified format
 procedure WriteUnified(const Target: TByteBuilder; const Diff: TTextDiff; Context: Integer);
 
@@ -711,8 +715,6 @@ begin
   );
 end;
 
-// The heading after the second @@: the last line before the hunk that looks like the start of a
-// function, that is with a letter, `_` or `$` in the first column
 function HeadingBefore(const Lines: TTextLines; At: Integer): string;
 begin
   for var I := At - 1 downto 0 do

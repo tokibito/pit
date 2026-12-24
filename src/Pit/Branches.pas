@@ -194,13 +194,17 @@ end;
 // Switches to a new branch, also before the first commit
 procedure SwitchToNew(
   const Repo: TRepo;
-  const Name, Start: string;
+  const Name, Given: string;
   ForceCreate, Force, Quiet: Boolean;
   const Track: string
 );
 begin
   var Full := 'refs/heads/' + Name;
-  if Repo.HeadCommit.IsZero and (Start = 'HEAD') then
+  // Empty for the current commit
+  var Start := Given;
+  if Start = '' then
+    Start := 'HEAD';
+  if Repo.HeadCommit.IsZero and (Given = '') then
   begin
     if not IsValidRefName(Full) then
       raise EPit.CreateFmt('''%s'' is not a valid branch name', [Name]);
@@ -231,13 +235,9 @@ begin
       Checkout.Move(Repo.HeadTree, NewTree);
     Index.Save;
     var OldName := HeadName(Repo);
+    CreateBranch(Repo, Name, Start, ForceCreate, Quiet, Track);
+    // After a reset of the current branch this is the new commit
     var OldId := Repo.HeadCommit;
-    if Exists and (Repo.Refs.HeadBranch = Full) then
-      Repo.Refs.LogOnly(Full, OldId, Id, 'branch: Reset to ' + Start);
-    if not (Exists and (Repo.Refs.HeadBranch = Full)) then
-      CreateBranch(Repo, Name, Start, ForceCreate, Quiet, Track)
-    else
-      Repo.Refs.SetDirect(Full, Id);
     Repo.Refs.SetSymbolic('HEAD', Full);
     Repo.Refs.LogOnly('HEAD', OldId, Id, 'checkout: moving from ' + OldName + ' to ' + Name);
     ClearOperation(Repo);
@@ -358,7 +358,7 @@ begin
   end;
   if Args.Has('create') or Args.Has('force-create') then
   begin
-    var Start := 'HEAD';
+    var Start := '';
     if Length(Names) > 0 then
       Start := Names[0];
     SwitchToNew(
@@ -585,7 +585,7 @@ begin
   end;
   if Args.Has('b') or Args.Has('B') then
   begin
-    var Start := 'HEAD';
+    var Start := '';
     if Length(Names) > 0 then
       Start := Names[0];
     SwitchToNew(
@@ -1186,14 +1186,16 @@ begin
     raise UnknownRevision(Name);
   var Entries := Repo.Refs.ReadLog(Full);
   var Limit := Args.GetInt('max-count', Args.GetInt('#', MaxInt));
+  var Shown := 0;
   for var I := High(Entries) downto 0 do
   begin
     var Number := High(Entries) - I;
-    if Number >= Limit then
+    if Shown >= Limit then
       Break;
     // An entry for a branch that went away has no commit
     if Entries[I].NewId.IsZero then
       Continue;
+    Inc(Shown);
     EmitLine(
       Repo.Objects.Abbreviate(Entries[I].NewId) + ' ' + Name + '@{' + Number.ToString + '}: ' +
           Entries[I].Message

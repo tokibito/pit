@@ -1246,6 +1246,9 @@ begin
           Repo.Refs.UpdateDirect('HEAD', Head, Text)
         else
         begin
+          // git says it twice when the branch is the current one
+          if Repo.Refs.HeadBranch = Branch then
+            Repo.Refs.LogOnly('HEAD', OldId, Head, Text);
           Repo.Refs.SetSymbolic('HEAD', Branch);
           Repo.Refs.LogOnly('HEAD', OldId, Head, Text);
         end;

@@ -275,6 +275,47 @@ begin
 end;
 
 [Test]
+procedure ShowsCombinedDifferences;
+begin
+  TPair.Create.Script(
+    '''
+    write a '1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n'
+    write b 'x\ny\nz\n'
+    write gone 'g\n'
+    git add .
+    git commit -m base
+    git switch -q -c side
+    write a '1\nB\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\nNINETEEN\n20\n'
+    write b 'x\nside\nz\n'
+    git rm -q gone
+    git commit -am side
+    git switch -q main
+    write a '1\nA\n3\n4\n5\n6\n7\n8\n9\nTEN\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n'
+    write b 'x\nmain\nz\n'
+    write gone 'gg\n'
+    git commit -am main
+    git merge side
+    git diff
+    git diff --stat
+    git diff --numstat
+    git diff --name-status
+    git diff --cached
+    git diff a
+    write a '1\nA and B\n3\n4\n5\n6\n7\n8\n9\nTEN\n11\n12\n13\n14\nnew\n15\n16\n17\n18\nNINETEEN\n20\n'
+    write b 'x\nmain\nz\n'
+    git diff
+    git add a b
+    git rm -q gone
+    git commit -m merged
+    git show
+    git show --stat
+    git log -p --cc
+    git log -p
+    '''
+  );
+end;
+
+[Test]
 procedure MergesCrissCross;
 begin
   TPair.Create.Script(
@@ -302,6 +343,118 @@ begin
     git show -s
     '''
   );
+end;
+
+const
+  Directories =
+      '''
+      write d/1 'file 1\nline\nmore 1\nxx\nyy\n'
+      write d/2 'file 2\nline\nmore 2\nxx\nyy\n'
+      write d/3 'file 3\nline\nmore 3\nxx\nyy\n'
+      write d/sub/s 's1\ns2\ns3\ns4\n'
+      write e/o 'other\ntext\nhere\nfor\nrename\n'
+      write k k
+      mkdir p
+      mkdir q
+      git add .
+      git commit -m base
+      git switch -q -c side
+
+      ''';
+
+[TestCase('git mv d z', 'write d/new n;write d/sub/n2 n2;git mv e/o d/o')]
+[TestCase('git mv d/1 y1;git mv d/2 p/2;git mv d/3 q/3;git mv d/sub/s p/s', 'write d/new n')]
+[TestCase('git mv d/1 p/1', 'write d/new n')]
+[TestCase('git mv d z', 'write d/new n;write z/new z')]
+[TestCase('git mv d z', 'git mv d w;write w/new n')]
+[TestCase('git mv d z;append e/o tail', 'git mv e/o d/o;append d/1 changed')]
+[TestCase('git mv d/1 1;git mv d/2 2;git mv d/3 3;git mv d/sub/s s', 'write d/new n;write d/1x n')]
+procedure FollowsRenamedDirectories(const OnSide, OnMain: string);
+begin
+  var Lines := Directories + OnSide.Replace(';', #10) + #10 +
+      '''
+      git add -A
+      git commit -q -m side
+      git switch -q main
+
+      ''' + OnMain.Replace(';', #10) + #10 +
+      '''
+      git add -A
+      git commit -q -m main
+      git merge --no-edit side
+      git merge --abort
+      git switch -q side
+      git merge --no-edit main
+      ''';
+  TPair.Create.Script(Lines);
+end;
+
+// What one program has started, the other one finishes
+[TestCase('merge --no-edit side', 'commit --no-edit')]
+[TestCase('merge --no-edit side', 'merge --continue')]
+[TestCase('merge --no-edit side', 'merge --abort')]
+[TestCase('rebase side', 'rebase --continue')]
+[TestCase('rebase side', 'rebase --skip')]
+[TestCase('rebase side', 'rebase --abort')]
+[TestCase('cherry-pick side~2..side', 'cherry-pick --continue')]
+[TestCase('cherry-pick side~2..side', 'cherry-pick --skip')]
+[TestCase('cherry-pick side~2..side', 'cherry-pick --abort')]
+[TestCase('revert --no-edit HEAD~2', 'revert --continue')]
+[TestCase('revert --no-edit HEAD~2', 'revert --abort')]
+procedure ContinuesWhatTheOtherHasStarted(const First, Second: string);
+begin
+  var Pair := TPair.Create;
+  Pair.Script(
+    '''
+    write a '1\n2\n3\n4\n5\n6\n7\n8\n9\n'
+    write b 'b\n'
+    git add .
+    git commit -q -m base
+    git switch -q -c side
+    write a '1\nside\n3\n4\n5\n6\n7\n8\n9\n'
+    git commit -q -am one
+    write c 'c\n'
+    git add c
+    git commit -q -m two
+    git switch -q main
+    write a '1\nmain\n3\n4\n5\n6\n7\n8\n9\n'
+    git commit -q -am three
+    write a '1\nmore\n3\n4\n5\n6\n7\n8\nend\n'
+    git commit -q -am four
+    write d 'd\n'
+    git add d
+    git commit -q -m five
+    '''
+  );
+  var Box := Pair.Sandbox;
+  Box.Tick;
+  Assert(Box.Git('g', First.Split([' '])).Code <> 0);
+  Assert(Box.Pit('p', First.Split([' '])).Code <> 0);
+  Pair.Compare;
+  // Each repository changes hands here
+  for var Round := 1 to 4 do
+  begin
+    if not Second.Contains('--abort') then
+    begin
+      Pair.Write('a', '1'#10'resolved ' + Round.ToString + #10'3'#10);
+      Box.Git('g', ['add', '-A']);
+      Box.Git('p', ['add', '-A']);
+    end;
+    Box.Tick;
+    var ByGit := Box.Git('p', Second.Split([' ']));
+    var ByPit := Box.Pit('g', Second.Split([' ']));
+    if ByGit.Code <> ByPit.Code then
+      raise EMismatch.Create(
+        Format(
+          'git %d, pit %d'#10'%s---'#10'%s',
+          [ByGit.Code, ByPit.Code, ByGit.Error, ByPit.Error]
+        )
+      );
+    Pair.Compare;
+    if ByGit.Code = 0 then
+      Break;
+  end;
+  Assert(not Box.Git('p', ['status']).Output.Contains('You are currently'));
 end;
 
 end.

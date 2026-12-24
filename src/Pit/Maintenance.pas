@@ -133,9 +133,18 @@ begin
     end;
 end;
 
+// Files of git that name objects or packs which go away now. git makes them again.
+procedure DropCaches(const Repo: TRepo);
+begin
+  RemoveFile(Repo.GitPath('objects/info/commit-graph'));
+  RemoveTree(Repo.GitPath('objects/info/commit-graphs'));
+  RemoveFile(Repo.GitPath('objects/pack/multi-pack-index'));
+end;
+
 // Deletes loose objects that nothing refers to and that are older than the limit
 procedure PruneLoose(const Repo: TRepo; const Before: Int64; Show, DryRun: Boolean);
 begin
+  var HasDeleted := False;
   var Kept := THashSet<TOid>.Create;
   try
     for var Item in CollectObjects(Repo.Objects, RootsOf(Repo, True), []) do
@@ -153,11 +162,16 @@ begin
         EmitLine(Id.ToHex + ' ' + KindNames[Kind]);
       end;
       if not DryRun then
+      begin
         DeleteLoose(Repo, Id);
+        HasDeleted := True;
+      end;
     end;
   finally
     Kept.Free;
   end;
+  if HasDeleted then
+    DropCaches(Repo);
 end;
 
 // Puts all reachable objects into one pack and removes the old ones. Unreachable objects of old
@@ -190,6 +204,7 @@ begin
     end;
   end;
   var Path := SavePack(Repo.Objects, Pack);
+  DropCaches(Repo);
   for var Source in Old do
     if (Source.Path <> Path) and not IsFile(Source.Path + '.keep') then
       DeletePack(Source.Path);

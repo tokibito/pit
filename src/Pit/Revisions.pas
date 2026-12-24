@@ -220,7 +220,13 @@ begin
   if Number = Length(Entries) then
     Id := Entries[0].OldId
   else
-    Id := Entries[High(Entries) - Number].NewId;
+  begin
+    var Entry := Entries[High(Entries) - Number];
+    Id := Entry.NewId;
+    // The first of the two entries of a renamed branch has no new commit
+    if Id.IsZero then
+      Id := Entry.OldId;
+  end;
   Result := not Id.IsZero;
 end;
 

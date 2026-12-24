@@ -12,6 +12,7 @@ uses
   Pit.Base,
   Pit.Changes,
   Pit.Checkout,
+  Pit.Combined,
   Pit.Command,
   Pit.Committing,
   Pit.Dates,
@@ -123,7 +124,13 @@ begin
       Refused := Refused + [Item.Text];
   end;
 
-  UpdateTracked(Index, Tree, Spec, Report);
+  if not Args.Has('intent-to-add') then
+    UpdateTracked(Index, Tree, Spec, Report)
+  else
+    // Contents are not stored, but files that are gone are taken out
+    for var Change in Tree.Changes(Index, Spec, False) do
+      if Change.Status = 'D' then
+        Index.Remove(Change.Path);
   for var Path in Untracked do
   begin
     if Path.EndsWith('/') then
@@ -131,7 +138,7 @@ begin
       Continue;
     if Args.Has('intent-to-add') then
     begin
-      var Entry := MakeEntry(Path, ModeFile, HashObject(TObjectKind.Blob, []));
+      var Entry := MakeEntry(Path, ModeFile, Repo.Objects.Write(TObjectKind.Blob, []));
       Entry.Mode := Tree.ModeOf(Path, StateOf(Repo.FullPath(Path)));
       Entry.IntentToAdd := True;
       Index.Put(Entry);
@@ -426,7 +433,8 @@ begin
     end;
     for var Entry in Index.Entries do
       Spec.Matches(Entry.Path);
-    Spec.CheckAllMatched;
+    if not Args.Has('include') then
+      Spec.CheckAllMatched;
     UpdateTracked(Index, Tree, Spec, Silent);
     if Partial <> nil then
     begin
@@ -602,10 +610,19 @@ end;
 
 procedure ShowUnstaged(const Tree: TWorkTree; const Index: TIndex);
 begin
+  var Changes := Tree.Changes(Index, nil, True);
+  for var Path in Index.UnmergedPaths do
+  begin
+    var Change := Default(TChange);
+    Change.Status := 'U';
+    Change.Path := Path;
+    Changes := Changes + [Change];
+  end;
+  SortChanges(Changes);
   var Lines := '';
-  for var Change in Tree.Changes(Index, nil, True) do
+  for var Change in Changes do
     if Change.Status <> 'A' then
-      Lines := Lines + Change.Status + #9 + QuotePath(Change.Path) + NewLine;
+      Lines := Lines + Change.Status + #9 + Change.Path + NewLine;
   if Lines <> '' then
     Emit('Unstaged changes after reset:'#10 + Lines);
 end;
@@ -832,6 +849,76 @@ begin
   end;
 end;
 
+// An unmerged path in a list: U, and how the file differs from our version
+function UnmergedChanges(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const Tree: TWorkTree;
+  const Path: string
+): TArray<TChange>;
+begin
+  var Change := Default(TChange);
+  Change.Status := 'U';
+  Change.Path := Path;
+  Result := [Change];
+  var Ours: TIndexEntry;
+  if not Index.TryGetStage(Path, 2, Ours) then
+    Exit;
+  Change.OldPath := Path;
+  Change.OldMode := Ours.Mode;
+  Change.OldId := Ours.Id;
+  var State := StateOf(Repo.FullPath(Path));
+  if not State.Exists or (State.Kind = TFileKind.fkDirectory) then
+    Change.Status := 'D'
+  else
+  begin
+    Change.NewMode := Tree.ModeOf(Path, State, Ours.Mode);
+    Change.NewId := HashObject(TObjectKind.Blob, Tree.ReadContents(Path, State));
+    if (Change.NewId = Ours.Id) and (Change.NewMode = Ours.Mode) then
+      Exit;
+    Change.Status := 'M';
+    if (Change.NewMode and $F000) <> (Ours.Mode and $F000) then
+      Change.Status := 'T';
+  end;
+  Result := Result + [Change];
+end;
+
+// The patch of an unmerged path: against both sides when there are two
+procedure ShowUnmerged(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const Tree: TWorkTree;
+  const Path: string
+);
+begin
+  var Parents: TArray<TParentFile> := [];
+  for var Stage := 2 to 3 do
+  begin
+    var Entry: TIndexEntry;
+    if not Index.TryGetStage(Path, Stage, Entry) then
+      Continue;
+    var Parent := Default(TParentFile);
+    Parent.Mode := Entry.Mode;
+    Parent.Id := Entry.Id;
+    Parent.Data := Repo.Objects.ReadBlob(Entry.Id);
+    Parents := Parents + [Parent];
+  end;
+  var State := StateOf(Repo.FullPath(Path));
+  if (Length(Parents) < 2) or not State.Exists or (State.Kind = TFileKind.fkDirectory) then
+  begin
+    EmitLine('* Unmerged path ' + QuotePath(Path));
+    Exit;
+  end;
+  ShowCombined(
+    Repo,
+    Path,
+    Parents,
+    Tree.ModeOf(Path, State),
+    TOid.Zero,
+    Tree.ReadContents(Path, State)
+  );
+end;
+
 function RunDiff(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -848,6 +935,7 @@ begin
   var Spec := TPathSpec.Create(Repo, Paths);
   var Changes: TArray<TChange> := [];
   var Reader: TContentReader := nil;
+  var Combined: TProc<TChange> := nil;
   var Cached := Args.Has('cached') or Args.Has('staged');
 
   var Trees: TArray<TOid> := [];
@@ -905,13 +993,13 @@ begin
     begin
       Changes := Tree.Changes(Index, nil, True);
       for var Path in Index.UnmergedPaths do
-      begin
-        var Change := Default(TChange);
-        Change.Status := 'U';
-        Change.Path := Path;
-        Changes := Changes + [Change];
-      end;
+        Changes := Changes + UnmergedChanges(Repo, Index, Tree, Path);
       SortChanges(Changes);
+      Combined :=
+          procedure(Change: TChange)
+          begin
+            ShowUnmerged(Repo, Index, Tree, Change.Path);
+          end;
     end;
   end;
   Changes := FilterChanges(Changes, Spec);
@@ -920,7 +1008,7 @@ begin
   if not Assigned(Reader) then
     Changes := WithRenames(Repo, Changes, Options);
   if not Args.Has('quiet') then
-    ShowChanges(Repo, Changes, Options, Reader);
+    ShowChanges(Repo, Changes, Options, Reader, Combined);
   Result := 0;
   if (Args.Has('quiet') or Args.Has('exit-code')) and (Length(Changes) > 0) then
     Result := 1;
@@ -1071,16 +1159,84 @@ begin
         end;
 end;
 
+// The files of a merge that are not as in one of its parents
+procedure ShowMergeCombined(const Repo: TRepo; const Commit: TCommit; const Spec: TPathSpec);
+begin
+  // The changes against each parent by path
+  var Changes := TDictionary<string, TArray<TChange>>.Create;
+  try
+    for var Parent in Commit.Parents do
+      for var Change in FilterChanges(
+        DiffTrees(Repo.Objects, Repo.Objects.ReadCommit(Parent).Tree, Commit.Tree),
+        Spec
+      ) do
+      begin
+        var Old: TArray<TChange>;
+        if not Changes.TryGetValue(Change.Path, Old) then
+          Old := [];
+        Changes.AddOrSetValue(Change.Path, Old + [Change]);
+      end;
+    var Paths := Changes.Keys.ToArray;
+    TArray.Sort<string>(Paths);
+    for var Path in Paths do
+    begin
+      var Items := Changes[Path];
+      if Length(Items) < Length(Commit.Parents) then
+        Continue;
+      var Parents: TArray<TParentFile> := [];
+      for var Change in Items do
+      begin
+        var Parent := Default(TParentFile);
+        Parent.Mode := Change.OldMode;
+        Parent.Id := Change.OldId;
+        if Change.OldMode <> 0 then
+          Parent.Data := Repo.Objects.ReadBlob(Change.OldId);
+        Parents := Parents + [Parent];
+      end;
+      var Data: TBytes := [];
+      if Items[0].NewMode <> 0 then
+        Data := Repo.Objects.ReadBlob(Items[0].NewId);
+      ShowCombined(Repo, Path, Parents, Items[0].NewMode, Items[0].NewId, Data);
+    end;
+  finally
+    Changes.Free;
+  end;
+end;
+
 procedure ShowCommit(
   const Repo: TRepo;
   const Commit: TCommit;
   const Format: TCommitFormat;
   const Options: TShowOptions;
-  const Spec: TPathSpec
+  const Spec: TPathSpec;
+  WithMerges: Boolean
 );
 begin
   Emit(Format.Show(Commit));
-  if not Options.HasAny or (Length(Commit.Parents) > 1) then
+  if Length(Commit.Parents) > 1 then
+  begin
+    if WithMerges and (Options.Stat or Options.ShortStat or Options.NumStat or Options.Summary) then
+    begin
+      // Numbers are against the first parent
+      var Numbers := Options;
+      Numbers.Patch := False;
+      if Format.IsLong then
+        EmitLine('');
+      ShowChanges(
+        Repo,
+        WithRenames(Repo, FilterChanges(CommitChanges(Repo, Commit), Spec), Options),
+        Numbers
+      );
+    end;
+    if WithMerges and Options.Patch then
+    begin
+      if Format.IsLong then
+        EmitLine('');
+      ShowMergeCombined(Repo, Commit, Spec);
+    end;
+    Exit;
+  end;
+  if not Options.HasAny then
     Exit;
   var Changes := WithRenames(Repo, FilterChanges(CommitChanges(Repo, Commit), Spec), Options);
   if Length(Changes) = 0 then
@@ -1121,7 +1277,7 @@ begin
     if not IsFirst and (Format.IsLong or Format.Separated) then
       EmitLine('');
     IsFirst := False;
-    ShowCommit(Repo, Commit, Format, Options, Spec);
+    ShowCommit(Repo, Commit, Format, Options, Spec, Args.Has('cc') or Args.Has('c'));
   end;
   Result := 0;
 end;
@@ -1214,7 +1370,7 @@ begin
               EmitLine(Entry.Name);
         end;
         TObjectKind.Commit:
-          ShowCommit(Repo, Repo.Objects.ReadCommit(Id), Format, Options, Spec);
+          ShowCommit(Repo, Repo.Objects.ReadCommit(Id), Format, Options, Spec, True);
       else
         EmitBytes(Item.Data);
       end;

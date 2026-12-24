@@ -14,6 +14,8 @@ type
     // Groups of operations, see TGenerator
     Merges: Boolean;
     Packs: Boolean;
+    // Rarer forms of the commands
+    More: Boolean;
     // Texts with many equal lines, where several differences are equally good
     Ambiguous: Boolean;
   end;
@@ -51,6 +53,8 @@ type
     procedure ChangeFiles;
     procedure CommitAll;
     procedure Step;
+    procedure ExtraStep;
+    function SomeFolder: string;
     procedure MergeStep;
     procedure PackStep;
     procedure Finish;
@@ -251,6 +255,11 @@ end;
 
 procedure TGenerator.Step;
 begin
+  if FOptions.More and Chance(30) then
+  begin
+    ExtraStep;
+    Exit;
+  end;
   if FOptions.Merges and Chance(35) then
   begin
     MergeStep;
@@ -321,6 +330,72 @@ begin
   end;
   FPair.Fsck;
   FPair.Do_('fsck --strict --no-dangling');
+end;
+
+function TGenerator.SomeFolder: string;
+begin
+  Result := SomeTracked;
+  var Slash := Result.LastIndexOf('/');
+  if Slash > 0 then
+    Result := Result.Substring(0, Slash);
+end;
+
+procedure TGenerator.ExtraStep;
+begin
+  var Choice := FRandom.Next(28);
+  // What is said about a failed commit of paths during a conflict differs
+  FPair.CompareOutput := Choice <> 3;
+  try
+    case Choice of
+      0: FPair.Run(['rm', '-r', '-f', '--', SomeFolder]);
+      1: FPair.Run(['mv', SomeFolder, NewPath]);
+      2: FPair.Run(['mv', SomeFolder, SomeFolder]);
+      3: FPair.Run(['commit', '-m', 'some paths', '--', SomeTracked, SomeFolder]);
+      4: FPair.Run(['commit', '-i', '-m', 'with paths', '--', SomeTracked]);
+      5: FPair.Run(['reset', '--', SomeFolder]);
+      6: FPair.Run(['reset', SomeCommit, '--', SomeTracked]);
+      7: FPair.Run(['checkout', '-B', SomeBranch, SomeCommit]);
+      8: FPair.Run(['switch', '-C', SomeBranch, SomeCommit]);
+      9: FPair.Run(['switch', '-']);
+      10: FPair.Run(['branch', '-f', SomeBranch, SomeCommit]);
+      11: FPair.Run(['branch', '-D', SomeBranch]);
+      12: FPair.Run(['branch', '-vv']);
+      13: FPair.Run(['restore', '--source', SomeCommit, '--', SomeFolder]);
+      14: FPair.Run(['restore', '--source', SomeCommit, '--staged', '--', SomeFolder]);
+      15: FPair.Run(['add', '-u']);
+      16: FPair.Run(['add', '-N', '--', SomeFile]);
+      17: FPair.Run(['tag', '-d', 't' + FRandom.Next(5).ToString]);
+      18: FPair.Run(['reset', '--hard', '-q', 'HEAD@{' + FRandom.Next(4).ToString + '}']);
+      19: FPair.Run(['log', '--oneline', '--', SomeFolder]);
+      20: FPair.Run(['log', '--format=%h %p %s %D', '--all', '--topo-order']);
+      21: FPair.Run(['log', '--oneline', SomeBranch + '..' + SomeBranch]);
+      22: FPair.Run(['log', '--oneline', SomeBranch + '...' + SomeBranch]);
+      23: FPair.Run(['merge-base', '--all', SomeCommit, SomeCommit]);
+      24: FPair.Run(['ls-tree', '-r', '-t', SomeCommit, SomeFolder]);
+      25: FPair.Run(['status', '--porcelain', '-uall', '--ignored']);
+      26: FPair.Run(['reflog', '-n', '5']);
+    else
+      FPair.Run(['diff', '--name-status', SomeCommit, SomeCommit]);
+    end;
+  finally
+    FPair.CompareOutput := False;
+  end;
+  if FOptions.Merges and Chance(40) then
+  begin
+    CommitAll;
+    case FRandom.Next(7) of
+      0: FPair.Run(['merge', '--squash', SomeBranch]);
+      1: FPair.Run(['merge', '--no-commit', '--no-ff', SomeBranch]);
+      2: FPair.Run(['merge', '--ff-only', SomeBranch]);
+      3: FPair.Run(['cherry-pick', '-n', SomeCommit]);
+      4: FPair.Run(['cherry-pick', SomeBranch + '~2..' + SomeBranch]);
+      5: FPair.Run(['rebase', '--onto', SomeCommit, SomeCommit]);
+    else
+      FPair.Run(['rebase', SomeBranch, SomeBranch]);
+    end;
+    FPair.Compare;
+    Finish;
+  end;
 end;
 
 procedure TGenerator.MergeStep;

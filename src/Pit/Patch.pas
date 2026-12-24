@@ -37,7 +37,9 @@ procedure ShowChanges(
   const Repo: TRepo;
   const Changes: TArray<TChange>;
   const Options: TShowOptions;
-  const ReadNew: TContentReader = nil
+  const ReadNew: TContentReader = nil;
+  // Shows the patch of an unmerged path
+  const Combined: TProc<TChange> = nil
 );
 
 // `create mode`, `rename` and so on, as commit and merge show them
@@ -419,7 +421,8 @@ procedure ShowChanges(
   const Repo: TRepo;
   const Changes: TArray<TChange>;
   const Options: TShowOptions;
-  const ReadNew: TContentReader
+  const ReadNew: TContentReader;
+  const Combined: TProc<TChange>
 );
 begin
   // These two leave out everything else
@@ -473,7 +476,9 @@ begin
     end;
     if Options.NumStat then
       for var Item in Stats do
-        if Item.Binary then
+        if Item.Unmerged then
+          EmitLine('0'#9'0'#9 + Item.Name)
+        else if Item.Binary then
           EmitLine('-'#9'-'#9 + Item.Name)
         else
           EmitLine(Item.Added.ToString + #9 + Item.Deleted.ToString + #9 + Item.Name);
@@ -493,7 +498,14 @@ begin
         (Length(Changes) > 0) then
       EmitLine('');
     for var I := 0 to High(Changes) do
-      ShowPatch(Repo, Changes[I], Loaded[I], Options);
+      if not Assigned(Combined) then
+        ShowPatch(Repo, Changes[I], Loaded[I], Options)
+      else if Changes[I].Status = 'U' then
+        Combined(Changes[I])
+      else if (I = 0) or (Changes[I - 1].Status <> 'U') or
+          (Changes[I - 1].Path <> Changes[I].Path) then
+        // The patch of an unmerged path already has the difference to our version
+        ShowPatch(Repo, Changes[I], Loaded[I], Options);
   end;
 end;
 

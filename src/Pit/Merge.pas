@@ -50,6 +50,8 @@ type
     // The paths in Tree that have conflicts, or that are only there because of one
     Conflicted: TArray<string>;
     Messages: TArray<string>;
+    // A conflict that belongs to no path
+    HasOther: Boolean;
     function IsClean: Boolean;
   end;
 
@@ -123,7 +125,6 @@ end;
 procedure SplitConflict(
   const Part: TPart;
   const Ours, Theirs: TArray<Integer>;
-  const OursKeys, TheirsKeys: TArray<string>;
   const Parts: TVec<TPart>
 );
 begin
@@ -135,8 +136,8 @@ begin
   var Hunks := CompareNumbers(
     Copy(Ours, Part.OursStart, Part.OursStop - Part.OursStart),
     Copy(Theirs, Part.TheirsStart, Part.TheirsStop - Part.TheirsStart),
-    Copy(OursKeys, Part.OursStart, Part.OursStop - Part.OursStart),
-    Copy(TheirsKeys, Part.TheirsStart, Part.TheirsStop - Part.TheirsStart),
+    nil,
+    nil,
     TDiffAlgorithm.Histogram
   );
   var At := Part.OursStart;
@@ -197,13 +198,14 @@ end;
 // The parts of the result, from the changes of both sides
 function MergeParts(
   const Base, Ours, Theirs: TArray<Integer>;
-  const BaseKeys, OursKeys, TheirsKeys: TArray<string>;
   Refine: Boolean
 ): TArray<TPart>;
 begin
+  // Without the text of the lines runs always go as far down as they can: the indentation only
+  // matters for what is shown to people
   var Parts := TVec<TPart>.Create;
-  var A := CompareNumbers(Base, Ours, BaseKeys, OursKeys, TDiffAlgorithm.Histogram);
-  var B := CompareNumbers(Base, Theirs, BaseKeys, TheirsKeys, TDiffAlgorithm.Histogram);
+  var A := CompareNumbers(Base, Ours, nil, nil, TDiffAlgorithm.Histogram);
+  var B := CompareNumbers(Base, Theirs, nil, nil, TDiffAlgorithm.Histogram);
   var I := 0;
   var J := 0;
   var At := 0;
@@ -267,7 +269,7 @@ begin
     begin
       Part.IsConflict := True;
       if Refine then
-        SplitConflict(Part, Ours, Theirs, OursKeys, TheirsKeys, Parts)
+        SplitConflict(Part, Ours, Theirs, Parts)
       else
         Parts.Add(Part);
     end;
@@ -294,9 +296,6 @@ begin
     Numbers[0],
     Numbers[1],
     Numbers[2],
-    Texts[0].Items,
-    Texts[1].Items,
-    Texts[2].Items,
     Options.Style = TConflictStyle.Merge
   );
   var Target := TByteBuilder.Create;
@@ -378,6 +377,18 @@ type
     BasePath, OursPath, TheirsPath: string;
     // A conflict that is already known, for the message and the result
     Handled: Boolean;
+    // Stays a conflict also when the contents can be merged
+    IsConflict: Boolean;
+  end;
+
+  // The directories one side has renamed
+  TDirectoryRenames = class(TRefObject)
+  public
+    Targets: TDictionary<string, string>;
+    // Directories without a target that most of their files went to
+    Split: THashSet<string>;
+    constructor Create;
+    destructor Destroy; override;
   end;
 
   TTreeMerger = class(TRefObject)
@@ -393,6 +404,9 @@ type
     FMessages: TDictionary<string, string>;
     // The directories of all files of both sides
     FFolders: THashSet<string>;
+    // Files that were moved because their directory was renamed, with the side they are from
+    FMoved: TDictionary<string, Integer>;
+    FHasOther: Boolean;
     function TripleOf(const Path: string): TTriple;
     procedure Say(const Path, Text: string);
     procedure AddStage(const Path: string; Stage: Integer; const Version: TVersion);
@@ -406,6 +420,17 @@ type
       out IsClean: Boolean
     ): TVersion;
     procedure Resolve(const Triple: TTriple);
+    function FindDirectoryRenames(
+      const Renames: TArray<TChange>;
+      const Files: TArray<TFileEntry>
+    ): TDirectoryRenames;
+    procedure FollowDirectories(
+      var Changes, Renames: TArray<TChange>;
+      const Files: TArray<TFileEntry>;
+      const OtherChanges: TArray<TChange>;
+      const Directories: TDirectoryRenames;
+      Side: Integer
+    );
     procedure ResolveBesideDirectory(const Triple: TTriple);
     function FreeName(const Path: string; Side: Integer): string;
     function MayBeDirectory(const Path: string): Boolean;
@@ -418,7 +443,7 @@ type
 
 function TTreeMerge.IsClean: Boolean;
 begin
-  Result := Length(Conflicted) = 0;
+  Result := (Length(Conflicted) = 0) and not HasOther;
 end;
 
 function TVersion.Exists: Boolean;
@@ -454,6 +479,7 @@ begin
   FStages := TDictionary<string, TArray<TIndexEntry>>.Create;
   FMessages := TDictionary<string, string>.Create;
   FFolders := THashSet<string>.Create;
+  FMoved := TDictionary<string, Integer>.Create;
 end;
 
 destructor TTreeMerger.Destroy;
@@ -464,6 +490,7 @@ begin
   FStages.Free;
   FMessages.Free;
   FFolders.Free;
+  FMoved.Free;
   inherited Destroy;
 end;
 
@@ -605,7 +632,7 @@ begin
   end;
   var Options := FOptions;
   // The names of the file when they are not the same
-  if (OursPath <> TheirsPath) or (BasePath <> OursPath) then
+  if OursPath <> TheirsPath then
   begin
     Options.Labels.Ours := Options.Labels.Ours + ':' + OursPath;
     Options.Labels.Theirs := Options.Labels.Theirs + ':' + TheirsPath;
@@ -638,6 +665,20 @@ begin
           var OtherRenamed := TheirRenames.TryGetValue(OldPath, OtherPath);
           if not IsOurs then
             OtherRenamed := OurRenames.TryGetValue(OldPath, OtherPath);
+          // A new name under which both sides have the same file is settled, and with it the old
+          // name (DECISIONS.md D-15)
+          var IsSettled := New.Ours.Exists and New.Ours.Same(New.Theirs);
+          if OtherRenamed and not IsSettled then
+          begin
+            var Target := TripleOf(OtherPath);
+            IsSettled := Target.Ours.Exists and Target.Ours.Same(Target.Theirs);
+          end;
+          if IsSettled then
+          begin
+            Old.Handled := True;
+            Put(OldPath, Default(TVersion), 0);
+            Exit;
+          end;
           if OtherRenamed then
           begin
             // Each pair is handled once, with ours
@@ -711,7 +752,12 @@ begin
             if not IsOurs then
               Mine := New.Theirs;
             if Taken.Exists then
+            begin
+              Old.Handled := True;
+              Put(OldPath, Default(TVersion), 0);
+              New.IsConflict := True;
               Exit;
+            end;
             if Mine.Same(Old.Base) then
             begin
               AddStage(NewPath, 1, Old.Base);
@@ -968,22 +1014,270 @@ begin
     Resolve(Triple);
 end;
 
+// Where a deleted file went matters when the other side has changed it, or has added files to its
+// directory, which may have been renamed
+function RelevantFor(const Others: TArray<TChange>): TSourceFilter;
+begin
+  var Paths: TArray<string> := [];
+  var Folders: TArray<string> := [];
+  for var Change in Others do
+    if (Change.Status = 'M') or (Change.Status = 'T') then
+      Paths := Paths + [Change.Path]
+    else if Change.Status = 'A' then
+    begin
+      var Parent := ParentOf(Change.Path);
+      while Parent <> '' do
+      begin
+        Folders := Folders + [Parent];
+        Parent := ParentOf(Parent);
+      end;
+    end;
+  Result :=
+      function(const Path: string): Boolean
+      begin
+        for var Item in Paths do
+          if Item = Path then
+            Exit(True);
+        for var Folder in Folders do
+          if Path.StartsWith(Folder + '/') then
+            Exit(True);
+        Result := False;
+      end;
+end;
+
+constructor TDirectoryRenames.Create;
+begin
+  inherited Create;
+  Targets := TDictionary<string, string>.Create;
+  Split := THashSet<string>.Create;
+end;
+
+destructor TDirectoryRenames.Destroy;
+begin
+  Targets.Free;
+  Split.Free;
+  inherited Destroy;
+end;
+
+// A directory counts as renamed when nothing is left in it and most of its files went to one
+// other directory
+function TTreeMerger.FindDirectoryRenames(
+  const Renames: TArray<TChange>;
+  const Files: TArray<TFileEntry>
+): TDirectoryRenames;
+begin
+  Result := TDirectoryRenames.Create;
+  // By old directory, zero and new directory
+  var Counts := TDictionary<string, Integer>.Create;
+  var Left := THashSet<string>.Create;
+  try
+    for var Change in Renames do
+    begin
+      if Change.Status <> 'R' then
+        Continue;
+      var Old := ParentOf(Change.OldPath);
+      var New := ParentOf(Change.Path);
+      // Also the directories above, as long as the names below them are the same
+      while (Old <> '') and (Old <> New) do
+      begin
+        var Key := Old + #0 + New;
+        var Count: Integer;
+        if not Counts.TryGetValue(Key, Count) then
+          Count := 0;
+        Counts.AddOrSetValue(Key, Count + 1);
+        if (New = '') or (NameOf(Old) <> NameOf(New)) then
+          Break;
+        Old := ParentOf(Old);
+        New := ParentOf(New);
+      end;
+    end;
+    if Counts.Count = 0 then
+      Exit;
+    for var Item in Files do
+    begin
+      var Parent := ParentOf(Item.Path);
+      while (Parent <> '') and Left.Add(Parent) do
+        Parent := ParentOf(Parent);
+    end;
+    var Best := TDictionary<string, Integer>.Create;
+    try
+      for var Pair in Counts do
+      begin
+        var Zero := Pair.Key.IndexOf(#0);
+        var Old := Pair.Key.Substring(0, Zero);
+        if Left.Contains(Old) then
+          Continue;
+        var Highest: Integer;
+        if not Best.TryGetValue(Old, Highest) then
+          Highest := 0;
+        if Pair.Value > Highest then
+        begin
+          Best.AddOrSetValue(Old, Pair.Value);
+          Result.Targets.AddOrSetValue(Old, Pair.Key.Substring(Zero + 1));
+          Result.Split.Remove(Old);
+        end
+        else if Pair.Value = Highest then
+          Result.Split.Add(Old);
+      end;
+    finally
+      Best.Free;
+    end;
+    for var Name in Result.Split do
+      Result.Targets.Remove(Name);
+  finally
+    Counts.Free;
+    Left.Free;
+  end;
+end;
+
+// Moves files that one side has added to a directory which the other side has renamed. Files are
+// all files of the side that has added them.
+procedure TTreeMerger.FollowDirectories(
+  var Changes, Renames: TArray<TChange>;
+  const Files: TArray<TFileEntry>;
+  const OtherChanges: TArray<TChange>;
+  const Directories: TDirectoryRenames;
+  Side: Integer
+);
+begin
+  if (Directories.Targets.Count = 0) and (Directories.Split.Count = 0) then
+    Exit;
+  var Known := THashSet<string>.Create;
+  var Touched := THashSet<string>.Create;
+  // The old path of what one side has renamed
+  var Origins := TDictionary<string, string>.Create;
+  var Moves := TDictionary<string, string>.Create;
+  try
+    for var Item in Files do
+      Known.Add(Item.Path);
+    for var Change in OtherChanges do
+      Touched.Add(Change.Path);
+    // A rename only matters when the other side has changed the file
+    for var Change in Renames do
+      if (Change.Status = 'R') and Touched.Contains(Change.OldPath) then
+        Origins.Add(Change.Path, Change.OldPath);
+    for var I := 0 to High(Changes) do
+    begin
+      if Changes[I].Status <> 'A' then
+        Continue;
+      var Path := Changes[I].Path;
+      var Folder := ParentOf(Path);
+      while (Folder <> '') and not Directories.Targets.ContainsKey(Folder) and
+          not Directories.Split.Contains(Folder) do
+        Folder := ParentOf(Folder);
+      if Folder = '' then
+        Continue;
+      if Directories.Split.Contains(Folder) then
+      begin
+        FHasOther := True;
+        if not FMessages.ContainsKey(Folder) then
+          Say(
+            Folder,
+            'CONFLICT (directory rename split): Unclear where to rename ' + Folder +
+                ' to; it was renamed to multiple other directories, with no destination getting a ' +
+                'majority of the files.'
+          );
+        Continue;
+      end;
+      var NewPath := JoinPath(Directories.Targets[Folder], Path.Substring(Length(Folder) + 1));
+      if Known.Contains(NewPath) then
+      begin
+        FHasOther := True;
+        Say(
+          NewPath,
+          'CONFLICT (implicit dir rename): Existing file/dir at ' + NewPath +
+              ' in the way of implicit directory rename(s) putting the following path(s) there: ' +
+              Path + '.'
+        );
+        Continue;
+      end;
+      var Origin: string;
+      if Origins.TryGetValue(Path, Origin) then
+        Say(
+          NewPath,
+          'CONFLICT (file location): ' + Origin + ' renamed to ' + Path + ' in ' + LabelOf(Side) +
+              ', inside a directory that was renamed in ' + LabelOf(3 - Side) +
+              ', suggesting it should perhaps be moved to ' + NewPath + '.'
+        )
+      else
+        Say(
+          NewPath,
+          'CONFLICT (file location): ' + Path + ' added in ' + LabelOf(Side) +
+              ' inside a directory that was renamed in ' + LabelOf(3 - Side) +
+              ', suggesting it should perhaps be moved to ' + NewPath + '.'
+        );
+      Changes[I].Path := NewPath;
+      Changes[I].OldPath := NewPath;
+      Moves.Add(Path, NewPath);
+      FMoved.AddOrSetValue(NewPath, Side);
+      Put(Path, Default(TVersion), 0);
+      if Side = 1 then
+        Put(NewPath, VersionOf(Changes[I].NewMode, Changes[I].NewId), 1);
+    end;
+    for var I := 0 to High(Renames) do
+    begin
+      var NewPath: string;
+      if not Moves.TryGetValue(Renames[I].Path, NewPath) then
+        Continue;
+      if (Renames[I].Status = 'R') and not Origins.ContainsKey(Renames[I].Path) then
+      begin
+        Renames[I].Status := 'A';
+        Renames[I].OldPath := NewPath;
+      end;
+      Renames[I].Path := NewPath;
+    end;
+  finally
+    Known.Free;
+    Touched.Free;
+    Origins.Free;
+    Moves.Free;
+  end;
+end;
+
 function TTreeMerger.Run(const Base, Ours, Theirs: TOid): TTreeMerge;
 begin
   Result := TTreeMerge.Create;
   var OurChanges := DiffTrees(FObjects, Base, Ours);
   var TheirChanges := DiffTrees(FObjects, Base, Theirs);
-  LoadChanges(OurChanges, True);
-  LoadChanges(TheirChanges, False);
-  for var Item in FlattenTree(FObjects, Ours) do
+  var OurFiles := FlattenTree(FObjects, Ours);
+  for var Item in OurFiles do
   begin
     FFiles.Add(Item.Path, VersionOf(Item.Mode, Item.Id));
     FSides.Add(Item.Path, 1);
   end;
-  JoinRenames(
-    DetectRenames(FObjects, OurChanges, DefaultRenameScore, False),
-    DetectRenames(FObjects, TheirChanges, DefaultRenameScore, False)
+  var OurRenames := DetectRenames(
+    FObjects,
+    OurChanges,
+    DefaultRenameScore,
+    False,
+    RelevantFor(TheirChanges)
   );
+  var TheirRenames := DetectRenames(
+    FObjects,
+    TheirChanges,
+    DefaultRenameScore,
+    False,
+    RelevantFor(OurChanges)
+  );
+  if FOptions.Depth = 0 then
+  begin
+    var TheirFiles := FlattenTree(FObjects, Theirs);
+    var OurDirectories := FindDirectoryRenames(OurRenames, OurFiles);
+    var TheirDirectories := FindDirectoryRenames(TheirRenames, TheirFiles);
+    // What both sides have renamed says nothing about new files
+    for var Name in OurDirectories.Targets.Keys.ToArray do
+      if TheirDirectories.Targets.ContainsKey(Name) then
+      begin
+        OurDirectories.Targets.Remove(Name);
+        TheirDirectories.Targets.Remove(Name);
+      end;
+    var OldChanges := Copy(OurChanges, 0, Length(OurChanges));
+    FollowDirectories(OurChanges, OurRenames, OurFiles, TheirChanges, TheirDirectories, 1);
+    FollowDirectories(TheirChanges, TheirRenames, TheirFiles, OldChanges, OurDirectories, 2);
+  end;
+  LoadChanges(OurChanges, True);
+  LoadChanges(TheirChanges, False);
+  JoinRenames(OurRenames, TheirRenames);
   var Paths := FTriples.Keys.ToArray;
   TArray.Sort<string>(Paths);
   var AddFolders: TProc<string> :=
@@ -1005,6 +1299,23 @@ begin
   for var I := High(Paths) downto 0 do
     if not FTriples[Paths[I]].Handled and MayBeDirectory(Paths[I]) then
       ResolveBesideDirectory(FTriples[Paths[I]]);
+
+  for var Pair in FTriples do
+    if Pair.Value.IsConflict and not FStages.ContainsKey(Pair.Key) then
+    begin
+      AddStage(Pair.Key, 2, Pair.Value.Ours);
+      AddStage(Pair.Key, 3, Pair.Value.Theirs);
+    end;
+  // The user has to confirm where a file was moved to
+  for var Pair in FMoved do
+    if FFiles.ContainsKey(Pair.Key) and not FStages.ContainsKey(Pair.Key) then
+    begin
+      var Triple := FTriples[Pair.Key];
+      AddStage(Pair.Key, 1, Triple.Base);
+      AddStage(Pair.Key, 2, Triple.Ours);
+      AddStage(Pair.Key, 3, Triple.Theirs);
+    end;
+  Result.HasOther := FHasOther;
 
   var Index := TIndex.Create('', '');
   for var Pair in FFiles do
