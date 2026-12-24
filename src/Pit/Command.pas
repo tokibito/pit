@@ -1,0 +1,97 @@
+unit Pit.Command;
+
+// What every command gets, and the table of the commands.
+
+interface
+
+uses
+  Pit.Base,
+  Pit.Repo,
+  System.Generics.Collections;
+
+type
+  TContext = class(TRefObject)
+  private
+    FRepo: TRepo;
+    function GetRepo: TRepo;
+  public
+    Directory: string;
+    // `-c name=value`
+    Overrides: TArray<string>;
+    Arguments: TArray<string>;
+    // A path of the user as an absolute one
+    function FullPath(const Path: string): string;
+    // Forgets the repository, whose configuration has changed
+    procedure Reopen;
+    property Repo: TRepo read GetRepo;
+  end;
+
+  // Returns the exit code
+  TCommandProc = function(const Context: TContext): Integer;
+
+procedure RegisterCommand(const Name, Summary: string; const Proc: TCommandProc);
+function FindCommand(const Name: string; out Proc: TCommandProc): Boolean;
+function CommandList: string;
+
+implementation
+
+uses
+  Pit.Files,
+  System.SysUtils;
+
+type
+  TCommandItem = record
+    Name: string;
+    Summary: string;
+    Proc: TCommandProc;
+  end;
+
+var
+  Commands: TArray<TCommandItem>;
+
+function TContext.GetRepo: TRepo;
+begin
+  if FRepo = nil then
+    FRepo := FindRepo(Directory, Overrides);
+  Result := FRepo;
+end;
+
+procedure TContext.Reopen;
+begin
+  FRepo := nil;
+end;
+
+function TContext.FullPath(const Path: string): string;
+begin
+  Result := JoinPath(Directory, Path);
+end;
+
+procedure RegisterCommand(const Name, Summary: string; const Proc: TCommandProc);
+begin
+  var Item := Default(TCommandItem);
+  Item.Name := Name;
+  Item.Summary := Summary;
+  Item.Proc := Proc;
+  Commands := Commands + [Item];
+end;
+
+function FindCommand(const Name: string; out Proc: TCommandProc): Boolean;
+begin
+  Proc := nil;
+  for var Item in Commands do
+    if Item.Name = Name then
+    begin
+      Proc := Item.Proc;
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+function CommandList: string;
+begin
+  Result := '';
+  for var Item in Commands do
+    Result := Result + '  ' + Item.Name.PadRight(14) + Item.Summary + NewLine;
+end;
+
+end.

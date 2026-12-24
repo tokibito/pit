@@ -1,0 +1,424 @@
+unit Pit.Pack;
+
+// Reads packs and their version 2 indexes (gitformat-pack).
+
+interface
+
+uses
+  Pit.Base,
+  Pit.Oid,
+  System.Classes,
+  System.Generics.Collections,
+  System.SysUtils;
+
+type
+  TObjectKind = (Unknown, Commit, Tree, Blob, Tag);
+
+  TRawObject = record
+    Kind: TObjectKind;
+    Data: TBytes;
+  end;
+
+  TPackEntryKind = (Whole, OffsetDelta, RefDelta);
+
+  // The header of an entry of a pack
+  TPackEntry = record
+    Offset: Integer;
+    EntryKind: TPackEntryKind;
+    // Of a whole object
+    Kind: TObjectKind;
+    // The size of the contents: of the delta when it is one
+    Size: Integer;
+    BaseOffset: Integer;
+    BaseId: TOid;
+    // Where the zlib stream starts
+    DataOffset: Integer;
+  end;
+
+  // Finds a base that is not in the pack
+  TBaseSource = class(TRefObject)
+  public
+    function ReadBase(const Id: TOid): TRawObject; virtual; abstract;
+  end;
+
+  TPack = class(TRefObject)
+  private
+    FPath: string;
+    FIndex: TBytes;
+    FCount: Integer;
+    FStream: TMemoryStream;
+    FHead: TBytes;
+    FCache: TDictionary<Integer, TRawObject>;
+    FCacheSize: Integer;
+    // The source has the pack, not the other way round
+    [weak]
+    FSource: TBaseSource;
+    procedure LoadIndex;
+    procedure Remember(Offset: Integer; const Item: TRawObject);
+  public
+    // Path without `.pack`
+    constructor Create(const APath: string; const ASource: TBaseSource);
+    // A pack without an index
+    constructor CreateFromBytes(const Contents: TBytes; const ASource: TBaseSource);
+    destructor Destroy; override;
+    function IdAt(Position: Integer): TOid;
+    function OffsetAt(Position: Integer): Integer;
+    function CrcAt(Position: Integer): Int64;
+    // The position in the index, or -1
+    function Find(const Id: TOid): Integer;
+    // The first position whose name is not below Id
+    function LowerBound(const Id: TOid): Integer;
+    function ReadEntry(Offset: Integer): TPackEntry;
+    // The contents of the entry as stored; the stream is after it then
+    function ReadStored(const Entry: TPackEntry): TBytes;
+    function ReadAt(Offset: Integer): TRawObject;
+    // The kind and size without building the contents
+    function HeadAt(Offset: Integer; out Size: Integer): TObjectKind;
+    // The bytes of the pack file
+    function Stream: TMemoryStream;
+    property Path: string read FPath;
+    property Count: Integer read FCount;
+    property IndexBytes: TBytes read FIndex;
+  end;
+
+const
+  KindNames: array[TObjectKind] of string = ('unknown', 'commit', 'tree', 'blob', 'tag');
+
+function KindFromName(const Name: string): TObjectKind;
+
+// Makes the target of a delta from its base
+function ApplyDelta(const Base, Delta: TBytes): TBytes;
+// The sizes at the start of a delta. At moves after them.
+function ReadDeltaSize(const Delta: TBytes; var At: Integer): Integer;
+
+implementation
+
+uses
+  Pit.Files,
+  Pit.Zlib;
+
+const
+  MaxCacheSize = 48 * 1024 * 1024;
+  HeadSize = 40;
+
+function KindFromName(const Name: string): TObjectKind;
+begin
+  for var Kind := TObjectKind.Commit to TObjectKind.Tag do
+    if KindNames[Kind] = Name then
+      Exit(Kind);
+  Result := TObjectKind.Unknown;
+end;
+
+function ReadDeltaSize(const Delta: TBytes; var At: Integer): Integer;
+begin
+  Result := 0;
+  var Shift := 0;
+  repeat
+    if At > High(Delta) then
+      raise EPit.Create('corrupt delta');
+    var B := Integer(Delta[At]);
+    Inc(At);
+    Result := Result or ((B and $7F) shl Shift);
+    Inc(Shift, 7);
+    if B < $80 then
+      Break;
+  until False;
+end;
+
+function ApplyDelta(const Base, Delta: TBytes): TBytes;
+begin
+  var At := 0;
+  if ReadDeltaSize(Delta, At) <> Length(Base) then
+    raise EPit.Create('delta does not fit its base');
+  var Size := ReadDeltaSize(Delta, At);
+  var Target := TMemoryStream.Create;
+  var Last := High(Delta);
+  while At <= Last do
+  begin
+    var Op := Integer(Delta[At]);
+    Inc(At);
+    if Op >= $80 then
+    begin
+      var Offset := 0;
+      var Count := 0;
+      if Op and 1 <> 0 then
+      begin
+        Offset := Delta[At];
+        Inc(At);
+      end;
+      if Op and 2 <> 0 then
+      begin
+        Offset := Offset or Integer(Delta[At]) shl 8;
+        Inc(At);
+      end;
+      if Op and 4 <> 0 then
+      begin
+        Offset := Offset or Integer(Delta[At]) shl 16;
+        Inc(At);
+      end;
+      if Op and 8 <> 0 then
+      begin
+        Offset := Offset or Integer(Delta[At]) shl 24;
+        Inc(At);
+      end;
+      if Op and 16 <> 0 then
+      begin
+        Count := Delta[At];
+        Inc(At);
+      end;
+      if Op and 32 <> 0 then
+      begin
+        Count := Count or Integer(Delta[At]) shl 8;
+        Inc(At);
+      end;
+      if Op and 64 <> 0 then
+      begin
+        Count := Count or Integer(Delta[At]) shl 16;
+        Inc(At);
+      end;
+      if Count = 0 then
+        Count := $10000;
+      if (Offset < 0) or (Offset + Count > Length(Base)) then
+        raise EPit.Create('corrupt delta');
+      Target.WriteBuffer(Base, Offset, Count);
+    end
+    else
+    begin
+      if (Op = 0) or (At + Op > Length(Delta)) then
+        raise EPit.Create('corrupt delta');
+      Target.WriteBuffer(Delta, At, Op);
+      Inc(At, Op);
+    end;
+  end;
+  Result := Target.ToBytes;
+  if Length(Result) <> Size then
+    raise EPit.Create('corrupt delta');
+end;
+
+{ TPack }
+
+constructor TPack.Create(const APath: string; const ASource: TBaseSource);
+begin
+  inherited Create;
+  FPath := APath;
+  FSource := ASource;
+  FCache := TDictionary<Integer, TRawObject>.Create;
+  SetLength(FHead, HeadSize);
+  LoadIndex;
+end;
+
+constructor TPack.CreateFromBytes(const Contents: TBytes; const ASource: TBaseSource);
+begin
+  inherited Create;
+  FSource := ASource;
+  FCache := TDictionary<Integer, TRawObject>.Create;
+  SetLength(FHead, HeadSize);
+  FStream := TBytesStream.Create(Contents);
+end;
+
+destructor TPack.Destroy;
+begin
+  FCache.Free;
+  inherited Destroy;
+end;
+
+procedure TPack.LoadIndex;
+begin
+  FIndex := ReadFile(FPath + '.idx');
+  if (Length(FIndex) < 1072) or (BE32(FIndex, 0) <> $FF744F63) or (BE32(FIndex, 4) <> 2) then
+    raise EPit.CreateFmt('index file %s.idx is not version 2', [FPath]);
+  FCount := Integer(BE32(FIndex, 8 + 255 * 4));
+  if Length(FIndex) < 1072 + FCount * 28 then
+    raise EPit.CreateFmt('index file %s.idx is too small', [FPath]);
+end;
+
+function TPack.Stream: TMemoryStream;
+begin
+  if FStream = nil then
+  begin
+    FStream := TMemoryStream.Create;
+    FStream.LoadFromFile(FPath + '.pack');
+  end;
+  Result := FStream;
+end;
+
+function TPack.IdAt(Position: Integer): TOid;
+begin
+  Result := TOid.FromBytes(FIndex, 1032 + Position * 20);
+end;
+
+function TPack.CrcAt(Position: Integer): Int64;
+begin
+  Result := BE32(FIndex, 1032 + FCount * 20 + Position * 4);
+end;
+
+function TPack.OffsetAt(Position: Integer): Integer;
+begin
+  var Value := BE32(FIndex, 1032 + FCount * 24 + Position * 4);
+  if Value >= $80000000 then
+  begin
+    var Large := BE64(FIndex, 1032 + FCount * 28 + Integer(Value and $7FFFFFFF) * 8);
+    if Large > UInt64(MaxInt) then
+      raise EPit.CreateFmt('pack %s is larger than 2 GiB, which is not supported', [FPath]);
+    Exit(Integer(Large));
+  end;
+  Result := Integer(Value);
+end;
+
+function TPack.LowerBound(const Id: TOid): Integer;
+begin
+  var First := Integer(Id.A shr 56);
+  var Low := 0;
+  if First > 0 then
+    Low := Integer(BE32(FIndex, 8 + (First - 1) * 4));
+  var High := Integer(BE32(FIndex, 8 + First * 4));
+  while Low < High do
+  begin
+    var Middle := (Low + High) div 2;
+    var Head := BE64(FIndex, 1032 + Middle * 20);
+    if (Head < Id.A) or ((Head = Id.A) and (IdAt(Middle) < Id)) then
+      Low := Middle + 1
+    else
+      High := Middle;
+  end;
+  Result := Low;
+end;
+
+function TPack.Find(const Id: TOid): Integer;
+begin
+  Result := LowerBound(Id);
+  if (Result >= FCount) or (IdAt(Result) <> Id) then
+    Result := -1;
+end;
+
+function TPack.ReadEntry(Offset: Integer): TPackEntry;
+begin
+  Result := Default(TPackEntry);
+  Result.Offset := Offset;
+  var Source := Stream;
+  Source.Position := Offset;
+  if Source.Read(FHead, HeadSize) < 2 then
+    raise EPit.Create('pack is too short');
+  var At := 0;
+  var B := Integer(FHead[0]);
+  Inc(At);
+  var Code := (B shr 4) and 7;
+  var Size := Int64(B and 15);
+  var Shift := 4;
+  while B >= $80 do
+  begin
+    B := FHead[At];
+    Inc(At);
+    Size := Size or Int64(B and $7F) shl Shift;
+    Inc(Shift, 7);
+  end;
+  if Size > MaxInt - 1 then
+    raise EPit.Create('objects larger than 2 GiB are not supported');
+  Result.Size := Integer(Size);
+  case Code of
+    1..4: Result.Kind := TObjectKind(Code);
+    6:
+    begin
+      Result.EntryKind := TPackEntryKind.OffsetDelta;
+      B := FHead[At];
+      Inc(At);
+      var Distance := Int64(B and $7F);
+      while B >= $80 do
+      begin
+        B := FHead[At];
+        Inc(At);
+        Distance := ((Distance + 1) shl 7) or (B and $7F);
+      end;
+      if (Distance <= 0) or (Distance >= Offset) then
+        raise EPit.CreateFmt('delta base offset is out of bound at offset %d', [Offset]);
+      Result.BaseOffset := Offset - Integer(Distance);
+    end;
+    7:
+    begin
+      Result.EntryKind := TPackEntryKind.RefDelta;
+      Result.BaseId := TOid.FromBytes(FHead, At);
+      Inc(At, 20);
+    end;
+  else
+    raise EPit.CreateFmt('unknown object type %d at offset %d in pack', [Code, Offset]);
+  end;
+  Result.DataOffset := Offset + At;
+end;
+
+function TPack.ReadStored(const Entry: TPackEntry): TBytes;
+begin
+  Stream.Position := Entry.DataOffset;
+  Result := InflateSized(Stream, Entry.Size);
+end;
+
+procedure TPack.Remember(Offset: Integer; const Item: TRawObject);
+begin
+  if Length(Item.Data) > MaxCacheSize div 8 then
+    Exit;
+  if FCacheSize > MaxCacheSize then
+  begin
+    FCache.Clear;
+    FCacheSize := 0;
+  end;
+  if FCache.TryAdd(Offset, Item) then
+    Inc(FCacheSize, Length(Item.Data) + 64);
+end;
+
+function TPack.ReadAt(Offset: Integer): TRawObject;
+begin
+  if FCache.TryGetValue(Offset, Result) then
+    Exit;
+  // The deltas from the wanted object down to its base
+  var Deltas := TVec<TBytes>.Create;
+  var Offsets := TVec<Integer>.Create;
+  var At := Offset;
+  Result := Default(TRawObject);
+  repeat
+    if FCache.TryGetValue(At, Result) then
+      Break;
+    var Entry := ReadEntry(At);
+    if Entry.EntryKind = TPackEntryKind.Whole then
+    begin
+      Result.Kind := Entry.Kind;
+      Result.Data := ReadStored(Entry);
+      Break;
+    end;
+    Deltas.Add(ReadStored(Entry));
+    Offsets.Add(At);
+    if Entry.EntryKind = TPackEntryKind.OffsetDelta then
+      At := Entry.BaseOffset
+    else
+    begin
+      var Position := -1;
+      if FCount > 0 then
+        Position := Find(Entry.BaseId);
+      if Position < 0 then
+      begin
+        Result := FSource.ReadBase(Entry.BaseId);
+        Break;
+      end;
+      At := OffsetAt(Position);
+    end;
+  until False;
+  if Deltas.Count = 0 then
+    Exit;
+  Remember(At, Result);
+  for var I := Deltas.Count - 1 downto 0 do
+  begin
+    Result.Data := ApplyDelta(Result.Data, Deltas[I]);
+    Remember(Offsets[I], Result);
+  end;
+end;
+
+function TPack.HeadAt(Offset: Integer; out Size: Integer): TObjectKind;
+begin
+  var Entry := ReadEntry(Offset);
+  Size := Entry.Size;
+  if Entry.EntryKind = TPackEntryKind.Whole then
+    Exit(Entry.Kind);
+  var Item := ReadAt(Offset);
+  Size := Length(Item.Data);
+  Result := Item.Kind;
+end;
+
+end.

@@ -1,0 +1,660 @@
+unit Pit.Objects;
+
+// The object database: loose objects and packs, and the parsed forms of trees, commits and tags.
+
+interface
+
+uses
+  Pit.Base,
+  Pit.Oid,
+  Pit.Pack,
+  System.Generics.Collections,
+  System.SysUtils;
+
+const
+  ModeFile = $81A4; // 100644
+  ModeExecutable = $81ED; // 100755
+  ModeLink = $A000; // 120000
+  ModeTree = $4000; // 40000
+  ModeSubmodule = $E000; // 160000
+
+type
+  TTreeEntry = record
+    Mode: Integer;
+    Name: string;
+    Id: TOid;
+    function IsTree: Boolean;
+  end;
+
+  TCommit = class(TRefObject)
+  public
+    Id: TOid;
+    Tree: TOid;
+    Parents: TArray<TOid>;
+    // `Name <email> seconds zone`
+    Author: string;
+    Committer: string;
+    // The other headers with their line breaks
+    Extra: string;
+    Message: string;
+    // Seconds of the committer
+    Time: Int64;
+    function Subject: string;
+    function FirstParent: TOid;
+  end;
+
+  TTag = record
+    Target: TOid;
+    Kind: TObjectKind;
+    Name: string;
+    Tagger: string;
+    Message: string;
+  end;
+
+  TObjectStore = class(TBaseSource)
+  private
+    FDirectory: string;
+    FPacks: TArray<TPack>;
+    FPacksLoaded: Boolean;
+    FCommits: TDictionary<TOid, TCommit>;
+    FTrees: TDictionary<TOid, TArray<TTreeEntry>>;
+    function LoosePath(const Id: TOid): string;
+    function GetPacks: TArray<TPack>;
+    function TryReadLoose(const Id: TOid; out Item: TRawObject): Boolean;
+    function FindPacked(const Id: TOid; out Pack: TPack): Integer;
+  public
+    constructor Create(const ADirectory: string);
+    destructor Destroy; override;
+    // Forgets which packs there are
+    procedure Reload;
+    function Exists(const Id: TOid): Boolean;
+    function TryRead(const Id: TOid; out Item: TRawObject): Boolean;
+    function Read(const Id: TOid): TRawObject;
+    function ReadBase(const Id: TOid): TRawObject; override;
+    function ReadKind(const Id: TOid; Kind: TObjectKind): TBytes;
+    function TryHead(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
+    function Write(Kind: TObjectKind; const Data: TBytes): TOid;
+    function ReadBlob(const Id: TOid): TBytes;
+    function ReadTree(const Id: TOid): TArray<TTreeEntry>;
+    function ReadCommit(const Id: TOid): TCommit;
+    function ReadTag(const Id: TOid): TTag;
+    // Follows tags to an object of the kind; any kind when it is Unknown
+    function Peel(const Id: TOid; Kind: TObjectKind): TOid;
+    function TryPeel(const Id: TOid; Kind: TObjectKind; out Peeled: TOid): Boolean;
+    function FindByPrefix(const Prefix: string): TArray<TOid>;
+    // The shortest unique name of at least 7 digits
+    function Abbreviate(const Id: TOid; MinDigits: Integer = 7): string;
+    function LooseIds: TArray<TOid>;
+    function PathOfLoose(const Id: TOid): string;
+    property Directory: string read FDirectory;
+    property Packs: TArray<TPack> read GetPacks;
+  end;
+
+function HashObject(Kind: TObjectKind; const Data: TBytes): TOid;
+function ParseTree(const Data: TBytes): TArray<TTreeEntry>;
+function BuildTree(const Entries: TArray<TTreeEntry>): TBytes;
+// Sorts entries as a tree has them: a directory as if its name ended with `/`
+procedure SortTree(var Entries: TArray<TTreeEntry>);
+function ParseCommit(const Id: TOid; const Data: TBytes): TCommit;
+function ParseTag(const Data: TBytes): TTag;
+function BuildCommit(
+  const Tree: TOid;
+  const Parents: TArray<TOid>;
+  const Author, Committer, Message: string
+): TBytes;
+
+// The parts of `Name <email> seconds zone`
+procedure SplitIdent(
+  const Ident: string;
+  out Name, Email: string;
+  out Time: Int64;
+  out Zone: string
+);
+
+implementation
+
+uses
+  Pit.Files,
+  Pit.Zlib,
+  System.Classes,
+  System.Hash,
+  System.ZLib;
+
+const
+  // Trees are kept only while there are few enough of them
+  MaxTrees = 20000;
+
+function TTreeEntry.IsTree: Boolean;
+begin
+  Result := Mode = ModeTree;
+end;
+
+function TCommit.Subject: string;
+begin
+  // The lines up to the first empty one, joined
+  Result := '';
+  for var Line in Message.Split([NewLine]) do
+  begin
+    if Line.Trim = '' then
+    begin
+      if Result = '' then
+        Continue;
+      Break;
+    end;
+    if Result <> '' then
+      Result := Result + ' ';
+    Result := Result + Line.TrimRight;
+  end;
+end;
+
+function TCommit.FirstParent: TOid;
+begin
+  if Length(Parents) = 0 then
+    Exit(TOid.Zero);
+  Result := Parents[0];
+end;
+
+function HashObject(Kind: TObjectKind; const Data: TBytes): TOid;
+begin
+  var Header := BytesOf(KindNames[Kind] + ' ' + Length(Data).ToString + #0);
+  var Hash := THashSHA1.Create;
+  Hash.Update(Header);
+  Hash.Update(Data);
+  Result := TOid.FromBytes(Hash.HashAsBytes, 0);
+end;
+
+function ParseTree(const Data: TBytes): TArray<TTreeEntry>;
+begin
+  var Entries := TVec<TTreeEntry>.Create;
+  var At := 0;
+  var Size := Length(Data);
+  while At < Size do
+  begin
+    var Entry := Default(TTreeEntry);
+    var Mode := 0;
+    while Data[At] <> 32 do
+    begin
+      if (Data[At] < 48) or (Data[At] > 55) then
+        raise EPit.Create('malformed mode in tree entry');
+      Mode := Mode * 8 + Data[At] - 48;
+      Inc(At);
+    end;
+    Inc(At);
+    var Start := At;
+    while Data[At] <> 0 do
+      Inc(At);
+    if At + 20 >= Size then
+      raise EPit.Create('too-short tree object');
+    Entry.Mode := Mode;
+    Entry.Name := TextOf(Data, Start, At - Start);
+    Entry.Id := TOid.FromBytes(Data, At + 1);
+    Entries.Add(Entry);
+    Inc(At, 21);
+  end;
+  Result := Entries.ToArray;
+end;
+
+function BuildTree(const Entries: TArray<TTreeEntry>): TBytes;
+begin
+  var Target := TByteBuilder.Create;
+  for var Entry in Entries do
+  begin
+    Target.AddText(IntToOctal(Entry.Mode) + ' ' + Entry.Name + #0);
+    Entry.Id.AppendTo(Target);
+  end;
+  Result := Target.ToBytes;
+end;
+
+procedure SortTree(var Entries: TArray<TTreeEntry>);
+begin
+  // Sorting the names as text and finding the entries again avoids a comparer in Pascal
+  var Keys: TArray<string>;
+  SetLength(Keys, Length(Entries));
+  var Sorted := True;
+  for var I := 0 to High(Entries) do
+  begin
+    Keys[I] := Entries[I].Name;
+    if Entries[I].IsTree then
+      Keys[I] := Keys[I] + '/';
+    if (I > 0) and (Keys[I] < Keys[I - 1]) then
+      Sorted := False;
+  end;
+  if Sorted then
+    Exit;
+  var ByKey := TDictionary<string, TTreeEntry>.Create;
+  try
+    for var I := 0 to High(Entries) do
+      ByKey.AddOrSetValue(Keys[I], Entries[I]);
+    TArray.Sort<string>(Keys);
+    for var I := 0 to High(Entries) do
+      Entries[I] := ByKey[Keys[I]];
+  finally
+    ByKey.Free;
+  end;
+end;
+
+procedure SplitIdent(
+  const Ident: string;
+  out Name, Email: string;
+  out Time: Int64;
+  out Zone: string
+);
+begin
+  Name := Ident;
+  Email := '';
+  Time := 0;
+  Zone := '+0000';
+  var Open := Pos('<', Ident);
+  var Close := Ident.LastIndexOf('>') + 1;
+  if (Open = 0) or (Close < Open) then
+    Exit;
+  Name := Copy(Ident, 1, Open - 1).TrimRight;
+  Email := Copy(Ident, Open + 1, Close - Open - 1);
+  var Rest := Copy(Ident, Close + 1, Length(Ident)).Trim.Split([' ']);
+  if Length(Rest) > 0 then
+    if not Int64.TryParse(Rest[0], Time) then
+      Time := 0;
+  if Length(Rest) > 1 then
+    Zone := Rest[1];
+end;
+
+function TimeOf(const Ident: string): Int64;
+begin
+  Result := 0;
+  var Close := Ident.LastIndexOf('> ');
+  if Close < 0 then
+    Exit(0);
+  var Rest := Ident.Substring(Close + 2);
+  var Space := Rest.IndexOf(' ');
+  if Space >= 0 then
+    Rest := Rest.Substring(0, Space);
+  if not Int64.TryParse(Rest, Result) then
+    Result := 0;
+end;
+
+function ParseCommit(const Id: TOid; const Data: TBytes): TCommit;
+begin
+  Result := TCommit.Create;
+  Result.Id := Id;
+  var Text := TextOf(Data);
+  var At := 0;
+  while At < Length(Text) do
+  begin
+    var Stop := Text.IndexOf(NewLine, At);
+    if Stop < 0 then
+      Stop := Length(Text);
+    if Stop = At then
+    begin
+      Result.Message := Text.Substring(At + 1);
+      Break;
+    end;
+    var Line := Text.Substring(At, Stop - At);
+    At := Stop + 1;
+    if Line.StartsWith('tree ') then
+      Result.Tree := TOid.Parse(Line.Substring(5))
+    else if Line.StartsWith('parent ') then
+      Result.Parents := Result.Parents + [TOid.Parse(Line.Substring(7))]
+    else if Line.StartsWith('author ') then
+      Result.Author := Line.Substring(7)
+    else if Line.StartsWith('committer ') then
+      Result.Committer := Line.Substring(10)
+    else
+      Result.Extra := Result.Extra + Line + NewLine;
+  end;
+  Result.Time := TimeOf(Result.Committer);
+end;
+
+function BuildCommit(
+  const Tree: TOid;
+  const Parents: TArray<TOid>;
+  const Author, Committer, Message: string
+): TBytes;
+begin
+  var Text := 'tree ' + Tree.ToHex + NewLine;
+  for var Parent in Parents do
+    Text := Text + 'parent ' + Parent.ToHex + NewLine;
+  Text := Text + 'author ' + Author + NewLine + 'committer ' + Committer + NewLine;
+  Result := BytesOf(Text + NewLine + Message);
+end;
+
+function ParseTag(const Data: TBytes): TTag;
+begin
+  Result := Default(TTag);
+  var Text := TextOf(Data);
+  var Split := Text.IndexOf(NewLine + NewLine);
+  var Head := Text;
+  if Split >= 0 then
+  begin
+    Head := Text.Substring(0, Split);
+    Result.Message := Text.Substring(Split + 2);
+  end;
+  for var Line in Head.Split([NewLine]) do
+    if Line.StartsWith('object ') then
+      Result.Target := TOid.Parse(Line.Substring(7))
+    else if Line.StartsWith('type ') then
+      Result.Kind := KindFromName(Line.Substring(5))
+    else if Line.StartsWith('tag ') then
+      Result.Name := Line.Substring(4)
+    else if Line.StartsWith('tagger ') then
+      Result.Tagger := Line.Substring(7);
+end;
+
+{ TObjectStore }
+
+constructor TObjectStore.Create(const ADirectory: string);
+begin
+  inherited Create;
+  FDirectory := ADirectory;
+  FCommits := TDictionary<TOid, TCommit>.Create;
+  FTrees := TDictionary<TOid, TArray<TTreeEntry>>.Create;
+end;
+
+destructor TObjectStore.Destroy;
+begin
+  FCommits.Free;
+  FTrees.Free;
+  inherited Destroy;
+end;
+
+procedure TObjectStore.Reload;
+begin
+  FPacksLoaded := False;
+  FPacks := [];
+end;
+
+function TObjectStore.LoosePath(const Id: TOid): string;
+begin
+  var Hex := Id.ToHex;
+  Result := FDirectory + '/' + Copy(Hex, 1, 2) + '/' + Copy(Hex, 3, 38);
+end;
+
+function TObjectStore.PathOfLoose(const Id: TOid): string;
+begin
+  Result := LoosePath(Id);
+end;
+
+function TObjectStore.GetPacks: TArray<TPack>;
+begin
+  if not FPacksLoaded then
+  begin
+    FPacksLoaded := True;
+    FPacks := [];
+    var Folder := FDirectory + '/pack';
+    if DirectoryExists(Folder) then
+      for var Entry in TFileSystem.Host.ListDirectory(Folder) do
+        if Entry.Name.EndsWith('.idx') then
+        begin
+          var Path := Folder + '/' + Entry.Name.Substring(0, Length(Entry.Name) - 4);
+          if FileExists(Path + '.pack') then
+            FPacks := FPacks + [TPack.Create(Path, Self)];
+        end;
+  end;
+  Result := FPacks;
+end;
+
+function TObjectStore.FindPacked(const Id: TOid; out Pack: TPack): Integer;
+begin
+  for var Candidate in GetPacks do
+  begin
+    var Position := Candidate.Find(Id);
+    if Position >= 0 then
+    begin
+      Pack := Candidate;
+      Exit(Position);
+    end;
+  end;
+  Pack := nil;
+  Result := -1;
+end;
+
+function TObjectStore.Exists(const Id: TOid): Boolean;
+begin
+  var Pack: TPack;
+  Result := (FindPacked(Id, Pack) >= 0) or FileExists(LoosePath(Id));
+end;
+
+procedure ParseLooseHeader(const Head: TBytes; out Kind: TObjectKind; out Size, Start: Integer);
+begin
+  var Stop := IndexOfByte(Head, 0, 0);
+  if Stop < 0 then
+    raise EPit.Create('unable to parse the header of a loose object');
+  var Parts := TextOf(Head, 0, Stop).Split([' ']);
+  Kind := TObjectKind.Unknown;
+  Size := 0;
+  if Length(Parts) = 2 then
+    Kind := KindFromName(Parts[0]);
+  if (Kind = TObjectKind.Unknown) or not TryStrToInt(Parts[1], Size) then
+    raise EPit.Create('unable to parse the header of a loose object');
+  Start := Stop + 1;
+end;
+
+function TObjectStore.TryReadLoose(const Id: TOid; out Item: TRawObject): Boolean;
+const
+  FirstPart = 4096;
+begin
+  Item := Default(TRawObject);
+  var Path := LoosePath(Id);
+  if not FileExists(Path) then
+    Exit(False);
+  try
+    var Stream := TZDecompressionStream.Create(TBytesStream.Create(ReadFile(Path)));
+    var Buffer: TBytes;
+    SetLength(Buffer, FirstPart);
+    var Got := Stream.Read(Buffer, 0, FirstPart);
+    if Got < FirstPart then
+      SetLength(Buffer, Got);
+    var Size: Integer;
+    var Start: Integer;
+    ParseLooseHeader(Buffer, Item.Kind, Size, Start);
+    if Got = FirstPart then
+    begin
+      // One byte more, which must not be there
+      SetLength(Buffer, Start + Size + 1);
+      if Start + Size + 1 > Got then
+        Inc(Got, Stream.Read(Buffer, Got, Start + Size + 1 - Got));
+    end;
+    if Got <> Start + Size then
+      raise EPit.CreateFmt('loose object %s is corrupt', [Id.ToHex]);
+    Item.Data := Copy(Buffer, Start, Size);
+  except
+    on EZLibError do
+      raise EPit.CreateFmt('loose object %s (stored in %s) is corrupt', [Id.ToHex, Path]);
+  end;
+  Result := True;
+end;
+
+function TObjectStore.TryRead(const Id: TOid; out Item: TRawObject): Boolean;
+begin
+  var Pack: TPack;
+  var Position := FindPacked(Id, Pack);
+  if Position >= 0 then
+  begin
+    Item := Pack.ReadAt(Pack.OffsetAt(Position));
+    Exit(True);
+  end;
+  Result := TryReadLoose(Id, Item);
+  if not Result and (Id.ToHex = EmptyTreeHex) then
+  begin
+    // git knows this one without storing it
+    Item.Kind := TObjectKind.Tree;
+    Item.Data := [];
+    Result := True;
+  end;
+end;
+
+function TObjectStore.Read(const Id: TOid): TRawObject;
+begin
+  if not TryRead(Id, Result) then
+    raise EPit.CreateFmt('unable to read %s', [Id.ToHex]);
+end;
+
+function TObjectStore.ReadBase(const Id: TOid): TRawObject;
+begin
+  Result := Read(Id);
+end;
+
+function TObjectStore.ReadKind(const Id: TOid; Kind: TObjectKind): TBytes;
+begin
+  var Item := Read(Id);
+  if Item.Kind <> Kind then
+    raise EPit.CreateFmt(
+      'object %s is a %s, not a %s',
+      [Id.ToHex, KindNames[Item.Kind], KindNames[Kind]]
+    );
+  Result := Item.Data;
+end;
+
+function TObjectStore.TryHead(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
+begin
+  Kind := TObjectKind.Unknown;
+  Size := 0;
+  var Pack: TPack;
+  var Position := FindPacked(Id, Pack);
+  if Position >= 0 then
+  begin
+    Kind := Pack.HeadAt(Pack.OffsetAt(Position), Size);
+    Exit(True);
+  end;
+  var Path := LoosePath(Id);
+  if FileExists(Path) then
+  begin
+    var Start: Integer;
+    ParseLooseHeader(InflateHead(ReadFile(Path), 64), Kind, Size, Start);
+    Exit(True);
+  end;
+  Result := Id.ToHex = EmptyTreeHex;
+  if Result then
+    Kind := TObjectKind.Tree;
+end;
+
+function TObjectStore.Write(Kind: TObjectKind; const Data: TBytes): TOid;
+begin
+  Result := HashObject(Kind, Data);
+  if Exists(Result) then
+    Exit;
+  var Path := LoosePath(Result);
+  MakeDirectories(ParentOf(Path));
+  var Target := TMemoryStream.Create;
+  var Stream := TZCompressionStream.Create(TZCompressionLevel.zcDefault, Target);
+  var Header := BytesOf(KindNames[Kind] + ' ' + Length(Data).ToString + #0);
+  Stream.WriteBuffer(Header, 0, Length(Header));
+  Stream.WriteBuffer(Data, 0, Length(Data));
+  Stream.Close;
+  WriteFile(Path, Target.ToBytes);
+  TFileSystem.Host.SetReadOnly(Path, True);
+end;
+
+function TObjectStore.ReadBlob(const Id: TOid): TBytes;
+begin
+  Result := ReadKind(Id, TObjectKind.Blob);
+end;
+
+function TObjectStore.ReadTree(const Id: TOid): TArray<TTreeEntry>;
+begin
+  if FTrees.TryGetValue(Id, Result) then
+    Exit;
+  Result := ParseTree(ReadKind(Id, TObjectKind.Tree));
+  if FTrees.Count >= MaxTrees then
+    FTrees.Clear;
+  FTrees.Add(Id, Result);
+end;
+
+function TObjectStore.ReadCommit(const Id: TOid): TCommit;
+begin
+  if FCommits.TryGetValue(Id, Result) then
+    Exit;
+  Result := ParseCommit(Id, ReadKind(Id, TObjectKind.Commit));
+  FCommits.Add(Id, Result);
+end;
+
+function TObjectStore.ReadTag(const Id: TOid): TTag;
+begin
+  Result := ParseTag(ReadKind(Id, TObjectKind.Tag));
+end;
+
+function TObjectStore.TryPeel(const Id: TOid; Kind: TObjectKind; out Peeled: TOid): Boolean;
+begin
+  Peeled := Id;
+  Result := False;
+  repeat
+    var Actual: TObjectKind;
+    var Size: Integer;
+    if not TryHead(Peeled, Actual, Size) then
+      Exit(False);
+    if (Actual = Kind) or ((Kind = TObjectKind.Unknown) and (Actual <> TObjectKind.Tag)) then
+      Exit(True);
+    if Actual = TObjectKind.Tag then
+      Peeled := ReadTag(Peeled).Target
+    else if (Actual = TObjectKind.Commit) and (Kind = TObjectKind.Tree) then
+      Peeled := ReadCommit(Peeled).Tree
+    else
+      Exit(False);
+  until False;
+end;
+
+function TObjectStore.Peel(const Id: TOid; Kind: TObjectKind): TOid;
+begin
+  if not TryPeel(Id, Kind, Result) then
+    raise EPit.CreateFmt('object %s cannot be read as a %s', [Id.ToHex, KindNames[Kind]]);
+end;
+
+function TObjectStore.FindByPrefix(const Prefix: string): TArray<TOid>;
+begin
+  Result := [];
+  if (Length(Prefix) < 4) or (Length(Prefix) > 40) or not IsHex(Prefix) then
+    Exit;
+  var Wanted := Prefix.ToLower;
+  var Folder := FDirectory + '/' + Copy(Wanted, 1, 2);
+  if DirectoryExists(Folder) then
+    for var Entry in TFileSystem.Host.ListDirectory(Folder) do
+      if (Length(Entry.Name) = 38) and Entry.Name.StartsWith(Copy(Wanted, 3, 38)) then
+        Result := Result + [TOid.Parse(Copy(Wanted, 1, 2) + Entry.Name)];
+  var Low := TOid.Parse(Wanted.PadRight(40, '0'));
+  for var Pack in GetPacks do
+  begin
+    var Position := Pack.LowerBound(Low);
+    while (Position < Pack.Count) and Pack.IdAt(Position).ToHex.StartsWith(Wanted) do
+    begin
+      var Known := False;
+      for var Other in Result do
+        Known := Known or (Other = Pack.IdAt(Position));
+      if not Known then
+        Result := Result + [Pack.IdAt(Position)];
+      Inc(Position);
+    end;
+  end;
+end;
+
+function TObjectStore.Abbreviate(const Id: TOid; MinDigits: Integer): string;
+begin
+  var Hex := Id.ToHex;
+  if MinDigits >= 40 then
+    Exit(Hex);
+  if MinDigits < 4 then
+    MinDigits := 4;
+  var Digits := MinDigits;
+  for var Other in FindByPrefix(Copy(Hex, 1, MinDigits)) do
+    if Other <> Id then
+    begin
+      var OtherHex := Other.ToHex;
+      while Copy(Hex, 1, Digits) = Copy(OtherHex, 1, Digits) do
+        Inc(Digits);
+    end;
+  Result := Copy(Hex, 1, Digits);
+end;
+
+function TObjectStore.LooseIds: TArray<TOid>;
+begin
+  var Ids := TVec<TOid>.Create;
+  for var Folder in TFileSystem.Host.ListDirectory(FDirectory) do
+    if (Length(Folder.Name) = 2) and IsHex(Folder.Name) then
+      for var Entry in TFileSystem.Host.ListDirectory(FDirectory + '/' + Folder.Name) do
+      begin
+        var Id: TOid;
+        if TOid.TryParse(Folder.Name + Entry.Name, Id) then
+          Ids.Add(Id);
+      end;
+  Result := Ids.ToArray;
+end;
+
+end.
