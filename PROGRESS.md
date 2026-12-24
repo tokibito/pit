@@ -8,7 +8,7 @@
 - [x] 2. add, status, commit, log, .gitignore, index v2
 - [x] 3. diff(Myers), branch, switch, restore, tag, reflog
 - [x] 4. 3-way merge、コンフリクト、cherry-pick, rebase(非対話)
-- [ ] 5. pack の読み書き(デルタ含む), gc, fsck
+- [x] 5. pack の読み書き(デルタ含む), gc, fsck
 - [ ] 6. smart HTTP での clone, fetch, push
 - [ ] 7. 性能
 

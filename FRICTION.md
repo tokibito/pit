@@ -314,3 +314,34 @@ end.
 
 迂回: `Copy(L, 0, At) + Copy(L, At + Count, Length(L))` と書く。`pit` では配列の `Delete` と `Insert` を
 使わない。
+
+## F-18 不足・中: CRC-32 を計算する公開の関数がない
+
+パックの索引には圧縮済みデータの CRC-32 が要る。標準ライブラリは `System.ZLib` と `System.Zip` の内部で
+Rust の実装を使っているが、外には出していない。Pascal で表を引くと約 45 ns/バイトで、
+10 MB に 0.5 秒かかる。
+
+```pascal
+program F18;
+uses System.Hash;
+begin
+  WriteLn(THashCRC32.GetHashValue('abc')); // E0700: undeclared identifier `THashCRC32`
+end.
+```
+
+迂回: 大きなデータは無圧縮の gzip ストリームを作り、末尾に書かれた CRC-32 を読む(約 4 ns/バイト)。
+小さなデータは表を引く(`src/Pit/PackWriter.pas`)。
+
+## F-19 書きにくさ・低: `Exchange` は配列と 2 つの添字だけを取り、2 つの変数の交換には使えない
+
+`Exchange(A[I], A[J])` や `Exchange(X, Y)` と書くと「引数は 3 つ」とだけ言われ、正しい形が示されない。
+
+```pascal
+program F19;
+var X, Y: Integer;
+begin
+  X := 1;
+  Y := 2;
+  Exchange(X, Y); // E0705: wrong number of arguments: expected 3, found 2
+end.
+```

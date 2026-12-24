@@ -706,7 +706,9 @@ begin
   var Upstreams := TVec<string>.Create;
   if (Head = '') and not Args.Has('remotes') and not Repo.HeadCommit.IsZero then
   begin
-    var Text := '(HEAD detached at ' + Repo.Objects.Abbreviate(Repo.HeadCommit) + ')';
+    var Text := '(' + DetachedText(Repo) + ')';
+    if Text = '()' then
+      Text := '(no branch)';
     if CurrentOperation(Repo) = TOperation.Rebasing then
       Text := '(no branch, rebasing ' +
           ShortRefName(ReadText(Repo.GitPath('rebase-merge/head-name')).Trim) + ')';

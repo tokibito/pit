@@ -50,6 +50,7 @@ type
     FHead: TBytes;
     FCache: TDictionary<Integer, TRawObject>;
     FCacheSize: Integer;
+    FByOffset: TDictionary<Integer, Integer>;
     // The source has the pack, not the other way round
     [weak]
     FSource: TBaseSource;
@@ -63,6 +64,8 @@ type
     destructor Destroy; override;
     function IdAt(Position: Integer): TOid;
     function OffsetAt(Position: Integer): Integer;
+    // The name of the object that starts at the offset
+    function IdAtOffset(Offset: Integer): TOid;
     function CrcAt(Position: Integer): Int64;
     // The position in the index, or -1
     function Find(const Id: TOid): Integer;
@@ -218,6 +221,8 @@ end;
 
 destructor TPack.Destroy;
 begin
+  if FByOffset <> nil then
+    FByOffset.Free;
   FCache.Free;
   inherited Destroy;
 end;
@@ -263,6 +268,20 @@ begin
     Exit(Integer(Large));
   end;
   Result := Integer(Value);
+end;
+
+function TPack.IdAtOffset(Offset: Integer): TOid;
+begin
+  if FByOffset = nil then
+  begin
+    FByOffset := TDictionary<Integer, Integer>.Create(FCount);
+    for var I := 0 to FCount - 1 do
+      FByOffset.Add(OffsetAt(I), I);
+  end;
+  var Position: Integer;
+  if not FByOffset.TryGetValue(Offset, Position) then
+    raise EPit.CreateFmt('there is no object at offset %d', [Offset]);
+  Result := IdAt(Position);
 end;
 
 function TPack.LowerBound(const Id: TOid): Integer;
@@ -372,6 +391,7 @@ begin
   var Deltas := TVec<TBytes>.Create;
   var Offsets := TVec<Integer>.Create;
   var At := Offset;
+  var IsOutside := False;
   Result := Default(TRawObject);
   repeat
     if FCache.TryGetValue(At, Result) then
@@ -394,7 +414,9 @@ begin
         Position := Find(Entry.BaseId);
       if Position < 0 then
       begin
+        // Not in this pack, so it has no offset to remember it by
         Result := FSource.ReadBase(Entry.BaseId);
+        IsOutside := True;
         Break;
       end;
       At := OffsetAt(Position);
@@ -402,7 +424,8 @@ begin
   until False;
   if Deltas.Count = 0 then
     Exit;
-  Remember(At, Result);
+  if not IsOutside then
+    Remember(At, Result);
   for var I := Deltas.Count - 1 downto 0 do
   begin
     Result.Data := ApplyDelta(Result.Data, Deltas[I]);

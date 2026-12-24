@@ -92,7 +92,7 @@ type
     procedure Fsck;
     // Checks the output of `pit diff`. Several shortest differences can be equally good, so it is
     // not compared with the one of git as text: git must be able to apply it to the index, with
-    // the files as the result, and the numbers of lines must be the same.
+    // the files as the result, and it may not have more lines than the one of git.
     procedure CheckPatch;
     function Has(const Name: string): Boolean;
     property Sandbox: TSandbox read FSandbox;
@@ -361,10 +361,21 @@ end;
 
 procedure TPair.CheckPatch;
 begin
-  var Left := FSandbox.Git(GitSide, ['diff', '--numstat']);
-  var Right := FSandbox.Pit(PitSide, ['diff', '--numstat']);
-  if Left.Output <> Right.Output then
-    Fail('sizes of `git diff` differ' + Difference(Left.Output, Right.Output));
+  var Left := FSandbox.Git(GitSide, ['diff', '--minimal', '--numstat']);
+  var Right := FSandbox.Pit(PitSide, ['diff', '--minimal', '--numstat']);
+  var Ours := Right.Output.Split([#10]);
+  var Theirs := Left.Output.Split([#10]);
+  if Length(Ours) <> Length(Theirs) then
+    Fail('files of `git diff` differ' + Difference(Left.Output, Right.Output));
+  for var I := 0 to High(Ours) do
+  begin
+    if Ours[I] = Theirs[I] then
+      Continue;
+    var A := Theirs[I].Split([#9]);
+    var B := Ours[I].Split([#9]);
+    if (A[2] <> B[2]) or (StrToInt(B[0]) + StrToInt(B[1]) > StrToInt(A[0]) + StrToInt(A[1])) then
+      Fail('`pit diff` is longer than `git diff`' + Difference(Left.Output, Right.Output));
+  end;
   var Patch := FSandbox.Pit(PitSide, ['diff']).Output;
   if Patch = '' then
     Exit;

@@ -404,6 +404,17 @@ begin
     Result := Result + PadNumber(Change.Score, 3);
 end;
 
+procedure ShowNames(const Changes: TArray<TChange>; WithStatus: Boolean);
+begin
+  for var Change in Changes do
+    if not WithStatus then
+      EmitLine(QuotePath(Change.Path))
+    else if Change.Status = 'R' then
+      EmitLine(StatusText(Change) + #9 + QuotePath(Change.OldPath) + #9 + QuotePath(Change.Path))
+    else
+      EmitLine(StatusText(Change) + #9 + QuotePath(Change.Path));
+end;
+
 procedure ShowChanges(
   const Repo: TRepo;
   const Changes: TArray<TChange>;
@@ -411,6 +422,12 @@ procedure ShowChanges(
   const ReadNew: TContentReader
 );
 begin
+  // These two leave out everything else
+  if Options.NameOnly or Options.NameStatus then
+  begin
+    ShowNames(Changes, Options.NameStatus);
+    Exit;
+  end;
   var Loaded: TArray<TContents> := [];
   if Options.Patch or Options.Stat or Options.ShortStat or Options.NumStat then
   begin
@@ -468,15 +485,6 @@ begin
 
   if Options.Summary then
     ShowSummary(Changes);
-  if Options.NameOnly then
-    for var Change in Changes do
-      EmitLine(QuotePath(Change.Path));
-  if Options.NameStatus then
-    for var Change in Changes do
-      if Change.Status = 'R' then
-        EmitLine(StatusText(Change) + #9 + QuotePath(Change.OldPath) + #9 + QuotePath(Change.Path))
-      else
-        EmitLine(StatusText(Change) + #9 + QuotePath(Change.Path));
 
   if Options.Patch then
   begin

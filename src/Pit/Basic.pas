@@ -529,10 +529,8 @@ begin
   if Edited then
     Message := CleanMessage(EditText(Repo, Repo.GitPath('COMMIT_EDITMSG'), Message), True)
   else
-    Message := CleanMessage(
-      Message,
-      not Args.Has('message') and not Args.Has('file') and not Amend
-    );
+    // Lines with # are only taken for comments after an editor
+    Message := CleanMessage(Message);
   if Args.Has('signoff') then
   begin
     var Line := 'Signed-off-by: ' +

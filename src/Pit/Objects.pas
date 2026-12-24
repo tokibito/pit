@@ -60,6 +60,7 @@ type
     FTrees: TDictionary<TOid, TArray<TTreeEntry>>;
     function LoosePath(const Id: TOid): string;
     function GetPacks: TArray<TPack>;
+    procedure StoreLoose(const Id: TOid; Kind: TObjectKind; const Data: TBytes);
     function TryReadLoose(const Id: TOid; out Item: TRawObject): Boolean;
     function FindPacked(const Id: TOid; out Pack: TPack): Integer;
   public
@@ -74,6 +75,9 @@ type
     function ReadKind(const Id: TOid; Kind: TObjectKind): TBytes;
     function TryHead(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
     function Write(Kind: TObjectKind; const Data: TBytes): TOid;
+    // As Write, also when the object is in a pack
+    function WriteLoose(Kind: TObjectKind; const Data: TBytes): TOid;
+    function ReadLoose(const Id: TOid): TRawObject;
     function ReadBlob(const Id: TOid): TBytes;
     function ReadTree(const Id: TOid): TArray<TTreeEntry>;
     function ReadCommit(const Id: TOid): TCommit;
@@ -530,9 +534,20 @@ end;
 function TObjectStore.Write(Kind: TObjectKind; const Data: TBytes): TOid;
 begin
   Result := HashObject(Kind, Data);
-  if Exists(Result) then
-    Exit;
-  var Path := LoosePath(Result);
+  if not Exists(Result) then
+    StoreLoose(Result, Kind, Data);
+end;
+
+function TObjectStore.WriteLoose(Kind: TObjectKind; const Data: TBytes): TOid;
+begin
+  Result := HashObject(Kind, Data);
+  if not FileExists(LoosePath(Result)) then
+    StoreLoose(Result, Kind, Data);
+end;
+
+procedure TObjectStore.StoreLoose(const Id: TOid; Kind: TObjectKind; const Data: TBytes);
+begin
+  var Path := LoosePath(Id);
   MakeDirectories(ParentOf(Path));
   var Target := TMemoryStream.Create;
   var Stream := TZCompressionStream.Create(TZCompressionLevel.zcDefault, Target);
@@ -542,6 +557,12 @@ begin
   Stream.Close;
   WriteFile(Path, Target.ToBytes);
   TFileSystem.Host.SetReadOnly(Path, True);
+end;
+
+function TObjectStore.ReadLoose(const Id: TOid): TRawObject;
+begin
+  if not TryReadLoose(Id, Result) then
+    raise EPit.CreateFmt('unable to read %s', [Id.ToHex]);
 end;
 
 function TObjectStore.ReadBlob(const Id: TOid): TBytes;

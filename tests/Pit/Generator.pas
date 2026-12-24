@@ -52,6 +52,7 @@ type
     procedure CommitAll;
     procedure Step;
     procedure MergeStep;
+    procedure PackStep;
     procedure Finish;
   end;
 
@@ -255,6 +256,11 @@ begin
     MergeStep;
     Exit;
   end;
+  if FOptions.Packs and Chance(20) then
+  begin
+    PackStep;
+    Exit;
+  end;
   case FRandom.Next(26) of
     0..3: CommitAll;
     4: FPair.Do_('add -A');
@@ -298,6 +304,23 @@ begin
   else
     FPair.Run(['checkout', SomeBranch]);
   end;
+end;
+
+procedure TGenerator.PackStep;
+begin
+  case FRandom.Next(6) of
+    0: FPair.Do_('gc -q');
+    1: FPair.Do_('gc -q --prune=now');
+    2: FPair.Do_('repack -d -q');
+    3: FPair.Do_('repack -a -d -q');
+    4: FPair.Do_('pack-refs --all');
+  else
+    // Each one continues with what the other one has packed
+    FPair.Sandbox.Pit('g', ['gc', '-q']);
+    FPair.Sandbox.Git('p', ['gc', '-q']);
+  end;
+  FPair.Fsck;
+  FPair.Do_('fsck --strict --no-dangling');
 end;
 
 procedure TGenerator.MergeStep;
@@ -384,8 +407,9 @@ begin
       begin
         Pair.CompareOutput := True;
         Pair.Do_('status');
-        Pair.Do_('log --oneline --stat -n 3');
-        Pair.Do_('diff --cached -M --stat --summary');
+        // The numbers of changed lines can differ (DECISIONS.md D-11), see CheckPatch
+        Pair.Do_('log --oneline --name-status --summary -n 3');
+        Pair.Do_('diff --cached -M --name-status');
         Pair.CompareOutput := False;
         Pair.CheckPatch;
       end;
