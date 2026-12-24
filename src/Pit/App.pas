@@ -124,6 +124,12 @@ begin
       Note('fatal: ' + E.Message);
       Result := 128;
     end;
+    on E: Exception do
+    begin
+      // Damaged data that no check has found, or an error in pit
+      Note('fatal: ' + E.ClassName + ': ' + E.Message);
+      Result := 128;
+    end;
   end;
 end;
 

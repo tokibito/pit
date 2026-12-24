@@ -19,6 +19,10 @@ function Deflate(
 // and leaves Source after it.
 function InflateSized(const Source: TStream; Size: Integer): TBytes;
 
+// As InflateSized, for a stream at Offset of a larger array, which moves to its end. Limit is where
+// it ends at the latest.
+function InflateAt(const Source: TBytes; var Offset: Integer; Limit, Size: Integer): TBytes;
+
 // The whole contents of a zlib stream
 function Inflate(const Data: TBytes): TBytes;
 
@@ -28,7 +32,8 @@ function InflateHead(const Data: TBytes; Count: Integer): TBytes;
 implementation
 
 uses
-  Pit.Base;
+  Pit.Base,
+  System.Math;
 
 function Deflate(const Data: TBytes; Level: TZCompressionLevel): TBytes;
 begin
@@ -55,6 +60,352 @@ begin
   if Got <> Size then
     raise EPit.CreateFmt('zlib stream has not the expected size (%d)', [Size]);
   SetLength(Result, Size);
+end;
+
+{ Small streams }
+
+// The library takes about 20 microseconds to set up a decoder (FRICTION.md F-05), which is more than
+// everything else that is done with a small delta. Most of them only have blocks without
+// compression or with the fixed codes of RFC 1951, 3.2.6, which need no setup: those are read here.
+
+const
+  LengthBases: array[0..28] of Integer = (
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    13,
+    15,
+    17,
+    19,
+    23,
+    27,
+    31,
+    35,
+    43,
+    51,
+    59,
+    67,
+    83,
+    99,
+    115,
+    131,
+    163,
+    195,
+    227,
+    258
+  );
+  LengthExtras: array[0..28] of Integer = (
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    3,
+    3,
+    3,
+    3,
+    4,
+    4,
+    4,
+    4,
+    5,
+    5,
+    5,
+    5,
+    0
+  );
+  DistanceBases: array[0..29] of Integer = (
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    9,
+    13,
+    17,
+    25,
+    33,
+    49,
+    65,
+    97,
+    129,
+    193,
+    257,
+    385,
+    513,
+    769,
+    1025,
+    1537,
+    2049,
+    3073,
+    4097,
+    6145,
+    8193,
+    12289,
+    16385,
+    24577
+  );
+  DistanceExtras: array[0..29] of Integer = (
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    2,
+    2,
+    3,
+    3,
+    4,
+    4,
+    5,
+    5,
+    6,
+    6,
+    7,
+    7,
+    8,
+    8,
+    9,
+    9,
+    10,
+    10,
+    11,
+    11,
+    12,
+    12,
+    13,
+    13
+  );
+
+var
+  // By the next 9 bits: the symbol * 16 + the bits of its code
+  FixedCodes: TArray<Integer>;
+  // Five bits in the other order
+  Reversed5: TArray<Integer>;
+
+function ReverseBits(Value, Count: Integer): Integer;
+begin
+  Result := 0;
+  for var I := 1 to Count do
+  begin
+    Result := Result shl 1 or Value and 1;
+    Value := Value shr 1;
+  end;
+end;
+
+procedure MakeFixedCodes;
+begin
+  SetLength(FixedCodes, 512);
+  for var Symbol := 0 to 287 do
+  begin
+    var Code := 0;
+    var Bits := 8;
+    if Symbol < 144 then
+      Code := $30 + Symbol
+    else if Symbol < 256 then
+    begin
+      Code := $190 + Symbol - 144;
+      Bits := 9;
+    end
+    else if Symbol < 280 then
+    begin
+      Code := Symbol - 256;
+      Bits := 7;
+    end
+    else
+      Code := $C0 + Symbol - 280;
+    var Entry := ReverseBits(Code, Bits);
+    while Entry < 512 do
+    begin
+      FixedCodes[Entry] := Symbol * 16 + Bits;
+      Inc(Entry, 1 shl Bits);
+    end;
+  end;
+  SetLength(Reversed5, 32);
+  for var I := 0 to 31 do
+    Reversed5[I] := ReverseBits(I, 5);
+end;
+
+// Returns False for a stream that is for the library: with other codes, or not as it should be, so
+// that the errors come from one place
+function TryInflateSmall(
+  const Source: TBytes;
+  var Offset: Integer;
+  Limit, Size: Integer;
+  var Target: TBytes
+): Boolean;
+begin
+  Result := False;
+  var At := Offset + 2;
+  if (Limit - Offset < 8) or (Source[Offset] and 15 <> 8) or (Source[Offset + 1] and $20 <> 0) or
+      (Source[At] and 6 > 2) then
+    Exit;
+  if FixedCodes = nil then
+    MakeFixedCodes;
+  var Codes := FixedCodes;
+  SetLength(Target, Size);
+  var Used := 0;
+  var Buffer := 0;
+  var Count := 0;
+  var IsLast := False;
+  while not IsLast do
+  begin
+    while Count < 3 do
+    begin
+      if At >= Limit then
+        Exit;
+      Buffer := Buffer or Integer(Source[At]) shl Count;
+      Inc(At);
+      Inc(Count, 8);
+    end;
+    IsLast := Odd(Buffer);
+    var Kind := Buffer shr 1 and 3;
+    Buffer := Buffer shr 3;
+    Dec(Count, 3);
+    if Kind > 1 then
+      Exit;
+    if Kind = 0 then
+    begin
+      // From the next byte on. The bits that were read too far are given back.
+      Dec(At, Count div 8);
+      Buffer := 0;
+      Count := 0;
+      if At + 4 > Limit then
+        Exit;
+      var Stored := Integer(Source[At]) or Integer(Source[At + 1]) shl 8;
+      Inc(At, 4);
+      if (At + Stored > Limit) or (Used + Stored > Size) then
+        Exit;
+      for var I := 0 to Stored - 1 do
+        Target[Used + I] := Source[At + I];
+      Inc(At, Stored);
+      Inc(Used, Stored);
+      Continue;
+    end;
+    while True do
+    begin
+      while Count < 9 do
+      begin
+        // Zeros after the end: the checksum follows, so they are never used
+        if At < Limit then
+          Buffer := Buffer or Integer(Source[At]) shl Count;
+        Inc(At);
+        Inc(Count, 8);
+      end;
+      var Code := Codes[Buffer and 511];
+      var Bits := Code and 15;
+      Buffer := Buffer shr Bits;
+      Dec(Count, Bits);
+      var Symbol := Code shr 4;
+      if Symbol < 256 then
+      begin
+        if Used >= Size then
+          Exit;
+        Target[Used] := Symbol;
+        Inc(Used);
+        Continue;
+      end;
+      if Symbol = 256 then
+        Break;
+      Dec(Symbol, 257);
+      if Symbol > 28 then
+        Exit;
+      // At most 5 + 5 bits here, and 13 more below
+      while Count < 10 do
+      begin
+        if At < Limit then
+          Buffer := Buffer or Integer(Source[At]) shl Count;
+        Inc(At);
+        Inc(Count, 8);
+      end;
+      var Extra := LengthExtras[Symbol];
+      var Run := LengthBases[Symbol] + Buffer and (1 shl Extra - 1);
+      Buffer := Buffer shr Extra;
+      Dec(Count, Extra);
+      Symbol := Reversed5[Buffer and 31];
+      Buffer := Buffer shr 5;
+      Dec(Count, 5);
+      if Symbol > 29 then
+        Exit;
+      Extra := DistanceExtras[Symbol];
+      while Count < Extra do
+      begin
+        if At < Limit then
+          Buffer := Buffer or Integer(Source[At]) shl Count;
+        Inc(At);
+        Inc(Count, 8);
+      end;
+      var Distance := DistanceBases[Symbol] + Buffer and (1 shl Extra - 1);
+      Buffer := Buffer shr Extra;
+      Dec(Count, Extra);
+      if (Distance > Used) or (Used + Run > Size) then
+        Exit;
+      for var I := Used to Used + Run - 1 do
+        Target[I] := Target[I - Distance];
+      Inc(Used, Run);
+    end;
+  end;
+  Dec(At, Count div 8);
+  if (Used <> Size) or (At + 4 > Limit) then
+    Exit;
+  // Adler-32. The sums stay below 2^31 for this many bytes
+  var A := 1;
+  var B := 0;
+  for var I := 0 to Size - 1 do
+  begin
+    Inc(A, Target[I]);
+    Inc(B, A);
+  end;
+  if (BE16(Source, At) <> B mod 65521) or (BE16(Source, At + 2) <> A mod 65521) then
+    Exit;
+  Offset := At + 4;
+  Result := True;
+end;
+
+const
+  // B grows by at most 255 * n * (n + 1) / 2
+  MaxSmallSize = 4000;
+
+function InflateAt(const Source: TBytes; var Offset: Integer; Limit, Size: Integer): TBytes;
+begin
+  Result := nil;
+  if (Size <= MaxSmallSize) and TryInflateSmall(Source, Offset, Limit, Size, Result) then
+    Exit;
+  // Only the part that is needed is copied: data that cannot be compressed grows a little
+  var Part := Min(Limit - Offset, Size + Size div 1000 + 128);
+  while True do
+  begin
+    var Stream := TBytesStream.Create(Copy(Source, Offset, Part));
+    try
+      Result := InflateSized(Stream, Size);
+      Inc(Offset, Integer(Stream.Position));
+      Exit;
+    except
+      on EPit do
+        if Part >= Limit - Offset then
+          raise;
+    end;
+    Part := Limit - Offset;
+  end;
 end;
 
 function Inflate(const Data: TBytes): TBytes;

@@ -37,7 +37,15 @@ const
 function FlattenTree(const Objects: TObjectStore; const Tree: TOid): TArray<TFileEntry>;
 function IndexFiles(const Index: TIndex): TArray<TFileEntry>;
 
-function DiffTrees(const Objects: TObjectStore; const OldTree, NewTree: TOid): TArray<TChange>;
+type
+  // Whether a file, or something below a directory, is of interest
+  TPathFilter = reference to function(const Path: string; IsDirectory: Boolean): Boolean;
+
+function DiffTrees(
+  const Objects: TObjectStore;
+  const OldTree, NewTree: TOid;
+  const Filter: TPathFilter = nil
+): TArray<TChange>;
 function DiffFiles(const OldFiles, NewFiles: TArray<TFileEntry>): TArray<TChange>;
 function DiffTreeIndex(const Objects: TObjectStore; const Tree: TOid; const Index: TIndex): TArray<
   TChange
@@ -139,7 +147,8 @@ procedure CompareTrees(
   const Objects: TObjectStore;
   const OldTree, NewTree: TOid;
   const Prefix: string;
-  const Changes: TVec<TChange>
+  const Changes: TVec<TChange>;
+  const Filter: TPathFilter
 );
   procedure AddAll(const Entry: TTreeEntry; IsNew: Boolean);
   begin
@@ -192,6 +201,28 @@ begin
       else if X > Y then
         Order := 1;
     end;
+    if (Order = 0) and (Old[I].Id = New[J].Id) and (Old[I].Mode = New[J].Mode) then
+    begin
+      Inc(I);
+      Inc(J);
+      Continue;
+    end;
+    if Assigned(Filter) then
+    begin
+      var IsWanted := False;
+      if Order <= 0 then
+        IsWanted := Filter(Prefix + Old[I].Name, Old[I].IsTree)
+      else
+        IsWanted := Filter(Prefix + New[J].Name, New[J].IsTree);
+      if not IsWanted then
+      begin
+        if Order <= 0 then
+          Inc(I);
+        if Order >= 0 then
+          Inc(J);
+        Continue;
+      end;
+    end;
     if Order < 0 then
     begin
       AddAll(Old[I], False);
@@ -205,7 +236,7 @@ begin
     else
     begin
       if Old[I].IsTree then
-        CompareTrees(Objects, Old[I].Id, New[J].Id, Prefix + Old[I].Name + '/', Changes)
+        CompareTrees(Objects, Old[I].Id, New[J].Id, Prefix + Old[I].Name + '/', Changes, Filter)
       else if (Old[I].Id <> New[J].Id) or (Old[I].Mode <> New[J].Mode) then
         Changes.Add(
           MakeChange(
@@ -247,10 +278,14 @@ begin
   );
 end;
 
-function DiffTrees(const Objects: TObjectStore; const OldTree, NewTree: TOid): TArray<TChange>;
+function DiffTrees(
+  const Objects: TObjectStore;
+  const OldTree, NewTree: TOid;
+  const Filter: TPathFilter
+): TArray<TChange>;
 begin
   var Changes := TVec<TChange>.Create;
-  CompareTrees(Objects, OldTree, NewTree, '', Changes);
+  CompareTrees(Objects, OldTree, NewTree, '', Changes, Filter);
   Result := Changes.ToArray;
   SortChanges(Result);
 end;

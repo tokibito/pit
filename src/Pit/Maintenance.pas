@@ -556,7 +556,7 @@ begin
       SetLength(Order, Pack.Count + 1);
       for var I := 0 to Pack.Count - 1 do
         Order[I] := Pack.OffsetAt(I);
-      Order[Pack.Count] := Integer(Pack.Stream.Size) - 20;
+      Order[Pack.Count] := Length(Pack.Bytes) - 20;
       TArray.Sort<Integer>(Order);
       var Depths := TDictionary<Integer, Integer>.Create;
       try
@@ -626,7 +626,7 @@ type
     procedure CheckCommit(const Id: TOid; const Data: TBytes);
     procedure CheckTag(const Id: TOid; const Data: TBytes);
     procedure CheckIdent(const Id: TOid; const Kind, Line, Prefix: string);
-    procedure CheckObject(const Id: TOid; const Item: TRawObject);
+    procedure CheckObject(const Id: TOid; const Item: TRawObject; IsHashed: Boolean);
   public
     Strict: Boolean;
     constructor Create(const ARepo: TRepo);
@@ -789,11 +789,11 @@ begin
   FLinks.Add(Id, [Tag.Target]);
 end;
 
-procedure TChecker.CheckObject(const Id: TOid; const Item: TRawObject);
+procedure TChecker.CheckObject(const Id: TOid; const Item: TRawObject; IsHashed: Boolean);
 begin
   if FKinds.ContainsKey(Id) then
     Exit;
-  if HashObject(Item.Kind, Item.Data) <> Id then
+  if not IsHashed and (HashObject(Item.Kind, Item.Data) <> Id) then
   begin
     Note('error: ' + Id.ToHex + ': hash-path mismatch, found contents of another object');
     FErrors := FErrors or 1;
@@ -826,7 +826,7 @@ function TChecker.Run(ShowDangling, ShowUnreachable, WithLogs: Boolean): Integer
 begin
   for var Id in FRepo.Objects.LooseIds do
     try
-      CheckObject(Id, FRepo.Objects.ReadLoose(Id));
+      CheckObject(Id, FRepo.Objects.ReadLoose(Id), False);
     except
       on E: EPit do
       begin
@@ -836,11 +836,17 @@ begin
     end;
   for var Pack in FRepo.Objects.Packs do
     try
-      var Contents := Pack.Stream.ToBytes;
-      if not SameBytes(IndexPack(nil, Contents).Index, Pack.IndexBytes) then
+      // One pass over the pack, in which every object is made once
+      var Rebuilt := IndexPack(
+        nil,
+        Pack.Bytes,
+        procedure(const Id: TOid; const Item: TRawObject)
+        begin
+          CheckObject(Id, Item, True);
+        end
+      );
+      if not SameBytes(Rebuilt.Index, Pack.IndexBytes) then
         raise EPit.Create('the index does not match');
-      for var I := 0 to Pack.Count - 1 do
-        CheckObject(Pack.IdAt(I), Pack.ReadAt(Pack.OffsetAt(I)));
     except
       on E: EPit do
       begin
