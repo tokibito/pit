@@ -1,0 +1,1201 @@
+unit Pit.Branches;
+
+// The commands for branches, tags, the log of references, and for switching between commits.
+
+interface
+
+uses
+  Pit.Oid,
+  Pit.Repo;
+
+procedure RegisterBranches;
+
+// Moves HEAD, the index and the files to a commit. Branch is a full name, or empty to detach
+// HEAD. Given is what the log says the target was.
+procedure SwitchTo(const Repo: TRepo; const Id: TOid; const Branch, Given: string; Force: Boolean);
+// `branch 'x' set up to track 'origin/x'.`
+procedure SetUpstream(const Repo: TRepo; const Branch, Upstream: string; Quiet: Boolean);
+// The remote and the branch there that a remote-tracking reference stands for
+function FindRemoteOf(
+  const Repo: TRepo;
+  const Tracking: string;
+  out Remote, Merge: string
+): Boolean;
+
+implementation
+
+uses
+  Pit.Base,
+  Pit.Changes,
+  Pit.Checkout,
+  Pit.Command,
+  Pit.Committing,
+  Pit.Config,
+  Pit.Files,
+  Pit.Format,
+  Pit.History,
+  Pit.Index,
+  Pit.Objects,
+  Pit.Output,
+  Pit.Pack,
+  Pit.PathSpec,
+  Pit.Refs,
+  Pit.Revisions,
+  Pit.Status,
+  Pit.Wild,
+  Pit.WorkTree,
+  System.Generics.Collections,
+  System.SysUtils;
+
+{ Switching }
+
+procedure ShowLocalChanges(const Repo: TRepo; const Index: TIndex; const Tree: TWorkTree);
+begin
+  // One line for each path that differs from the new commit
+  var Lines := TDictionary<string, Char>.Create;
+  try
+    for var Change in DiffTreeIndex(Repo.Objects, Repo.HeadTree, Index) do
+      Lines.AddOrSetValue(Change.Path, Change.Status);
+    for var Change in Tree.Changes(Index, nil, False) do
+      if not Lines.ContainsKey(Change.Path) or (Change.Status = 'D') then
+        Lines.AddOrSetValue(Change.Path, Change.Status);
+    var Paths := Lines.Keys.ToArray;
+    TArray.Sort<string>(Paths);
+    for var Path in Paths do
+      EmitLine(Lines[Path] + #9 + QuotePath(Path));
+  finally
+    Lines.Free;
+  end;
+end;
+
+function HeadName(const Repo: TRepo): string;
+begin
+  Result := Repo.Refs.HeadBranch;
+  if Result <> '' then
+    Result := ShortRefName(Result)
+  else
+    Result := Repo.HeadCommit.ToHex;
+end;
+
+procedure SwitchTo(const Repo: TRepo; const Id: TOid; const Branch, Given: string; Force: Boolean);
+begin
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  if Index.HasConflicts and not Force then
+  begin
+    for var Path in Index.UnmergedPaths do
+      EmitLine(Path + ': needs merge');
+    raise EPit.CreateError('you need to resolve your current index first');
+  end;
+  var OldName := HeadName(Repo);
+  var OldId := Repo.HeadCommit;
+  var NewTree := Repo.Objects.ReadCommit(Id).Tree;
+  var Checkout := TCheckout.Create(Repo, Index);
+  if Force then
+    Checkout.Force(NewTree)
+  else
+    Checkout.Move(Repo.HeadTree, NewTree);
+  Index.Save;
+  if Branch <> '' then
+  begin
+    Repo.Refs.SetSymbolic('HEAD', Branch);
+    Repo.Refs.LogOnly('HEAD', OldId, Id, 'checkout: moving from ' + OldName + ' to ' + Given);
+  end
+  else
+    Repo.Refs.UpdateDirect('HEAD', Id, 'checkout: moving from ' + OldName + ' to ' + Given);
+  if Force or (CurrentOperation(Repo) <> TOperation.Rebasing) then
+    ClearOperation(Repo);
+end;
+
+function FindRemoteOf(
+  const Repo: TRepo;
+  const Tracking: string;
+  out Remote, Merge: string
+): Boolean;
+begin
+  Remote := '';
+  Merge := '';
+  for var Name in Repo.Config.Subsections('remote') do
+    for var Spec in Repo.Config.GetAll('remote.' + Name + '.fetch') do
+    begin
+      var Text := Spec;
+      if Text.StartsWith('+') then
+        Text := Text.Substring(1);
+      var Parts := Text.Split([':']);
+      if (Length(Parts) <> 2) or not Parts[0].EndsWith('*') or not Parts[1].EndsWith('*') then
+        Continue;
+      var Local := Parts[1].Substring(0, Length(Parts[1]) - 1);
+      if Tracking.StartsWith(Local) then
+      begin
+        Remote := Name;
+        Merge := Parts[0].Substring(0, Length(Parts[0]) - 1) + Tracking.Substring(Length(Local));
+        Exit(True);
+      end;
+    end;
+  Result := False;
+end;
+
+procedure SetUpstream(const Repo: TRepo; const Branch, Upstream: string; Quiet: Boolean);
+begin
+  var Remote: string;
+  var Merge: string;
+  if Upstream.StartsWith('refs/heads/') then
+  begin
+    Remote := '.';
+    Merge := Upstream;
+  end
+  else if not FindRemoteOf(Repo, Upstream, Remote, Merge) then
+    raise EPit.Create('cannot set up tracking information; starting point is not a branch');
+  SetConfigValue(Repo.GitPath('config'), 'branch.' + Branch + '.remote', Remote);
+  SetConfigValue(Repo.GitPath('config'), 'branch.' + Branch + '.merge', Merge);
+  if not Quiet then
+    EmitLine('branch ''' + Branch + ''' set up to track ''' + ShortRefName(Upstream) + '''.');
+end;
+
+// Makes or, with Force, moves a branch and says so in its log
+procedure CreateBranch(
+  const Repo: TRepo;
+  const Name, Start: string;
+  Force, Quiet: Boolean;
+  const Track: string
+);
+begin
+  var Full := 'refs/heads/' + Name;
+  if not IsValidRefName(Full) or Name.StartsWith('-') or (Name = 'HEAD') then
+    raise EPit.CreateFmt('''%s'' is not a valid branch name', [Name]);
+  var Exists := Repo.Refs.Exists(Full);
+  if Exists and not Force then
+    raise EPit.CreateFmt('a branch named ''%s'' already exists', [Name]);
+  var Id: TOid;
+  if not TryResolveCommit(Repo, Start, Id) then
+  begin
+    if (Start = 'HEAD') and Repo.HeadCommit.IsZero then
+      raise EPit.CreateFmt('not a valid object name: ''%s''', [ShortRefName(Repo.Refs.HeadBranch)]);
+    raise EPit.CreateFmt('not a valid object name: ''%s''', [Start]);
+  end;
+  if Exists then
+    Repo.Refs.Update(Full, Id, 'branch: Reset to ' + Start)
+  else
+    Repo.Refs.Update(Full, Id, 'branch: Created from ' + Start);
+  var Source := FullRefName(Repo, Start);
+  var Wanted := Repo.Config.Get('branch.autosetupmerge', 'true');
+  if Track = 'no' then
+    Exit;
+  if (Track = 'yes') and (Source <> '') then
+    SetUpstream(Repo, Name, Repo.Refs.FinalName(Source), Quiet)
+  else if (Wanted <> 'false') and Source.StartsWith('refs/remotes/') then
+  begin
+    var Remote: string;
+    var Merge: string;
+    if FindRemoteOf(Repo, Source, Remote, Merge) then
+      SetUpstream(Repo, Name, Source, Quiet);
+  end;
+end;
+
+// Switches to a new branch, also before the first commit
+procedure SwitchToNew(
+  const Repo: TRepo;
+  const Name, Start: string;
+  ForceCreate, Force, Quiet: Boolean;
+  const Track: string
+);
+begin
+  var Full := 'refs/heads/' + Name;
+  if Repo.HeadCommit.IsZero and (Start = 'HEAD') then
+  begin
+    if not IsValidRefName(Full) then
+      raise EPit.CreateFmt('''%s'' is not a valid branch name', [Name]);
+    Repo.Refs.SetSymbolic('HEAD', Full);
+  end
+  else
+  begin
+    var Exists := Repo.Refs.Exists(Full);
+    if Exists and not ForceCreate then
+      raise EPit.CreateFmt('a branch named ''%s'' already exists', [Name]);
+    var Id: TOid;
+    if not TryResolveCommit(Repo, Start, Id) then
+      raise EPit.CreateFmt(
+        '''%s'' is not a commit and a branch ''%s'' cannot be created from it',
+        [Start, Name]
+      );
+    if not IsValidRefName(Full) or Name.StartsWith('-') then
+      raise EPit.CreateFmt('''%s'' is not a valid branch name', [Name]);
+    // The files first: nothing is made when they cannot be changed
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+    if Index.HasConflicts then
+      raise EPit.CreateError('you need to resolve your current index first');
+    var Checkout := TCheckout.Create(Repo, Index);
+    var NewTree := Repo.Objects.ReadCommit(Id).Tree;
+    if Force then
+      Checkout.Force(NewTree)
+    else
+      Checkout.Move(Repo.HeadTree, NewTree);
+    Index.Save;
+    var OldName := HeadName(Repo);
+    var OldId := Repo.HeadCommit;
+    if Exists and (Repo.Refs.HeadBranch = Full) then
+      Repo.Refs.LogOnly(Full, OldId, Id, 'branch: Reset to ' + Start);
+    if not (Exists and (Repo.Refs.HeadBranch = Full)) then
+      CreateBranch(Repo, Name, Start, ForceCreate, Quiet, Track)
+    else
+      Repo.Refs.SetDirect(Full, Id);
+    Repo.Refs.SetSymbolic('HEAD', Full);
+    Repo.Refs.LogOnly('HEAD', OldId, Id, 'checkout: moving from ' + OldName + ' to ' + Name);
+    ClearOperation(Repo);
+    if not Quiet and not Force then
+      ShowLocalChanges(Repo, Index, Checkout.Tree);
+  end;
+  if not Quiet then
+    Note('Switched to a new branch ''' + Name + '''');
+end;
+
+procedure SwitchToExisting(
+  const Repo: TRepo;
+  const Given: string;
+  Detach, Force, Quiet: Boolean
+);
+begin
+  var Name := Given;
+  if (Name = '-') or Name.StartsWith('@{-') then
+  begin
+    var Number := 1;
+    if Name <> '-' then
+      Number := -StrToInt(Name.Substring(2, Length(Name) - 3));
+    Name := PreviousBranch(Repo, Number);
+    if Name = '' then
+      raise EPit.CreateFmt('invalid reference: %s', [Given]);
+  end;
+  var OldBranch := Repo.Refs.HeadBranch;
+  var OldId := Repo.HeadCommit;
+  var Full := 'refs/heads/' + Name;
+  if Detach or not IsValidRefName(Full) or not Repo.Refs.Exists(Full) then
+    Full := '';
+  var Id: TOid;
+  if not TryResolveCommit(Repo, Name, Id) then
+    raise EPit.CreateFmt('invalid reference: %s', [Given]);
+  if Full <> '' then
+    Repo.Refs.TryRead(Full, Id);
+  SwitchTo(Repo, Id, Full, Name, Force);
+  if Quiet then
+    Exit;
+  if not Force then
+  begin
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+    ShowLocalChanges(Repo, Index, TWorkTree.Create(Repo));
+  end;
+  if (OldBranch = '') and (OldId <> Id) and not OldId.IsZero then
+    Note(
+      'Previous HEAD position was ' + Repo.Objects.Abbreviate(OldId) + ' ' +
+          Repo.Objects.ReadCommit(OldId).Subject
+    );
+  if Full = '' then
+    Note(
+      'HEAD is now at ' + Repo.Objects.Abbreviate(Id) + ' ' + Repo.Objects.ReadCommit(Id).Subject
+    )
+  else
+  begin
+    if OldBranch = Full then
+      Note('Already on ''' + Name + '''')
+    else
+      Note('Switched to branch ''' + Name + '''');
+    Emit(TrackingText(Repo, Name));
+  end;
+end;
+
+// The one remote-tracking reference with the name of a branch, or an empty string
+function GuessRemote(const Repo: TRepo; const Name: string): string;
+begin
+  Result := '';
+  if not IsValidRefName('refs/heads/' + Name) then
+    Exit;
+  for var Remote in Repo.Config.Subsections('remote') do
+    if Repo.Refs.Exists('refs/remotes/' + Remote + '/' + Name) then
+    begin
+      if Result <> '' then
+        Exit('');
+      Result := Remote + '/' + Name;
+    end;
+end;
+
+procedure SwitchOrphan(const Repo: TRepo; const Name: string; KeepIndex: Boolean);
+begin
+  if Repo.Refs.Exists('refs/heads/' + Name) then
+    raise EPit.CreateFmt('a branch named ''%s'' already exists', [Name]);
+  if not KeepIndex then
+  begin
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+    TCheckout.Create(Repo, Index).Move(Repo.HeadTree, TOid.Parse(EmptyTreeHex));
+    Index.Save;
+  end;
+  Repo.Refs.SetSymbolic('HEAD', 'refs/heads/' + Name);
+  Note('Switched to a new branch ''' + Name + '''');
+end;
+
+function TrackOption(const Args: TArgs): string;
+begin
+  Result := '';
+  if Args.Has('track') then
+    Result := 'yes'
+  else if Args.Has('no-track') then
+    Result := 'no';
+end;
+
+function RunSwitch(const Context: TContext): Integer;
+begin
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'c|create= C|force-create= d|detach f|force|discard-changes q|quiet t|track no-track ' +
+        'orphan= guess no-guess m|merge'
+  );
+  var Repo := Context.Repo;
+  Repo.NeedWorkTree;
+  var Names := Args.All;
+  var Force := Args.Has('discard-changes');
+  var Quiet := Args.Has('quiet');
+  if Args.Has('orphan') then
+  begin
+    SwitchOrphan(Repo, Args.Get('orphan'), False);
+    Exit(0);
+  end;
+  if Args.Has('create') or Args.Has('force-create') then
+  begin
+    var Start := 'HEAD';
+    if Length(Names) > 0 then
+      Start := Names[0];
+    SwitchToNew(
+      Repo,
+      Args.Get('create', Args.Get('force-create')),
+      Start,
+      Args.Has('force-create'),
+      Force,
+      Quiet,
+      TrackOption(Args)
+    );
+    Exit(0);
+  end;
+  if Length(Names) = 0 then
+  begin
+    if not Args.Has('detach') then
+      raise EPit.Create('missing branch or commit argument');
+    Names := ['HEAD'];
+  end;
+  if Length(Names) > 1 then
+    raise EPit.Create('only one reference expected');
+  var IsBranch := (Names[0] = '-') or Names[0].StartsWith('@{-') or
+      IsValidRefName('refs/heads/' + Names[0]) and Repo.Refs.Exists('refs/heads/' + Names[0]);
+  if not Args.Has('detach') and not IsBranch then
+  begin
+    var Guess := GuessRemote(Repo, Names[0]);
+    if (Guess <> '') and not Args.Has('no-guess') then
+    begin
+      SwitchToNew(Repo, Names[0], Guess, False, Force, Quiet, 'yes');
+      Exit(0);
+    end;
+    var Id: TOid;
+    if TryResolveCommit(Repo, Names[0], Id) then
+      raise EPit.CreateFmt(
+        'a branch is expected, got ''%s'''#10 +
+            'hint: If you want to detach HEAD at the commit, try again with the --detach option.',
+        [Names[0]]
+      );
+    raise EPit.CreateFmt('invalid reference: %s', [Names[0]]);
+  end;
+  SwitchToExisting(Repo, Names[0], Args.Has('detach'), Force, Quiet);
+  Result := 0;
+end;
+
+{ Restoring files }
+
+type
+  TRestoreOptions = record
+    // Zero for the index
+    Tree: TOid;
+    Staged: Boolean;
+    Files: Boolean;
+    // Also delete tracked files that are not in the source
+    Exact: Boolean;
+    // 2 for ours and 3 for theirs of a conflict
+    Stage: Integer;
+    IgnoreUnmerged: Boolean;
+  end;
+
+// Returns the number of files
+function RestorePaths(
+  const Repo: TRepo;
+  const Paths: TArray<string>;
+  const Options: TRestoreOptions
+): Integer;
+begin
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Tree := TWorkTree.Create(Repo);
+  var Spec := TPathSpec.Create(Repo, Paths);
+  var Wanted := TVec<TIndexEntry>.Create;
+  var Names := THashSet<string>.Create;
+  Result := 0;
+  try
+    if Options.Tree.IsZero then
+    begin
+      for var Entry in Index.Entries do
+      begin
+        if not Spec.Matches(Entry.Path) then
+          Continue;
+        if Entry.IntentToAdd then
+          Continue;
+        if Entry.Stage = 0 then
+        begin
+          Wanted.Add(Entry);
+          Names.Add(Entry.Path);
+        end
+        else if Options.Stage > 0 then
+        begin
+          if not Names.Add(Entry.Path) then
+            Continue;
+          var Side: TIndexEntry;
+          if not Index.TryGetStage(Entry.Path, Options.Stage, Side) then
+          begin
+            var SideName := 'our';
+            if Options.Stage = 3 then
+              SideName := 'their';
+            raise EPit.CreateError(
+              'path ''' + Entry.Path + ''' does not have ' + SideName + ' version'
+            );
+          end;
+          Wanted.Add(Side);
+        end
+        else if not Options.IgnoreUnmerged then
+          raise EPit.CreateError('path ''' + Entry.Path + ''' is unmerged');
+      end;
+    end
+    else
+    begin
+      for var Item in FlattenTree(Repo.Objects, Options.Tree) do
+        if Spec.Matches(Item.Path) then
+        begin
+          Wanted.Add(MakeEntry(Item.Path, Item.Mode, Item.Id));
+          Names.Add(Item.Path);
+        end;
+      // A path that is only in the index is known too
+      if Options.Exact then
+        for var Entry in Index.Entries do
+          Spec.Matches(Entry.Path);
+    end;
+    Spec.CheckAllMatched;
+
+    if Options.Exact and not Options.Tree.IsZero then
+      for var Entry in Index.Entries do
+        if Spec.Matches(Entry.Path) and not Names.Contains(Entry.Path) then
+        begin
+          if Options.Files then
+            Tree.Remove(Entry.Path);
+          if Options.Staged then
+            Index.Remove(Entry.Path);
+          Inc(Result);
+        end;
+  finally
+    Names.Free;
+  end;
+
+  for var Entry in Wanted.ToArray do
+  begin
+    var Known: TIndexEntry;
+    var IsKnown := Index.TryGet(Entry.Path, Known) and (Known.Id = Entry.Id) and
+        (Known.Mode = Entry.Mode);
+    if Options.Files then
+    begin
+      if IsKnown then
+      begin
+        var NewMode: Integer;
+        var NewId: TOid;
+        var Refreshed: Boolean;
+        if Tree.Check(Index, Known, NewMode, NewId, Refreshed) = TWorkState.Same then
+        begin
+          if Refreshed then
+            Index.Put(Known);
+          Continue;
+        end;
+      end;
+      Tree.ClearWay(Entry.Path);
+      var Written := Tree.WriteEntry(Entry.Path, Entry.Mode, Entry.Id);
+      Inc(Result);
+      // The sides of a conflict stay in the index
+      if (Entry.Stage = 0) and (Options.Staged or IsKnown) then
+        Index.Put(Written);
+    end
+    else if not IsKnown then
+    begin
+      Index.Put(MakeEntry(Entry.Path, Entry.Mode, Entry.Id));
+      Inc(Result);
+    end;
+  end;
+  Tree.FinishWrites;
+  Index.Save;
+end;
+
+function RunRestore(const Context: TContext): Integer;
+begin
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'S|staged W|worktree s|source= ours theirs q|quiet ignore-unmerged overlay no-overlay'
+  );
+  var Repo := Context.Repo;
+  Repo.NeedWorkTree;
+  if Length(Args.All) = 0 then
+    raise EPit.Create('you must specify path(s) to restore');
+  var Options := Default(TRestoreOptions);
+  Options.Staged := Args.Has('staged');
+  Options.Files := Args.Has('worktree') or not Options.Staged;
+  Options.Exact := not Args.Has('overlay');
+  Options.IgnoreUnmerged := Args.Has('ignore-unmerged');
+  if Args.Has('ours') then
+    Options.Stage := 2
+  else if Args.Has('theirs') then
+    Options.Stage := 3;
+  if Args.Has('source') then
+  begin
+    var Id: TOid;
+    if not TryResolve(Repo, Args.Get('source'), Id) then
+      raise EPit.CreateFmt('could not resolve %s', [Args.Get('source')]);
+    Options.Tree := Repo.Objects.Peel(Id, TObjectKind.Tree);
+  end
+  else if Options.Staged then
+  begin
+    if Repo.HeadCommit.IsZero then
+      raise EPit.Create('could not resolve HEAD');
+    Options.Tree := Repo.HeadTree;
+  end;
+  RestorePaths(Repo, Args.All, Options);
+  Result := 0;
+end;
+
+function RunCheckout(const Context: TContext): Integer;
+begin
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'b= B= d|detach f|force q|quiet t|track no-track orphan= ours theirs guess no-guess ' +
+        'overlay no-overlay m|merge'
+  );
+  var Repo := Context.Repo;
+  Repo.NeedWorkTree;
+  var Names := Args.Free;
+  var Quiet := Args.Has('quiet');
+  Result := 0;
+  if Args.Has('orphan') then
+  begin
+    SwitchOrphan(Repo, Args.Get('orphan'), True);
+    Exit;
+  end;
+  if Args.Has('b') or Args.Has('B') then
+  begin
+    var Start := 'HEAD';
+    if Length(Names) > 0 then
+      Start := Names[0];
+    SwitchToNew(
+      Repo,
+      Args.Get('b', Args.Get('B')),
+      Start,
+      Args.Has('B'),
+      Args.Has('force'),
+      Quiet,
+      TrackOption(Args)
+    );
+    Exit;
+  end;
+
+  var Id: TOid;
+  var Options := Default(TRestoreOptions);
+  Options.Files := True;
+  Options.Exact := Args.Has('no-overlay');
+  Options.IgnoreUnmerged := Args.Has('force');
+  if Args.Has('ours') then
+    Options.Stage := 2
+  else if Args.Has('theirs') then
+    Options.Stage := 3;
+  var Paths := Args.AfterDashes;
+  var Source := '';
+  if Length(Names) > 0 then
+  begin
+    var IsRevision := (Names[0] = '-') or TryResolve(Repo, Names[0], Id);
+    var IsPath := StateOf(Repo.FullPath(RepoPath(Repo, Names[0]))).Exists;
+    if IsRevision and IsPath and not Args.HasDashes then
+      raise EPit.CreateFmt(
+        '''%s'' could be both a local file and a tracking branch.'#10 +
+            'Please use -- (and optionally --no-guess) to disambiguate',
+        [Names[0]]
+      );
+    if IsRevision then
+    begin
+      Source := Names[0];
+      Names := Copy(Names, 1, Length(Names));
+    end
+    else if not IsPath and (Length(Names) = 1) and (Length(Paths) = 0) then
+    begin
+      var Guess := GuessRemote(Repo, Names[0]);
+      if (Guess <> '') and not Args.Has('no-guess') then
+      begin
+        SwitchToNew(Repo, Names[0], Guess, False, Args.Has('force'), Quiet, 'yes');
+        Exit;
+      end;
+    end
+    else if Args.HasDashes then
+      raise EPit.CreateFmt('invalid reference: %s', [Names[0]]);
+    Paths := Names + Paths;
+  end;
+  if (Length(Paths) = 0) and not Args.HasDashes then
+  begin
+    if Source = '' then
+      if Args.Has('force') or Args.Has('detach') then
+        Source := 'HEAD'
+      else
+      begin
+        // Only tells what has changed
+        ShowLocalChanges(
+          Repo,
+          TIndex.Create(Repo.IndexPath, Repo.WorkTree),
+          TWorkTree.Create(Repo)
+        );
+        Exit;
+      end;
+    if (Source = 'HEAD') and not Args.Has('detach') then
+    begin
+      // Stays on the branch
+      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+      if Args.Has('force') then
+      begin
+        TCheckout.Create(Repo, Index).Force(Repo.HeadTree);
+        Index.Save;
+      end
+      else
+        ShowLocalChanges(Repo, Index, TWorkTree.Create(Repo));
+      Exit;
+    end;
+    SwitchToExisting(Repo, Source, Args.Has('detach'), Args.Has('force'), Quiet);
+    Exit;
+  end;
+  if Length(Paths) = 0 then
+    raise EPit.Create('you must specify path(s) to restore');
+  if Source <> '' then
+  begin
+    Options.Tree := ResolveKind(Repo, Source, TObjectKind.Tree);
+    Options.Staged := True;
+  end;
+  var Count := RestorePaths(Repo, Paths, Options);
+  if not Quiet then
+  begin
+    var Noun := ' paths';
+    if Count = 1 then
+      Noun := ' path';
+    var From := 'the index';
+    if Source <> '' then
+      From := Repo.Objects.Abbreviate(Options.Tree);
+    Note('Updated ' + Count.ToString + Noun + ' from ' + From);
+  end;
+end;
+
+{ branch }
+
+procedure ListBranches(const Repo: TRepo; const Args: TArgs);
+begin
+  var Head := Repo.Refs.HeadBranch;
+  var Groups: TArray<string> := ['refs/heads/'];
+  if Args.Has('remotes') then
+    Groups := ['refs/remotes/'];
+  if Args.Has('all') then
+    Groups := ['refs/heads/', 'refs/remotes/'];
+  var Lines := TVec<string>.Create;
+  var Ids := TVec<TOid>.Create;
+  var Marks := TVec<string>.Create;
+  var Upstreams := TVec<string>.Create;
+  if (Head = '') and not Args.Has('remotes') and not Repo.HeadCommit.IsZero then
+  begin
+    var Text := '(HEAD detached at ' + Repo.Objects.Abbreviate(Repo.HeadCommit) + ')';
+    if CurrentOperation(Repo) = TOperation.Rebasing then
+      Text := '(no branch, rebasing ' +
+          ShortRefName(ReadText(Repo.GitPath('rebase-merge/head-name')).Trim) + ')';
+    Lines.Add(Text);
+    Ids.Add(Repo.HeadCommit);
+    Marks.Add('* ');
+    Upstreams.Add('');
+  end;
+  for var Group in Groups do
+    for var Item in Repo.Refs.List(Group) do
+    begin
+      var Text := ShortRefName(Item.Name);
+      if (Group = 'refs/remotes/') and Args.Has('all') then
+        Text := 'remotes/' + Text;
+      if Length(Args.All) > 0 then
+      begin
+        var Wanted := False;
+        for var Pattern in Args.All do
+          Wanted := Wanted or WildMatch(Pattern, ShortRefName(Item.Name), False);
+        if not Wanted then
+          Continue;
+      end;
+      if Args.Has('merged') or Args.Has('no-merged') then
+      begin
+        var Name := Args.Get('merged', Args.Get('no-merged'));
+        if Name = '' then
+          Name := 'HEAD';
+        var Target := ResolveCommit(Repo, Name);
+        if IsAncestor(Repo.Objects, Item.Id, Target) <> Args.Has('merged') then
+          Continue;
+      end;
+      if Args.Has('contains') then
+      begin
+        var Name := Args.Get('contains');
+        if Name = '' then
+          Name := 'HEAD';
+        if not IsAncestor(Repo.Objects, ResolveCommit(Repo, Name), Item.Id) then
+          Continue;
+      end;
+      var Mark := '  ';
+      if Item.Name = Head then
+        Mark := '* ';
+      var Target := Repo.Refs.SymbolicTarget(Item.Name);
+      if Target <> '' then
+        Text := Text + ' -> ' + ShortRefName(Target);
+      Lines.Add(Text);
+      Ids.Add(Item.Id);
+      Marks.Add(Mark);
+      if Group = 'refs/heads/' then
+        Upstreams.Add(UpstreamOf(Repo, ShortRefName(Item.Name)))
+      else
+        Upstreams.Add('');
+    end;
+  var Width := 0;
+  for var Line in Lines.ToArray do
+    if Length(Line) > Width then
+      Width := Length(Line);
+  for var I := 0 to Lines.Count - 1 do
+  begin
+    if not Args.Has('verbose') or Lines[I].Contains(' -> ') then
+    begin
+      EmitLine(Marks[I] + Lines[I]);
+      Continue;
+    end;
+    var Note := '';
+    var Theirs: TOid;
+    if Upstreams[I] <> '' then
+      if not Repo.Refs.TryRead(Upstreams[I], Theirs) then
+        Note := 'gone'
+      else
+      begin
+        var Ahead: Integer;
+        var Behind: Integer;
+        CountAheadBehind(Repo.Objects, Ids[I], Theirs, Ahead, Behind);
+        if Ahead > 0 then
+          Note := 'ahead ' + Ahead.ToString;
+        if Behind > 0 then
+        begin
+          if Note <> '' then
+            Note := Note + ', ';
+          Note := Note + 'behind ' + Behind.ToString;
+        end;
+      end;
+    if (Length(Args.GetAll('verbose')) > 1) and (Upstreams[I] <> '') then
+      if Note = '' then
+        Note := ShortRefName(Upstreams[I])
+      else
+        Note := ShortRefName(Upstreams[I]) + ': ' + Note;
+    if Note <> '' then
+      Note := '[' + Note + '] ';
+    EmitLine(
+      Marks[I] + Lines[I].PadRight(Width) + ' ' + Repo.Objects.Abbreviate(Ids[I]) + ' ' + Note +
+          Repo.Objects.ReadCommit(Ids[I]).Subject
+    );
+  end;
+end;
+
+function DeleteBranches(const Repo: TRepo; const Args: TArgs): Integer;
+begin
+  Result := 0;
+  var Force := Args.Has('D') or Args.Has('force');
+  for var Name in Args.All do
+  begin
+    var Full := 'refs/heads/' + Name;
+    if Args.Has('remotes') then
+      Full := 'refs/remotes/' + Name;
+    var Id: TOid;
+    if not Repo.Refs.TryRead(Full, Id) then
+    begin
+      Note('error: branch ''' + Name + ''' not found.');
+      Result := 1;
+      Continue;
+    end;
+    if Repo.Refs.HeadBranch = Full then
+    begin
+      Note('error: Cannot delete branch ''' + Name + ''' checked out at ''' + Repo.WorkTree + '''');
+      Result := 1;
+      Continue;
+    end;
+    if not Force and not Args.Has('remotes') then
+    begin
+      // Merged to its upstream, or to HEAD when it has none
+      var Target := Repo.HeadCommit;
+      var Upstream := UpstreamOf(Repo, Name);
+      var Theirs: TOid;
+      if (Upstream <> '') and Repo.Refs.TryRead(Upstream, Theirs) then
+        Target := Theirs;
+      if Target.IsZero or not IsAncestor(Repo.Objects, Id, Target) then
+      begin
+        Note(
+          'error: The branch ''' + Name + ''' is not fully merged.'#10 +
+              'If you are sure you want to delete it, run ''git branch -D ' + Name + '''.'
+        );
+        Result := 1;
+        Continue;
+      end;
+    end;
+    var Shown := Repo.Objects.Abbreviate(Id);
+    if Repo.Refs.SymbolicTarget(Full) <> '' then
+      Shown := Repo.Refs.SymbolicTarget(Full);
+    Repo.Refs.Delete(Full);
+    RemoveConfigSection(Repo.GitPath('config'), 'branch.' + Name);
+    if not Args.Has('quiet') then
+      if Args.Has('remotes') then
+        EmitLine('Deleted remote-tracking branch ' + Name + ' (was ' + Shown + ').')
+      else
+        EmitLine('Deleted branch ' + Name + ' (was ' + Shown + ').');
+  end;
+end;
+
+procedure RenameBranch(const Repo: TRepo; const Args: TArgs);
+begin
+  var Names := Args.All;
+  if (Length(Names) < 1) or (Length(Names) > 2) then
+    raise EPit.Create('branch name required');
+  var OldName := ShortRefName(Repo.Refs.HeadBranch);
+  if Length(Names) = 2 then
+    OldName := Names[0];
+  var NewName := Names[High(Names)];
+  if OldName = '' then
+    raise EPit.Create('cannot rename the current branch while not on any.');
+  var OldFull := 'refs/heads/' + OldName;
+  var NewFull := 'refs/heads/' + NewName;
+  if not IsValidRefName(NewFull) then
+    raise EPit.CreateFmt('''%s'' is not a valid branch name', [NewName]);
+  var IsHead := Repo.Refs.HeadBranch = OldFull;
+  if not Repo.Refs.Exists(OldFull) then
+  begin
+    // Before the first commit only HEAD knows the name
+    if not IsHead then
+      raise EPit.CreateFmt('no branch named ''%s''', [OldName]);
+    Repo.Refs.SetSymbolic('HEAD', NewFull);
+    Exit;
+  end;
+  if OldName <> NewName then
+    if Repo.Refs.Exists(NewFull) then
+    begin
+      if not Args.Has('M') and not Args.Has('force') then
+        raise EPit.CreateFmt('a branch named ''%s'' already exists', [NewName]);
+      if Repo.Refs.HeadBranch = NewFull then
+        raise EPit.CreateFmt(
+          'cannot force update the branch ''%s'' used by worktree at ''%s''',
+          [NewName, Repo.WorkTree]
+        );
+      Repo.Refs.Delete(NewFull);
+    end;
+  var Message := 'Branch: renamed ' + OldFull + ' to ' + NewFull;
+  Repo.Refs.Rename(OldFull, NewFull, Message);
+  if IsHead then
+  begin
+    Repo.Refs.SetSymbolic('HEAD', NewFull);
+    // The branch goes and comes back in the log of HEAD
+    var Id := Repo.HeadCommit;
+    Repo.Refs.LogOnly('HEAD', Id, TOid.Zero, Message);
+    Repo.Refs.LogOnly('HEAD', TOid.Zero, Id, Message);
+  end;
+  if OldName <> NewName then
+    RenameConfigSection(Repo.GitPath('config'), 'branch.' + OldName, 'branch.' + NewName);
+end;
+
+function RunBranch(const Context: TContext): Integer;
+begin
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'a|all r|remotes l|list v|verbose show-current d|delete D m|move M f|force q|quiet ' +
+        't|track no-track u|set-upstream-to= unset-upstream merged=* no-merged=* contains=* ' +
+        'no-color column=? sort='
+  );
+  var Repo := Context.Repo;
+  Result := 0;
+  if Args.Has('show-current') then
+  begin
+    if Repo.Refs.HeadBranch <> '' then
+      EmitLine(ShortRefName(Repo.Refs.HeadBranch));
+    Exit;
+  end;
+  if Args.Has('delete') or Args.Has('D') then
+  begin
+    if Length(Args.All) = 0 then
+      raise EPit.Create('branch name required');
+    Exit(DeleteBranches(Repo, Args));
+  end;
+  if Args.Has('move') or Args.Has('M') then
+  begin
+    RenameBranch(Repo, Args);
+    Exit;
+  end;
+  var Names := Args.All;
+  if Args.Has('set-upstream-to') or Args.Has('unset-upstream') then
+  begin
+    var Name := ShortRefName(Repo.Refs.HeadBranch);
+    if Length(Names) > 0 then
+      Name := Names[0];
+    if not Repo.Refs.Exists('refs/heads/' + Name) then
+      raise EPit.CreateFmt('branch ''%s'' does not exist', [Name]);
+    if Args.Has('unset-upstream') then
+    begin
+      if UpstreamOf(Repo, Name) = '' then
+        raise EPit.CreateFmt('Branch ''%s'' has no upstream information', [Name]);
+      UnsetConfigValue(Repo.GitPath('config'), 'branch.' + Name + '.remote');
+      UnsetConfigValue(Repo.GitPath('config'), 'branch.' + Name + '.merge');
+      Exit;
+    end;
+    var Upstream := FullRefName(Repo, Args.Get('set-upstream-to'));
+    if Upstream = '' then
+      raise EPit.CreateFmt(
+        'the requested upstream branch ''%s'' does not exist',
+        [Args.Get('set-upstream-to')]
+      );
+    SetUpstream(Repo, Name, Upstream, Args.Has('quiet'));
+    Exit;
+  end;
+  if (Length(Names) = 0) or Args.Has('list') or Args.Has('merged') or Args.Has('no-merged') or
+      Args.Has('contains') then
+  begin
+    ListBranches(Repo, Args);
+    Exit;
+  end;
+  if Length(Names) > 2 then
+    raise EPit.CreateError('usage: pit branch [<options>] [-f] <name> [<start>]', 129);
+  var Start := 'HEAD';
+  if Length(Names) = 2 then
+    Start := Names[1]
+  else if Repo.Refs.HeadBranch <> '' then
+    // The log names the branch
+    Start := ShortRefName(Repo.Refs.HeadBranch);
+  if Args.Has('force') and (Repo.Refs.HeadBranch = 'refs/heads/' + Names[0]) then
+    raise EPit.CreateFmt(
+      'cannot force update the branch ''%s'' used by worktree at ''%s''',
+      [Names[0], Repo.WorkTree]
+    );
+  CreateBranch(Repo, Names[0], Start, Args.Has('force'), Args.Has('quiet'), TrackOption(Args));
+end;
+
+{ tag }
+
+function RunTag(const Context: TContext): Integer;
+begin
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'l|list a|annotate m|message= F|file= d|delete f|force n=? contains=* points-at=* sort='
+  );
+  var Repo := Context.Repo;
+  var Names := Args.All;
+  Result := 0;
+  if Args.Has('delete') then
+  begin
+    for var Name in Names do
+    begin
+      var Id: TOid;
+      if not Repo.Refs.TryRead('refs/tags/' + Name, Id) then
+      begin
+        Note('error: tag ''' + Name + ''' not found.');
+        Result := 1;
+        Continue;
+      end;
+      Repo.Refs.Delete('refs/tags/' + Name);
+      EmitLine('Deleted tag ''' + Name + ''' (was ' + Repo.Objects.Abbreviate(Id) + ')');
+    end;
+    Exit;
+  end;
+  if (Length(Names) = 0) or Args.Has('list') or Args.Has('contains') or Args.Has('points-at') or
+      Args.Has('n') then
+  begin
+    for var Item in Repo.Refs.List('refs/tags/') do
+    begin
+      var Name := ShortRefName(Item.Name);
+      var Wanted := Length(Names) = 0;
+      for var Pattern in Names do
+        Wanted := Wanted or WildMatch(Pattern, Name, False);
+      var Id: TOid;
+      if Args.Has('contains') then
+      begin
+        var Text := Args.Get('contains');
+        if Text = '' then
+          Text := 'HEAD';
+        Wanted := Wanted and Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) and
+            IsAncestor(Repo.Objects, ResolveCommit(Repo, Text), Id);
+      end;
+      if Args.Has('points-at') then
+      begin
+        var Text := Args.Get('points-at');
+        if Text = '' then
+          Text := 'HEAD';
+        var Target := Resolve(Repo, Text);
+        Wanted := Wanted and
+            ((Item.Id = Target) or
+            (Repo.Objects.Peel(Item.Id, TObjectKind.Unknown) = Target));
+      end;
+      if not Wanted then
+        Continue;
+      if not Args.Has('n') then
+      begin
+        EmitLine(Name);
+        Continue;
+      end;
+      var Raw := Repo.Objects.Read(Item.Id);
+      var Text := '';
+      if Raw.Kind = TObjectKind.Tag then
+        Text := FirstLine(ParseTag(Raw.Data).Message)
+      else if Raw.Kind = TObjectKind.Commit then
+        Text := Repo.Objects.ReadCommit(Item.Id).Subject;
+      EmitLine(Name.PadRight(15) + ' ' + Text);
+    end;
+    Exit;
+  end;
+  var Full := 'refs/tags/' + Names[0];
+  if not IsValidRefName(Full) or Names[0].StartsWith('-') then
+    raise EPit.CreateFmt('''%s'' is not a valid tag name.', [Names[0]]);
+  var Target := 'HEAD';
+  if Length(Names) > 1 then
+    Target := Names[1];
+  var Id: TOid;
+  if not TryResolve(Repo, Target, Id) then
+    raise EPit.CreateFmt('Failed to resolve ''%s'' as a valid ref.', [Target]);
+  var OldId: TOid;
+  var Exists := Repo.Refs.TryRead(Full, OldId);
+  if Exists and not Args.Has('force') then
+    raise EPit.CreateFmt('tag ''%s'' already exists', [Names[0]]);
+  if Args.Has('annotate') or Args.Has('message') or Args.Has('file') then
+  begin
+    var Message := '';
+    for var Text in Args.GetAll('message') do
+    begin
+      if Message <> '' then
+        Message := Message + NewLine;
+      Message := Message + Chomp(Text) + NewLine;
+    end;
+    if Args.Has('file') then
+      Message := ReadText(Context.FullPath(Args.Get('file')))
+    else if not Args.Has('message') then
+      Message := EditText(Repo, Repo.GitPath('TAG_EDITMSG'), '');
+    Message := CleanMessage(Message, not Args.Has('message') and not Args.Has('file'));
+    if (Message = '') and not Args.Has('message') then
+      raise EPit.Create('no tag message?');
+    var Kind: TObjectKind;
+    var Size: Integer;
+    Repo.Objects.TryHead(Id, Kind, Size);
+    Id := Repo.Objects.Write(
+      TObjectKind.Tag,
+      BytesOf(
+        'object ' + Id.ToHex + #10'type ' + KindNames[Kind] + #10'tag ' + Names[0] +
+            #10'tagger ' + Repo.CommitterIdent + #10#10 + Message
+      )
+    );
+  end;
+  Repo.Refs.Update(Full, Id, '');
+  if Exists and (OldId <> Id) then
+    EmitLine('Updated tag ''' + Names[0] + ''' (was ' + Repo.Objects.Abbreviate(OldId) + ')');
+end;
+
+{ reflog }
+
+function RunReflog(const Context: TContext): Integer;
+begin
+  var Arguments := Context.Arguments;
+  var Verb := 'show';
+  if Length(Arguments) > 0 then
+    case Arguments[0] of
+      'show', 'expire', 'delete', 'exists':
+      begin
+        Verb := Arguments[0];
+        Arguments := Copy(Arguments, 1, Length(Arguments));
+      end;
+    end;
+  var Args := TArgs.Create(
+    Arguments,
+    'n|max-count= # expire= expire-unreachable= all updateref rewrite no-abbrev'
+  );
+  var Repo := Context.Repo;
+  var Names := Args.All;
+  Result := 0;
+  case Verb of
+    'exists':
+    begin
+      if (Length(Names) <> 1) or not Repo.Refs.HasLog(Names[0]) then
+        Exit(1);
+      Exit;
+    end;
+    'expire':
+    begin
+      if Args.Has('all') then
+      begin
+        Names := ['HEAD'];
+        for var Item in Repo.Refs.List do
+          Names := Names + [Item.Name];
+      end;
+      if Args.Get('expire') <> 'now' then
+        raise EPit.CreateError('only --expire=now is supported');
+      for var Name in Names do
+      begin
+        var Full := FullRefName(Repo, Name);
+        if (Full <> '') and Repo.Refs.HasLog(Full) then
+          Repo.Refs.RewriteLog(Full, []);
+      end;
+      Exit;
+    end;
+    'delete':
+    begin
+      for var Name in Names do
+      begin
+        var Open := Name.IndexOf('@{');
+        var Number: Integer;
+        if (Open < 0) or
+            not TryStrToInt(Name.Substring(Open + 2, Length(Name) - Open - 3), Number) then
+          raise EPit.CreateError('not a reflog: ' + Name);
+        var Full := FullRefName(Repo, Name.Substring(0, Open));
+        var Entries := Repo.Refs.ReadLog(Full);
+        var At := High(Entries) - Number;
+        if (At >= 0) and (Number >= 0) then
+          Repo.Refs.RewriteLog(
+            Full,
+            Copy(Entries, 0, At) + Copy(Entries, At + 1, Length(Entries))
+          );
+      end;
+      Exit;
+    end;
+  end;
+  var Name := 'HEAD';
+  if Length(Names) > 0 then
+    Name := Names[0];
+  var Full := FullRefName(Repo, Name);
+  if Full = '' then
+    raise UnknownRevision(Name);
+  var Entries := Repo.Refs.ReadLog(Full);
+  var Limit := Args.GetInt('max-count', Args.GetInt('#', MaxInt));
+  for var I := High(Entries) downto 0 do
+  begin
+    var Number := High(Entries) - I;
+    if Number >= Limit then
+      Break;
+    // An entry for a branch that went away has no commit
+    if Entries[I].NewId.IsZero then
+      Continue;
+    EmitLine(
+      Repo.Objects.Abbreviate(Entries[I].NewId) + ' ' + Name + '@{' + Number.ToString + '}: ' +
+          Entries[I].Message
+    );
+  end;
+end;
+
+procedure RegisterBranches;
+begin
+  RegisterCommand('branch', 'List, make, rename and delete branches', RunBranch);
+  RegisterCommand('switch', 'Switch to another branch', RunSwitch);
+  RegisterCommand('checkout', 'Switch to a commit, or restore files', RunCheckout);
+  RegisterCommand('restore', 'Restore files of the work tree or the index', RunRestore);
+  RegisterCommand('tag', 'List, make and delete tags', RunTag);
+  RegisterCommand('reflog', 'Show where references have been', RunReflog);
+end;
+
+end.

@@ -213,7 +213,9 @@ begin
   var Entries := Repo.Refs.ReadLog(Full);
   if Number = 0 then
     Exit(Repo.Refs.TryRead(Full, Id));
-  if Number > Length(Entries) then
+  if (Number > Length(Entries)) or
+      (Number = Length(Entries)) and
+      ((Number = 0) or Entries[0].OldId.IsZero) then
     raise EPit.CreateFmt('log for ''%s'' only has %d entries', [Name, Length(Entries)]);
   if Number = Length(Entries) then
     Id := Entries[0].OldId
@@ -286,7 +288,11 @@ begin
       Path := Path.Substring(2);
     end;
     var Entry: TIndexEntry;
-    Result := TIndex.Create(Repo.IndexPath).TryGetStage(PathArgument(Repo, Path), Stage, Entry);
+    Result := TIndex.Create(Repo.IndexPath, Repo.WorkTree).TryGetStage(
+      PathArgument(Repo, Path),
+      Stage,
+      Entry
+    );
     if Result then
       Id := Entry.Id;
     Exit;

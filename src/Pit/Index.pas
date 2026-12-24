@@ -26,6 +26,8 @@ type
     ChangedSeconds, ChangedNanos, Device, Inode, User, Group: Cardinal;
     AssumeValid: Boolean;
     IntentToAdd: Boolean;
+    // Compared with the file by this process
+    Fresh: Boolean;
     // Copies size and time, and forgets the numbers only git knows
     procedure SetState(const State: TFileState);
   end;
@@ -33,6 +35,7 @@ type
   TIndex = class(TRefObject)
   private
     FPath: string;
+    FWorkTree: string;
     FMap: TDictionary<string, TIndexEntry>;
     FSorted: TArray<TIndexEntry>;
     FIsSorted: Boolean;
@@ -42,8 +45,10 @@ type
     procedure Parse(const Data: TBytes);
     procedure PutKey(const Key: string; const Entry: TIndexEntry);
     procedure RemoveKey(const Key: string);
+    function MayHideChange(const Entry: TIndexEntry): Boolean;
   public
-    constructor Create(const APath: string);
+    // WorkTree is where the files are, or empty when there are none
+    constructor Create(const APath, AWorkTree: string);
     destructor Destroy; override;
     procedure Save;
     function TryGet(const Path: string; out Entry: TIndexEntry): Boolean;
@@ -90,6 +95,7 @@ procedure TIndexEntry.SetState(const State: TFileState);
 begin
   Size := State.Size;
   Modified := State.Modified;
+  Fresh := True;
   ChangedSeconds := 0;
   ChangedNanos := 0;
   Device := 0;
@@ -115,10 +121,11 @@ begin
   Result := Path + #0 + Stage.ToString;
 end;
 
-constructor TIndex.Create(const APath: string);
+constructor TIndex.Create(const APath, AWorkTree: string);
 begin
   inherited Create;
   FPath := APath;
+  FWorkTree := AWorkTree;
   FMap := TDictionary<string, TIndexEntry>.Create;
   FIsSorted := True;
   if FileExists(APath) then
@@ -194,6 +201,21 @@ begin
   end;
 end;
 
+// Whether the file may have changed in the same second in which the entry was made. Once the index
+// is newer, git takes such an entry for clean. As in "Use of index and Racy Git problem"
+// (Documentation/technical/racy-git), its size is then written as 0.
+function TIndex.MayHideChange(const Entry: TIndexEntry): Boolean;
+begin
+  if Entry.Fresh or (Entry.Stage > 0) or (Entry.Size = 0) or (FModified = 0) or
+      (FWorkTree = '') or (Entry.Modified div Second < FModified div Second) then
+    Exit(False);
+  var State := StateOf(JoinPath(FWorkTree, Entry.Path));
+  if not State.Exists or (State.Kind <> TFileKind.fkFile) or (State.Size <> Entry.Size) or
+      (State.Modified div Second <> Entry.Modified div Second) then
+    Exit(False);
+  Result := HashObject(TObjectKind.Blob, ReadFile(JoinPath(FWorkTree, Entry.Path))) <> Entry.Id;
+end;
+
 procedure TIndex.Save;
 begin
   var Target := TByteBuilder.Create;
@@ -219,7 +241,10 @@ begin
     Target.AddBE32(Entry.Mode);
     Target.AddBE32(Int64(Entry.User));
     Target.AddBE32(Int64(Entry.Group));
-    Target.AddBE32(Entry.Size and $FFFFFFFF);
+    if MayHideChange(Entry) then
+      Target.AddBE32(0)
+    else
+      Target.AddBE32(Entry.Size and $FFFFFFFF);
     Entry.Id.AppendTo(Target);
     var Name := BytesOf(Entry.Path);
     var Flags := Entry.Stage shl 12;
@@ -381,7 +406,8 @@ end;
 
 function TIndex.IsRacy(const Entry: TIndexEntry): Boolean;
 begin
-  Result := Entry.Modified >= FModified;
+  // By the second: a tool may have set the time back, and ctime is not there to tell
+  Result := Entry.Modified div Second >= FModified div Second;
 end;
 
 function WriteTreeOf(const Index: TIndex; const Objects: TObjectStore): TOid;

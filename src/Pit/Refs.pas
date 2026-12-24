@@ -58,6 +58,8 @@ type
     procedure Update(const Name: string; const NewId: TOid; const Message: string);
     // As Update, for a symbolic reference itself (a detached HEAD)
     procedure UpdateDirect(const Name: string; const NewId: TOid; const Message: string);
+    // Only writes the value
+    procedure SetDirect(const Name: string; const NewId: TOid);
     procedure SetSymbolic(const Name, Target: string);
     procedure Delete(const Name: string);
     procedure Rename(const OldName, NewName, Message: string);
@@ -106,6 +108,19 @@ begin
     if Name.StartsWith(Prefix) then
       Exit(Name.Substring(Length(Prefix)));
   Result := Name;
+end;
+
+// One space for each run of white space, and none at the ends
+function SqueezeSpaces(const Text: string): string;
+begin
+  Result := '';
+  for var Word in Text.Replace(NewLine, ' ').Replace(#9, ' ').Split([' ']) do
+    if Word <> '' then
+    begin
+      if Result <> '' then
+        Result := Result + ' ';
+      Result := Result + Word;
+    end;
 end;
 
 { TRefStore }
@@ -301,7 +316,7 @@ begin
   if not ShouldLog(Name) then
     Exit;
   var Line := OldId.ToHex + ' ' + NewId.ToHex + ' ' + FWho();
-  var Text := Message.Trim.Replace(NewLine, ' ');
+  var Text := SqueezeSpaces(Message);
   if Text <> '' then
     Line := Line + #9 + Text;
   var Path := FDirectory + '/logs/' + Name;
@@ -335,7 +350,7 @@ begin
     else
       WriteLog('HEAD', OldId, NewId, Message);
   end
-  else
+  else if (OldId <> NewId) or (Name = 'HEAD') then
     WriteLog(Final, OldId, NewId, Message);
 end;
 
@@ -347,6 +362,11 @@ begin
   WriteLoose(Name, NewId.ToHex);
   if Message <> '' then
     WriteLog(Name, OldId, NewId, Message);
+end;
+
+procedure TRefStore.SetDirect(const Name: string; const NewId: TOid);
+begin
+  WriteLoose(Name, NewId.ToHex);
 end;
 
 procedure TRefStore.SetSymbolic(const Name, Target: string);

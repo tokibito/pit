@@ -211,7 +211,12 @@ end;
 
 function RunWriteTree(const Context: TContext): Integer;
 begin
-  EmitLine(WriteTreeOf(TIndex.Create(Context.Repo.IndexPath), Context.Repo.Objects).ToHex);
+  EmitLine(
+    WriteTreeOf(
+      TIndex.Create(Context.Repo.IndexPath, Context.Repo.WorkTree),
+      Context.Repo.Objects
+    ).ToHex
+  );
   Result := 0;
 end;
 
@@ -219,7 +224,7 @@ function RunReadTree(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, 'empty');
   var Repo := Context.Repo;
-  var Index := TIndex.Create(Repo.IndexPath);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   Index.Clear;
   for var Name in Args.Free do
   begin
@@ -339,7 +344,7 @@ begin
         'error-unmatch full-name'
   );
   var Repo := Context.Repo;
-  var Index := TIndex.Create(Repo.IndexPath);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   var Spec := TPathSpec.Create(Repo, Args.All);
   var Stop := NewLine;
   if Args.Has('z') then
@@ -404,7 +409,7 @@ function RunUpdateIndex(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, 'add remove cacheinfo refresh force-remove q');
   var Repo := Context.Repo;
-  var Index := TIndex.Create(Repo.IndexPath);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   var Names := Args.All;
   if Args.Has('cacheinfo') then
   begin
@@ -522,9 +527,9 @@ begin
       var Revisions := Default(TRevisionSet);
       if TryAddRevision(Repo, Name, Revisions) then
       begin
-        // `A..B` shows B first and `A...B` both sides in order
-        for var Item in Revisions.Shown do
-          EmitLine(Item.ToHex);
+        // The right side comes first
+        for var I := High(Revisions.Shown) downto 0 do
+          EmitLine(Revisions.Shown[I].ToHex);
         for var Item in Revisions.Hidden do
           EmitLine('^' + Item.ToHex);
         Continue;
@@ -853,7 +858,7 @@ begin
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Ignore := TIgnore.Create(Repo);
-  var Index := TIndex.Create(Repo.IndexPath);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   Result := 1;
   var Names := Args.All;
   if Args.Has('stdin') then

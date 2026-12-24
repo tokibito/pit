@@ -18,7 +18,8 @@ procedure Note(const Text: string);
 
 type
   // The arguments of a command in the style of git. Options lists them separated by spaces:
-  // `a|all` takes no value, `m|message=` takes one, and `abbrev=?` takes one only after `=`.
+  // `a|all` takes no value, `m|message=` takes one, `abbrev=?` takes one only after `=`, and
+  // `contains=*` takes the next argument unless it is the last one.
   // `#` allows a number as an option (`-3`), given as the option `#`.
   TArgs = class(TRefObject)
   private
@@ -94,7 +95,7 @@ end;
 { TArgs }
 
 type
-  TOptionKind = (Flag, Value, OptionalValue);
+  TOptionKind = (Flag, Value, OptionalValue, ValueUnlessLast);
 
 constructor TArgs.Create(const Arguments: TArray<string>; const Options: string);
 begin
@@ -113,6 +114,11 @@ begin
       if Text.EndsWith('=?') then
       begin
         Kind := TOptionKind.OptionalValue;
+        Text := Text.Substring(0, Length(Text) - 2);
+      end
+      else if Text.EndsWith('=*') then
+      begin
+        Kind := TOptionKind.ValueUnlessLast;
         Text := Text.Substring(0, Length(Text) - 2);
       end
       else if Text.EndsWith('=') then
@@ -188,6 +194,12 @@ begin
             begin
               if I >= Length(Arguments) then
                 raise EPit.CreateError('option `' + Name + ''' requires a value', 129);
+              Given := Arguments[I];
+              Inc(I);
+            end;
+          TOptionKind.ValueUnlessLast:
+            if (Equal < 0) and (I < Length(Arguments)) then
+            begin
               Given := Arguments[I];
               Inc(I);
             end;

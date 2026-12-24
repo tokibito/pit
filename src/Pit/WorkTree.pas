@@ -44,6 +44,7 @@ type
     constructor Create(const ARepo: TRepo);
     // Forgets what is known about executable files and links
     procedure Refresh;
+    function FullPath(const Path: string): string;
     // The mode git gives the file. Entry is used where the file system has no executable bit
     function ModeOf(const Path: string; const State: TFileState; KnownMode: Integer = 0): Integer;
     // The contents as they are stored: for a link its target
@@ -75,6 +76,11 @@ type
     // Sets the executable bits of the files written so far
     procedure FinishWrites;
     procedure Remove(const Path: string);
+    // Deletes files that are in the way of Path: one instead of a parent directory, or what is in
+    // a directory at Path
+    procedure ClearWay(const Path: string);
+    // Every file below a directory
+    function FilesBelow(const Directory: string): TArray<string>;
   end;
 
 implementation
@@ -95,6 +101,11 @@ end;
 procedure TWorkTree.Refresh;
 begin
   FModes := nil;
+end;
+
+function TWorkTree.FullPath(const Path: string): string;
+begin
+  Result := FRepo.FullPath(Path);
 end;
 
 function TWorkTree.ModeOf(const Path: string; const State: TFileState; KnownMode: Integer): Integer;
@@ -281,7 +292,10 @@ begin
       if IsIgnored then
       begin
         if Ignored <> nil then
-          Ignored.Add(Path + '/');
+          if Mode = TUntrackedMode.All then
+            Ignored.AddRange(FilesBelow(Path))
+          else
+            Ignored.Add(Path + '/');
         Continue;
       end;
       if DirectoryExists(FRepo.FullPath(Path + '/.git')) then
@@ -289,20 +303,27 @@ begin
       else if Mode = TUntrackedMode.All then
         Walk(Path, False, Index, Spec, Ignore, Mode, Found, Ignored)
       else if HasFilesBelow(Path, Ignore) then
-        Found.Add(Path + '/')
-      else if Ignored <> nil then
-        // Only ignored files, which are listed one by one
-        Walk(Path, False, Index, Spec, Ignore, Mode, Found, Ignored);
+      begin
+        Found.Add(Path + '/');
+        // Its ignored files are listed one by one
+        if Ignored <> nil then
+          Walk(Path, False, Index, Spec, Ignore, Mode, TVec<string>.Create, Ignored);
+      end
+      else if (Ignored <> nil) and (Length(FilesBelow(Path)) > 0) then
+        // Only ignored files
+        Ignored.Add(Path + '/');
       Continue;
     end;
     if (Entry.Kind = TFileKind.fkOther) or Index.Contains(Path) then
       Continue;
-    if (Spec <> nil) and not Spec.Matches(Path) then
+    var IsIgnored := Inside or Ignore.IsIgnoredHere(Path, False);
+    // An argument that only matches ignored files has not matched
+    if IsIgnored and (Ignored = nil) or (Spec <> nil) and not Spec.Matches(Path) then
       Continue;
-    if not Inside and not Ignore.IsIgnoredHere(Path, False) then
-      Found.Add(Path)
-    else if Ignored <> nil then
-      Ignored.Add(Path);
+    if IsIgnored then
+      Ignored.Add(Path)
+    else
+      Found.Add(Path);
   end;
 end;
 
@@ -375,6 +396,44 @@ begin
   if not IsDirectory(Full) or not FileExists(Full + '/.git') then
     RemoveFile(Full);
   RemoveEmptyDirectories(ParentOf(Full), FRepo.WorkTree);
+end;
+
+procedure TWorkTree.ClearWay(const Path: string);
+begin
+  var Slash := Path.IndexOf('/');
+  while Slash >= 0 do
+  begin
+    var Parent := FRepo.FullPath(Path.Substring(0, Slash));
+    var State := StateOf(Parent);
+    if not State.Exists then
+      Exit;
+    if State.Kind <> TFileKind.fkDirectory then
+    begin
+      RemoveFile(Parent);
+      Exit;
+    end;
+    Slash := Path.IndexOf('/', Slash + 1);
+  end;
+  var State := StateOf(FRepo.FullPath(Path));
+  if State.Exists and (State.Kind = TFileKind.fkDirectory) then
+    RemoveTree(FRepo.FullPath(Path));
+end;
+
+function TWorkTree.FilesBelow(const Directory: string): TArray<string>;
+begin
+  var Found := TVec<string>.Create;
+  var Pending := TVec<string>.Create;
+  Pending.Add(Directory);
+  while Pending.Count > 0 do
+  begin
+    var Current := Pending.Pop;
+    for var Entry in TFileSystem.Host.ListDirectory(FRepo.FullPath(Current)) do
+      if Entry.Kind = TFileKind.fkDirectory then
+        Pending.Add(JoinPath(Current, Entry.Name))
+      else
+        Found.Add(JoinPath(Current, Entry.Name));
+  end;
+  Result := Found.ToArray;
 end;
 
 end.
