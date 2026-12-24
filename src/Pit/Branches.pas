@@ -387,7 +387,7 @@ begin
     var Guess := GuessRemote(Repo, Names[0]);
     if (Guess <> '') and not Args.Has('no-guess') then
     begin
-      SwitchToNew(Repo, Names[0], Guess, False, Force, Quiet, 'yes');
+      SwitchToNew(Repo, Names[0], 'refs/remotes/' + Guess, False, Force, Quiet, 'yes');
       Exit(0);
     end;
     var Id: TOid;
@@ -631,7 +631,15 @@ begin
       var Guess := GuessRemote(Repo, Names[0]);
       if (Guess <> '') and not Args.Has('no-guess') then
       begin
-        SwitchToNew(Repo, Names[0], Guess, False, Args.Has('force'), Quiet, 'yes');
+        SwitchToNew(
+          Repo,
+          Names[0],
+          'refs/remotes/' + Guess,
+          False,
+          Args.Has('force'),
+          Quiet,
+          'yes'
+        );
         Exit;
       end;
     end
