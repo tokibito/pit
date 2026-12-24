@@ -377,7 +377,8 @@ begin
       Fail('`pit diff` is longer than `git diff`' + Difference(Left.Output, Right.Output));
   end;
   var Patch := FSandbox.Pit(PitSide, ['diff']).Output;
-  if Patch = '' then
+  // Combined differences cannot be applied
+  if (Patch = '') or Patch.Contains('diff --cc ') or Patch.Contains('* Unmerged path ') then
     Exit;
   FSandbox.WriteBytes('index', TFile.ReadAllBytes(FSandbox.PathOf(PitSide + '/.git/index')));
   FSandbox.SetVariable('GIT_INDEX_FILE', FSandbox.PathOf('index'));

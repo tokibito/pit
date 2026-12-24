@@ -311,7 +311,7 @@ begin
     end;
     if Entry.IsTree and (Below or (Wanted and Args.Has('r'))) then
     begin
-      if Wanted and Args.Has('t') then
+      if Args.Has('t') then
         EmitLine(TreeLine(Entry, Path));
       ListTree(Repo, Entry.Id, Path + '/', Args, Paths);
       Continue;

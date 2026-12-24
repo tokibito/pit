@@ -17,6 +17,8 @@ type
     Merges: Boolean;
     [Help('Also pack, fetch and push.')]
     Packs: Boolean;
+    [Help('Also use rarer forms of the commands.')]
+    More: Boolean;
     [Help('Use texts with many equal lines.')]
     Ambiguous: Boolean;
     [Positional, Required]
@@ -40,6 +42,7 @@ begin
       Options.Steps := Arguments.Steps.Value;
     Options.Merges := Arguments.Merges;
     Options.Packs := Arguments.Packs;
+    Options.More := Arguments.More;
     Options.Ambiguous := Arguments.Ambiguous;
     try
       RunFuzz(Options);

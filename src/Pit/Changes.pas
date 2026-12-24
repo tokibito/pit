@@ -52,13 +52,19 @@ function DiffTreeIndex(const Objects: TObjectStore; const Tree: TOid; const Inde
 >;
 procedure SortChanges(var Changes: TArray<TChange>);
 
+type
+  // Whether it matters where a deleted file went
+  TSourceFilter = reference to function(const Path: string): Boolean;
+
 // Joins deleted and added files that are alike to renames. Empty files count only when
-// RenameEmpty is set.
+// RenameEmpty is set. Only the sources Relevant accepts are compared by contents; files that are
+// exactly the same are always found.
 function DetectRenames(
   const Objects: TObjectStore;
   const Changes: TArray<TChange>;
   MinScore: Integer = DefaultRenameScore;
-  RenameEmpty: Boolean = True
+  RenameEmpty: Boolean = True;
+  const Relevant: TSourceFilter = nil
 ): TArray<TChange>;
 
 // How much of the contents is the same, from 0 to MaxSimilarity
@@ -376,7 +382,10 @@ begin
   begin
     var Line := Lines[I];
     if I < High(Lines) then
-      Line := Line + NewLine;
+      Line := Line + NewLine
+    else
+      // git does not count what is left after the last full part
+      Line := Copy(Line, 1, Length(Line) div ChunkSize * ChunkSize);
     while Line <> '' do
     begin
       var Part := Line;
@@ -430,7 +439,8 @@ function DetectRenames(
   const Objects: TObjectStore;
   const Changes: TArray<TChange>;
   MinScore: Integer;
-  RenameEmpty: Boolean
+  RenameEmpty: Boolean;
+  const Relevant: TSourceFilter
 ): TArray<TChange>;
 begin
   var Sources := TVec<Integer>.Create;
@@ -505,6 +515,14 @@ begin
 
   if MinScore < 100 then
   begin
+    if Assigned(Relevant) then
+    begin
+      var Wanted := TVec<Integer>.Create;
+      for var Source in Sources.ToArray do
+        if Relevant(Changes[Source].Path) then
+          Wanted.Add(Source);
+      Sources := Wanted;
+    end;
     var Limit := MinScore * MaxSimilarity div 100;
     var Cache := TDictionary<TOid, TChunks>.Create;
     try

@@ -59,4 +59,23 @@ begin
   RunFuzz(Options);
 end;
 
+[TestCase(212)]
+[TestCase(1005)]
+[TestCase(1009)]
+[TestCase(1010)]
+[TestCase(1018)]
+[TestCase(1109)]
+[TestCase(1120)]
+[TestCase(1139)]
+[TestCase(1210)]
+[TestCase(1226)]
+procedure AgreesOnRarerForms(Seed: Integer);
+begin
+  var Options := OptionsOf(Seed);
+  Options.Merges := True;
+  Options.Packs := True;
+  Options.More := True;
+  RunFuzz(Options);
+end;
+
 end.
