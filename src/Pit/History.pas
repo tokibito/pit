@@ -32,11 +32,13 @@ type
     Order: TWalkOrder;
     Reversed: Boolean;
     FirstParent: Boolean;
-    // 0 for no limit
+    // 0 or less for no limit
     MaxCount: Integer;
     Skip: Integer;
     // Called for each commit in order; False leaves the commit out
     Filter: TFunc<TCommit, Boolean>;
+    // The parents to go on with, when not all of them
+    Follow: TFunc<TCommit, TArray<TOid>>;
   end;
 
 // The commits reachable from Tips but not from Hidden
@@ -198,7 +200,10 @@ begin
       var Commit := Queue.Pop;
       if not Assigned(Options.Filter) or Options.Filter(Commit) then
         Found.Add(Commit);
-      for var Parent in Commit.Parents do
+      var Parents := Commit.Parents;
+      if Assigned(Options.Follow) then
+        Parents := Options.Follow(Commit);
+      for var Parent in Parents do
       begin
         if Seen.Add(Parent) then
           Queue.Push(Objects.ReadCommit(Parent));

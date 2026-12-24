@@ -79,6 +79,14 @@ type
     procedure Remove(const Name: string);
     procedure SetMode(const Name, Mode: string);
     procedure Link(const Target, Name: string);
+    // Runs a script and compares the state after each line:
+    //   git ARGUMENTS       both programs, which must agree on success and output
+    //   git? ARGUMENTS      as git, without comparing the output
+    //   write PATH TEXT     with \n in the text for line breaks, as in all arguments
+    //   append PATH TEXT
+    //   rm PATH, mkdir PATH, chmod MODE PATH, link TARGET PATH
+    // Arguments can be in single quotes. Empty lines and lines with # are left out.
+    procedure Script(const Text: string);
     // Compares index, references, HEAD, files and logs
     procedure Compare;
     procedure Fsck;
@@ -273,6 +281,9 @@ begin
     Fail('pit init failed');
 end;
 
+// The first lines that differ, with a few after them
+function Difference(const Left, Right: string): string; forward;
+
 procedure TPair.Fail(const Message: string);
 begin
   var Text := Message + #10'--- history'#10 + string.Join(#10, FHistory);
@@ -310,10 +321,7 @@ begin
     var Expected := Result.Output.Replace(FSandbox.PathOf(GitSide), FSandbox.PathOf(PitSide));
     if Expected <> Mine.Output then
       Fail(
-        Format(
-          'output of `%s` differs'#10'--- git'#10'%s--- pit'#10'%s%s',
-          [Line, Expected, Mine.Output, Mine.Error]
-        )
+        'output of `' + Line + '` differs' + Difference(Expected, Mine.Output) + #10 + Mine.Error
       );
   end;
 end;
@@ -383,13 +391,28 @@ begin
     Result := Result + Path.Substring(Length(Folder)) + #10 + TFile.ReadAllText(Path);
 end;
 
+// The first lines that differ, with a few after them
+function Difference(const Left, Right: string): string;
+const
+  Shown = 12;
+begin
+  var A := Left.Split([#10]);
+  var B := Right.Split([#10]);
+  var At := 0;
+  while (At < Length(A)) and (At < Length(B)) and (A[At] = B[At]) do
+    Inc(At);
+  Result := ' from line ' + (At + 1).ToString + #10'--- git'#10 +
+      string.Join(#10, Copy(A, At, Shown)) + #10'--- pit'#10 +
+      string.Join(#10, Copy(B, At, Shown));
+end;
+
 procedure TPair.Compare;
 begin
   var Check: TProc<string, string, string> :=
       procedure(What, Left, Right: string)
       begin
         if Left <> Right then
-          Fail(What + ' differ'#10'--- git'#10 + Left + #10'--- pit'#10 + Right);
+          Fail(What + ' differ' + Difference(Left, Right));
       end;
   var Both: TProc<string, string> :=
       procedure(What, Line: string)
@@ -447,6 +470,75 @@ begin
       ReadLogs(FSandbox.PathOf(GitSide + '/.git/logs')),
       ReadLogs(FSandbox.PathOf(PitSide + '/.git/logs'))
     );
+end;
+
+function SplitWords(const Line: string): TArray<string>;
+begin
+  Result := [];
+  var Word := '';
+  var Started := False;
+  var Quoted := False;
+  for var C in Line do
+    if C = '''' then
+    begin
+      Quoted := not Quoted;
+      Started := True;
+    end
+    else if (C = ' ') and not Quoted then
+    begin
+      if Started then
+        Result := Result + [Word];
+      Word := '';
+      Started := False;
+    end
+    else
+    begin
+      Word := Word + C;
+      Started := True;
+    end;
+  if Started then
+    Result := Result + [Word];
+end;
+
+procedure TPair.Script(const Text: string);
+begin
+  for var Item in Text.Split([#10]) do
+  begin
+    var Line := Item.Trim;
+    if (Line = '') or Line.StartsWith('#') then
+      Continue;
+    var Words := SplitWords(Line);
+    for var I := 0 to High(Words) do
+      Words[I] := Words[I].Replace('\n', #10).Replace('\t', #9).Replace('\0', #0);
+    var Contents := '';
+    if Length(Words) > 2 then
+      Contents := Words[2];
+    case Words[0] of
+      'git':
+      begin
+        CompareOutput := True;
+        Run(Copy(Words, 1, Length(Words)));
+      end;
+      'git?':
+      begin
+        CompareOutput := False;
+        Run(Copy(Words, 1, Length(Words)));
+      end;
+      'write': Write(Words[1], Contents);
+      'append': Write(Words[1], FSandbox.ReadFile(GitSide + '/' + Words[1]) + Contents);
+      'rm': Remove(Words[1]);
+      'mkdir':
+        for var Side in Sides do
+          FSandbox.Tool('mkdir', Side, ['-p', Words[1]]);
+      'chmod': SetMode(Words[2], Words[1]);
+      'link': Link(Words[1], Words[2]);
+    else
+      raise Exception.Create('unknown line in a script: ' + Line);
+    end;
+    if Words[0].StartsWith('git') then
+      Compare;
+  end;
+  Fsck;
 end;
 
 procedure TPair.Fsck;

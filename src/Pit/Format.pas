@@ -41,6 +41,7 @@ type
     property Separated: Boolean read FSeparated;
     // Whether an empty line goes between commits
     function IsLong: Boolean;
+    function IsOneLine: Boolean;
   end;
 
 // The message with trailing spaces and extra empty lines removed (git-stripspace)
@@ -151,8 +152,12 @@ begin
       Add(Head, 'HEAD');
   var Groups: TArray<string> := ['refs/tags/', 'refs/remotes/', 'refs/heads/'];
   for var Group in Groups do
-    for var Item in FRepo.Refs.List(Group) do
+  begin
+    var Items := FRepo.Refs.List(Group);
+    // git has the last one first
+    for var I := High(Items) downto 0 do
     begin
+      var Item := Items[I];
       if Item.Name = Branch then
         Continue;
       var Id: TOid;
@@ -163,11 +168,17 @@ begin
       else
         Add(Id, ShortRefName(Item.Name));
     end;
+  end;
 end;
 
 function TCommitFormat.IsLong: Boolean;
 begin
   Result := (FName <> 'oneline') and (FName <> 'user');
+end;
+
+function TCommitFormat.IsOneLine: Boolean;
+begin
+  Result := FName = 'oneline';
 end;
 
 function TCommitFormat.IdText(const Id: TOid): string;

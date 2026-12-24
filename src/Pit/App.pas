@@ -14,6 +14,8 @@ implementation
 
 uses
   Pit.Base,
+  Pit.Basic,
+  Pit.Branches,
   Pit.Command,
   Pit.Files,
   Pit.Output,
@@ -23,6 +25,8 @@ uses
 
 procedure RegisterAll;
 begin
+  RegisterBasic;
+  RegisterBranches;
   RegisterPlumbing;
 end;
 

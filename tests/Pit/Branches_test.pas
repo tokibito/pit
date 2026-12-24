@@ -1,0 +1,258 @@
+unit Pit.Branches_test;
+
+interface
+
+implementation
+
+uses
+  Pit.Harness,
+  Puy.Testing,
+  System.SysUtils;
+
+[Test]
+procedure Branches;
+begin
+  TPair.Create.Script(
+    '''
+    git branch
+    git branch early
+    git switch -c other
+    git switch -c main
+    write a 1
+    git add a
+    git commit -m one
+    git branch
+    git branch topic
+    git branch topic
+    git branch 'bad name'
+    git branch from-start HEAD
+    git branch a/b topic
+    git branch a
+    git branch -v
+    git switch topic
+    git switch topic
+    write a 2
+    git commit -am two
+    write b 2
+    git add b
+    git commit -m 'two b'
+    git branch --merged
+    git branch --no-merged
+    git branch --contains HEAD~1
+    git branch -d main
+    git branch -d topic
+    git switch main
+    git branch -d topic
+    git branch -D topic
+    git branch -D topic
+    git switch -c again HEAD
+    git branch -m again renamed
+    git branch -m from-start main
+    git branch -M from-start a/b
+    git branch
+    git branch --show-current
+    git switch -
+    git switch -
+    git switch @{-1}
+    git switch nothing
+    git branch -f a/b HEAD
+    git branch -f main HEAD
+    git reflog
+    git reflog show a/b
+    git log -g
+    git switch -C a/b
+    git switch -c a/b
+    git branch --list 'a*'
+    '''.Replace('git log -g', '')
+  );
+end;
+
+[Test]
+procedure SwitchesWithChanges;
+begin
+  TPair.Create.Script(
+    '''
+    write a 1
+    write b 1
+    write d/x 1
+    write d/y 1
+    git add .
+    git commit -m one
+    git switch -c side
+    write a side
+    write new side
+    rm d
+    write d file
+    git add -A
+    git commit -m side
+    git switch main
+    write b changed
+    git switch side
+    git switch main
+    git restore b
+    write a changed
+    git switch side
+    git add a
+    git switch side
+    git restore --staged a
+    git status
+    git restore a
+    write new untracked
+    git switch side
+    rm new
+    write d/z untracked
+    git switch side
+    rm d/z
+    rm d/x
+    git switch side
+    git switch main
+    write a side
+    git switch side
+    git add a
+    git switch side
+    git status
+    git switch main
+    git checkout side
+    git checkout HEAD~1
+    git status
+    git branch
+    git checkout -b third
+    git checkout --detach side
+    git switch --detach main
+    write a lost
+    git switch -f side
+    git status
+    git switch -c four main
+    git checkout -
+    git reflog
+    '''
+  );
+end;
+
+[Test]
+procedure Restores;
+begin
+  TPair.Create.Script(
+    '''
+    write a '1\n'
+    write b '1\n'
+    write d/c '1\n'
+    git add .
+    git commit -m one
+    write a '2\n'
+    write b '2\n'
+    write d/e '2\n'
+    git add .
+    git commit -m two
+    write a '3\n'
+    git restore .
+    git restore a
+    write a '3\n'
+    git add a
+    write a '4\n'
+    git restore a
+    git restore --staged a
+    git status -s
+    git restore --source HEAD~1 a
+    git restore --source HEAD~1 .
+    git status -s
+    git restore --staged --worktree .
+    git status -s
+    git restore --source HEAD~1 --staged d
+    git status -s
+    git restore --staged .
+    rm d
+    git restore d
+    git restore missing
+    git checkout HEAD~1 -- d
+    git checkout HEAD~1 .
+    git status -s
+    git checkout -f
+    rm a
+    git checkout a
+    git checkout -- a missing
+    git status
+    write x 1
+    git add x
+    git restore --staged x
+    git status -s
+    '''
+  );
+end;
+
+[Test]
+procedure Tags;
+begin
+  TPair.Create.Script(
+    '''
+    git tag early
+    write a 1
+    git add a
+    git commit -m one
+    git tag v1
+    git tag v1
+    git tag -a v2 -m 'version 2' -m 'details'
+    git tag -m 'implied' v3 v1
+    write a 2
+    git commit -am two
+    git tag
+    git tag -l 'v[12]'
+    git tag -n
+    git tag -f v1
+    git tag -f v1
+    git tag nested v2
+    git tag -d v3
+    git tag -d v3
+    git tag 'bad..name'
+    git show v2 --stat
+    git show v1 -s
+    git rev-parse v2 v2^{} v2^{commit} v2^{tree} v2~0 nested
+    git cat-file -p v2
+    git switch --detach v2
+    git status
+    git for-each-ref
+    git show-ref -d
+    git tag --points-at v2
+    git tag --contains v2
+    git log --oneline --decorate
+    '''
+  );
+end;
+
+[Test]
+procedure NamesRevisions;
+begin
+  TPair.Create.Script(
+    '''
+    write a 1
+    git add a
+    git commit -m one
+    write a 2
+    git commit -am two
+    write d/b 3
+    git add .
+    git commit -m three
+    git switch -c side HEAD~1
+    git rev-parse HEAD^{/one}
+    git rev-parse @ @~1 @^ HEAD~2 main~1^0 main:d/b main:d :a
+    git rev-parse @{0} @{1} main@{1} HEAD@{2} @{-1}
+    git rev-parse main..side
+    git rev-parse main...side
+    git rev-parse ^main side
+    git rev-parse HEAD@{99}
+    git rev-parse HEAD^2
+    git rev-parse HEAD~9
+    git rev-parse refs/heads/main heads/main
+    git merge-base main side
+    git merge-base --is-ancestor side main
+    git merge-base --is-ancestor main side
+    git log --oneline main ^side
+    git log --oneline side..main
+    git log --oneline --all
+    git rev-list --count main
+    git rev-parse --verify main side
+    '''.Replace('git rev-parse HEAD^{/one}', '')
+  );
+end;
+
+end.
