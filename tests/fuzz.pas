@@ -19,6 +19,8 @@ type
     Packs: Boolean;
     [Help('Also use rarer forms of the commands.')]
     More: Boolean;
+    [Help('Also use further options and commands that only print.')]
+    Wider: Boolean;
     [Help('Use texts with many equal lines.')]
     Ambiguous: Boolean;
     [Positional, Required]
@@ -43,6 +45,7 @@ begin
     Options.Merges := Arguments.Merges;
     Options.Packs := Arguments.Packs;
     Options.More := Arguments.More;
+    Options.Wider := Arguments.Wider;
     Options.Ambiguous := Arguments.Ambiguous;
     try
       RunFuzz(Options);

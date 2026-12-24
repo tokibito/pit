@@ -169,26 +169,27 @@ begin
     var Item := Parts[I];
     Inc(I);
     if Item.IsConflict then
-      while I < Length(Parts) do
+      while True do
       begin
-        var Next := Parts[I];
-        var Taken := 1;
-        if not Next.IsConflict then
+        // What lies between can consist of lines of the base and of lines out of a conflict
+        var Gap := 0;
+        var Stop := I;
+        while (Stop < Length(Parts)) and not Parts[Stop].IsConflict do
         begin
-          var Gap := Next.BaseStop - Next.BaseStart;
-          if Next.Side = CommonSide then
-            Gap := Next.OursStop - Next.OursStart
-          else if Next.Side <> 0 then
-            Break;
-          if (Gap > MaxGap) or (I = High(Parts)) or not Parts[I + 1].IsConflict then
-            Break;
-          Next := Parts[I + 1];
-          Taken := 2;
+          if Parts[Stop].Side = CommonSide then
+            Inc(Gap, Parts[Stop].OursStop - Parts[Stop].OursStart)
+          else if Parts[Stop].Side = 0 then
+            Inc(Gap, Parts[Stop].BaseStop - Parts[Stop].BaseStart)
+          else
+            Gap := MaxGap + 1;
+          Inc(Stop);
         end;
-        Item.BaseStop := Next.BaseStop;
-        Item.OursStop := Next.OursStop;
-        Item.TheirsStop := Next.TheirsStop;
-        Inc(I, Taken);
+        if (Gap > MaxGap) or (Stop = Length(Parts)) then
+          Break;
+        Item.BaseStop := Parts[Stop].BaseStop;
+        Item.OursStop := Parts[Stop].OursStop;
+        Item.TheirsStop := Parts[Stop].TheirsStop;
+        I := Stop + 1;
       end;
     Joined.Add(Item);
   end;

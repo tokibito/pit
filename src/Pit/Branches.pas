@@ -39,6 +39,7 @@ uses
   Pit.Output,
   Pit.Pack,
   Pit.PathSpec,
+  Pit.RefList,
   Pit.Refs,
   Pit.Revisions,
   Pit.Status,
@@ -241,7 +242,7 @@ begin
     Repo.Refs.SetSymbolic('HEAD', Full);
     Repo.Refs.LogOnly('HEAD', OldId, Id, 'checkout: moving from ' + OldName + ' to ' + Name);
     ClearOperation(Repo);
-    if not Quiet and not Force then
+    if not Quiet and not Force and (Given <> '') then
       ShowLocalChanges(Repo, Index, Checkout.Tree);
   end;
   if not Quiet then
@@ -254,7 +255,10 @@ procedure SwitchToExisting(
   Detach, Force, Quiet: Boolean
 );
 begin
+  // Without a name the files stay as they are, and nothing is said about them
   var Name := Given;
+  if Name = '' then
+    Name := 'HEAD';
   if (Name = '-') or Name.StartsWith('@{-') then
   begin
     var Number := 1;
@@ -277,7 +281,7 @@ begin
   SwitchTo(Repo, Id, Full, Name, Force);
   if Quiet then
     Exit;
-  if not Force then
+  if not Force and (Given <> '') then
   begin
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
     ShowLocalChanges(Repo, Index, TWorkTree.Create(Repo));
@@ -344,7 +348,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'c|create= C|force-create= d|detach f|force|discard-changes q|quiet t|track no-track ' +
-        'orphan= guess no-guess m|merge'
+        'orphan= guess no-guess'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -376,7 +380,8 @@ begin
   begin
     if not Args.Has('detach') then
       raise EPit.Create('missing branch or commit argument');
-    Names := ['HEAD'];
+    SwitchToExisting(Repo, '', True, Force, Quiet);
+    Exit(0);
   end;
   if Length(Names) > 1 then
     raise EPit.Create('only one reference expected');
@@ -571,7 +576,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'b= B= d|detach f|force q|quiet t|track no-track orphan= ours theirs guess no-guess ' +
-        'overlay no-overlay m|merge'
+        'overlay no-overlay'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -588,6 +593,9 @@ begin
     var Start := '';
     if Length(Names) > 0 then
       Start := Names[0];
+    // As git: `-B` tells about local changes, `-b` does not
+    if (Start = '') and Args.Has('B') and not Repo.HeadCommit.IsZero then
+      Start := 'HEAD';
     SwitchToNew(
       Repo,
       Args.Get('b', Args.Get('B')),
@@ -712,7 +720,16 @@ begin
   var Ids := TVec<TOid>.Create;
   var Marks := TVec<string>.Create;
   var Upstreams := TVec<string>.Create;
-  if (Head = '') and not Args.Has('remotes') and not Repo.HeadCommit.IsZero then
+  var Detached: TArray<TRef> := [];
+  if (Head = '') and not Args.Has('remotes') and not Repo.HeadCommit.IsZero and
+      (Length(Args.All) = 0) then
+  begin
+    var Item := Default(TRef);
+    Item.Name := 'HEAD';
+    Item.Id := Repo.HeadCommit;
+    Detached := SelectRefs(Repo, Args, [Item]);
+  end;
+  if Length(Detached) > 0 then
   begin
     var Text := '(' + DetachedText(Repo) + ')';
     if Text = '()' then
@@ -726,7 +743,7 @@ begin
     Upstreams.Add('');
   end;
   for var Group in Groups do
-    for var Item in Repo.Refs.List(Group) do
+    for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group)) do
     begin
       var Text := ShortRefName(Item.Name);
       if (Group = 'refs/remotes/') and Args.Has('all') then
@@ -737,23 +754,6 @@ begin
         for var Pattern in Args.All do
           Wanted := Wanted or WildMatch(Pattern, ShortRefName(Item.Name), False);
         if not Wanted then
-          Continue;
-      end;
-      if Args.Has('merged') or Args.Has('no-merged') then
-      begin
-        var Name := Args.Get('merged', Args.Get('no-merged'));
-        if Name = '' then
-          Name := 'HEAD';
-        var Target := ResolveCommit(Repo, Name);
-        if IsAncestor(Repo.Objects, Item.Id, Target) <> Args.Has('merged') then
-          Continue;
-      end;
-      if Args.Has('contains') then
-      begin
-        var Name := Args.Get('contains');
-        if Name = '' then
-          Name := 'HEAD';
-        if not IsAncestor(Repo.Objects, ResolveCommit(Repo, Name), Item.Id) then
           Continue;
       end;
       var Mark := '  ';
@@ -925,8 +925,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'a|all r|remotes l|list v|verbose show-current d|delete D m|move M f|force q|quiet ' +
-        't|track no-track u|set-upstream-to= unset-upstream merged=* no-merged=* contains=* ' +
-        'no-color column=? sort='
+        't|track no-track u|set-upstream-to= unset-upstream no-color' + RefListFlags
   );
   var Repo := Context.Repo;
   Result := 0;
@@ -972,8 +971,7 @@ begin
     SetUpstream(Repo, Name, Upstream, Args.Has('quiet'));
     Exit;
   end;
-  if (Length(Names) = 0) or Args.Has('list') or Args.Has('merged') or Args.Has('no-merged') or
-      Args.Has('contains') then
+  if (Length(Names) = 0) or Args.Has('list') or HasRefFilter(Args) then
   begin
     ListBranches(Repo, Args);
     Exit;
@@ -1000,7 +998,7 @@ function RunTag(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'l|list a|annotate m|message= F|file= d|delete f|force n=? contains=* points-at=* sort='
+    'l|list a|annotate m|message= F|file= d|delete f|force n=?' + RefListFlags
   );
   var Repo := Context.Repo;
   var Names := Args.All;
@@ -1021,34 +1019,14 @@ begin
     end;
     Exit;
   end;
-  if (Length(Names) = 0) or Args.Has('list') or Args.Has('contains') or Args.Has('points-at') or
-      Args.Has('n') then
+  if (Length(Names) = 0) or Args.Has('list') or HasRefFilter(Args) or Args.Has('n') then
   begin
-    for var Item in Repo.Refs.List('refs/tags/') do
+    for var Item in SelectRefs(Repo, Args, Repo.Refs.List('refs/tags/')) do
     begin
       var Name := ShortRefName(Item.Name);
       var Wanted := Length(Names) = 0;
       for var Pattern in Names do
         Wanted := Wanted or WildMatch(Pattern, Name, False);
-      var Id: TOid;
-      if Args.Has('contains') then
-      begin
-        var Text := Args.Get('contains');
-        if Text = '' then
-          Text := 'HEAD';
-        Wanted := Wanted and Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) and
-            IsAncestor(Repo.Objects, ResolveCommit(Repo, Text), Id);
-      end;
-      if Args.Has('points-at') then
-      begin
-        var Text := Args.Get('points-at');
-        if Text = '' then
-          Text := 'HEAD';
-        var Target := Resolve(Repo, Text);
-        Wanted := Wanted and
-            ((Item.Id = Target) or
-            (Repo.Objects.Peel(Item.Id, TObjectKind.Unknown) = Target));
-      end;
       if not Wanted then
         Continue;
       if not Args.Has('n') then
@@ -1127,7 +1105,7 @@ begin
     end;
   var Args := TArgs.Create(
     Arguments,
-    'n|max-count= # expire= expire-unreachable= all updateref rewrite no-abbrev'
+    'n|max-count= # expire= all'
   );
   var Repo := Context.Repo;
   var Names := Args.All;

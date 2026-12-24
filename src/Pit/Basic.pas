@@ -74,7 +74,7 @@ function RunAdd(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add ignore-errors'
+    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -250,6 +250,15 @@ begin
   Result := 0;
 end;
 
+type
+  { One step of `mv`. A directory is renamed as a whole; the files below it that are in the index
+    then follow as steps of their own, which only change the index. }
+  TMoveStep = record
+    Source, Target: string;
+    IsWhole: Boolean;
+    IsBelow: Boolean;
+  end;
+
 function RunMv(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, 'f|force n|dry-run v|verbose k');
@@ -259,61 +268,143 @@ begin
   if Length(Names) < 2 then
     raise EPit.CreateError('usage: pit mv [-f] <source>... <destination>', 129);
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
-  var Target := RepoPath(Repo, Names[High(Names)]);
+  var LastName := Names[High(Names)];
+  var Target := RepoPath(Repo, LastName);
   var IntoDirectory := IsDirectory(Repo.FullPath(Target));
   if not IntoDirectory and (Length(Names) > 2) then
-    raise EPit.CreateFmt('destination ''%s'' is not a directory', [Names[High(Names)]]);
-  var Sources := TVec<string>.Create;
-  var Targets := TVec<string>.Create;
+    raise EPit.CreateFmt('destination ''%s'' is not a directory', [LastName]);
+
+  // Everything is checked first, so that a refusal leaves nothing half done
+  var Steps := TVec<TMoveStep>.Create;
   for var I := 0 to High(Names) - 1 do
   begin
-    var Source := RepoPath(Repo, Names[I]);
-    var Destination := Target;
+    var Step := Default(TMoveStep);
+    Step.Source := RepoPath(Repo, Names[I]);
+    Step.Target := Target;
     if IntoDirectory then
-      Destination := JoinPath(Target, NameOf(Source));
-    var State := StateOf(Repo.FullPath(Source));
-    var Pair := ', source=' + Source + ', destination=' + Destination;
-    if not State.Exists then
-      raise EPit.Create('bad source' + Pair);
-    if (Destination = Source) or Destination.StartsWith(Source + '/') then
-      raise EPit.Create('can not move directory into itself' + Pair);
-    if State.Kind = TFileKind.fkDirectory then
-    begin
-      if not Index.HasBelow(Source) then
-        raise EPit.Create('source directory is empty' + Pair);
-      if StateOf(Repo.FullPath(Destination)).Exists then
-        raise EPit.Create('destination already exists' + Pair);
-    end
-    else
-    begin
-      if not Index.Contains(Source) then
-        raise EPit.Create('not under version control' + Pair);
-      if Index.IsUnmerged(Source) then
-        raise EPit.Create('conflicted' + Pair);
-      if StateOf(Repo.FullPath(Destination)).Exists and not Args.Has('force') then
-        raise EPit.Create('destination exists' + Pair);
-      if not IsDirectory(ParentOf(Repo.FullPath(Destination))) then
-        raise EPit.Create('destination directory does not exist' + Pair);
-    end;
-    Sources.Add(Source);
-    Targets.Add(Destination);
+      Step.Target := JoinPath(Target, NameOf(Step.Source));
+    Steps.Add(Step);
   end;
+  var Accepted := TVec<TMoveStep>.Create;
+  var Seen := TDictionary<string, Boolean>.Create;
+  try
+    var Position := 0;
+    while Position < Steps.Count do
+    begin
+      var Step := Steps[Position];
+      Inc(Position);
+      if Args.Has('dry-run') then
+        EmitLine('Checking rename of ''' + Step.Source + ''' to ''' + Step.Target + '''');
+      var State := StateOf(Repo.FullPath(Step.Source));
+      var Found := StateOf(Repo.FullPath(Step.Target));
+      var Problem := '';
+      if not State.Exists then
+        Problem := 'bad source'
+      else if (Step.Target = Step.Source) or Step.Target.StartsWith(Step.Source + '/') then
+        Problem := 'can not move directory into itself'
+      else if State.Kind = TFileKind.fkDirectory then
+      begin
+        if Index.Contains(Step.Source) then
+          raise EPit.CreateFmt('Directory %s is in index and no submodule?', [Step.Source]);
+        if not Index.HasBelow(Step.Source) then
+          Problem := 'source directory is empty'
+        else if Found.Exists then
+          Problem := 'destination already exists'
+        else
+        begin
+          Step.IsWhole := True;
+          var Previous := '';
+          for var Entry in Index.Entries do
+            if Entry.Path.StartsWith(Step.Source + '/') and (Entry.Path <> Previous) then
+            begin
+              Previous := Entry.Path;
+              var Below := Default(TMoveStep);
+              Below.Source := Entry.Path;
+              Below.Target := Step.Target + Entry.Path.Substring(Length(Step.Source));
+              Below.IsBelow := True;
+              Steps.Add(Below);
+            end;
+        end;
+      end
+      else if not Index.Contains(Step.Source) then
+        Problem := 'not under version control'
+      else if Index.IsUnmerged(Step.Source) then
+        Problem := 'conflicted'
+      else if Found.Exists and not Args.Has('force') then
+        Problem := 'destination exists'
+      else if Found.Exists and (Found.Kind = TFileKind.fkDirectory) then
+        Problem := 'Cannot overwrite'
+      else if Seen.ContainsKey(Step.Target) then
+        Problem := 'multiple sources for the same target'
+      else if LastName.EndsWith('/') and not IntoDirectory and not Step.IsBelow then
+      begin
+        Problem := 'destination directory does not exist';
+        Step.Target := Step.Target + '/';
+      end
+      else if Found.Exists and Args.Has('verbose') then
+        Note('warning: overwriting ''' + Step.Target + '''');
+      if Problem <> '' then
+      begin
+        if Args.Has('k') then
+          Continue;
+        raise EPit.Create(
+          Problem + ', source=' + Step.Source + ', destination=' + Step.Target
+        );
+      end;
+      Seen.AddOrSetValue(Step.Target, True);
+      Accepted.Add(Step);
+    end;
+  finally
+    Seen.Free;
+  end;
+  for var Whole in Accepted.ToArray do
+    if Whole.IsWhole then
+      for var Step in Accepted.ToArray do
+        if not Step.IsBelow and Step.Source.StartsWith(Whole.Source + '/') then
+          raise EPit.CreateFmt(
+            'cannot move both ''%s'' and its parent directory ''%s''',
+            [Step.Source, Whole.Source]
+          );
+
   Result := 0;
-  for var I := 0 to Sources.Count - 1 do
+  var Failed: TArray<string> := [];
+  for var Step in Accepted.ToArray do
   begin
+    var IsLeft := False;
+    for var Folder in Failed do
+      IsLeft := IsLeft or Step.IsBelow and Step.Source.StartsWith(Folder + '/');
+    if IsLeft then
+      Continue;
     if Args.Has('dry-run') or Args.Has('verbose') then
-      EmitLine('Renaming ' + Sources[I] + ' to ' + Targets[I]);
+      EmitLine('Renaming ' + Step.Source + ' to ' + Step.Target);
     if Args.Has('dry-run') then
       Continue;
-    TFileSystem.Host.Rename(Repo.FullPath(Sources[I]), Repo.FullPath(Targets[I]));
-    for var Entry in Index.Entries do
-      if (Entry.Path = Sources[I]) or Entry.Path.StartsWith(Sources[I] + '/') then
+    if not Step.IsBelow then
+    begin
+      // A link to a directory will do
+      var Parent := ParentOf(Repo.FullPath(Step.Target));
+      if not IsDirectory(Parent) then
       begin
-        var Moved := Entry;
-        Moved.Path := Targets[I] + Entry.Path.Substring(Length(Sources[I]));
-        Index.Remove(Entry.Path);
-        Index.Put(Moved);
+        if Args.Has('k') then
+        begin
+          // The files below a directory that stays have to stay as well
+          Failed := Failed + [Step.Source];
+          Continue;
+        end;
+        var Reason := 'No such file or directory';
+        if FileExists(Parent) then
+          Reason := 'Not a directory';
+        raise EPit.CreateFmt('renaming ''%s'' failed: %s', [Step.Source, Reason]);
       end;
+      TFileSystem.Host.Rename(Repo.FullPath(Step.Source), Repo.FullPath(Step.Target));
+    end;
+    var Moved: TIndexEntry;
+    if not Step.IsWhole and Index.TryGet(Step.Source, Moved) then
+    begin
+      Index.Remove(Step.Source);
+      Moved.Path := Step.Target;
+      Index.Put(Moved);
+    end;
   end;
   if not Args.Has('dry-run') then
     Index.Save;
@@ -390,7 +481,7 @@ begin
     Context.Arguments,
     'm|message= F|file= a|all amend allow-empty allow-empty-message C|reuse-message= author= ' +
         'date= q|quiet n|no-verify e|edit no-edit i|include o|only s|signoff reset-author ' +
-        'dry-run v|verbose no-gpg-sign cleanup= no-status'
+        'dry-run v|verbose no-gpg-sign no-status'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -648,8 +739,10 @@ begin
   Result := 0;
   if Length(Paths) > 0 then
   begin
-    if Args.Has('soft') or Args.Has('hard') then
-      raise EPit.Create('Cannot do hard reset with paths.');
+    var Kinds: TArray<string> := ['soft', 'hard', 'keep'];
+    for var Kind in Kinds do
+      if Args.Has(Kind) then
+        raise EPit.CreateFmt('Cannot do %s reset with paths.', [Kind]);
     var Tree := Repo.HeadTree;
     if Target <> 'HEAD' then
       Tree := ResolveKind(Repo, Target, TObjectKind.Tree);
@@ -696,12 +789,27 @@ begin
     Repo.NeedWorkTree;
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
     var Checkout := TCheckout.Create(Repo, Index);
-    if Args.Has('hard') then
+    if Args.Has('keep') then
+    begin
+      if Index.HasConflicts or (CurrentOperation(Repo) = TOperation.Merging) then
+        raise EPit.Create('Cannot do a keep reset in the middle of a merge.');
+      try
+        Checkout.Move(Repo.HeadTree, NewTree, TCheckoutReason.ByReset);
+      except
+        on E: EPit do
+        begin
+          Note('error: ' + E.Message);
+          raise EPit.Create('Could not reset index file to revision ''' + Target + '''.');
+        end;
+      end;
+      Checkout.ResetIndex(NewTree);
+    end
+    else if Args.Has('hard') then
       Checkout.Force(NewTree)
     else
       Checkout.ResetIndex(NewTree);
     Index.Save;
-    if not Args.Has('hard') and not Args.Has('quiet') then
+    if not Args.Has('hard') and not Args.Has('keep') and not Args.Has('quiet') then
       ShowUnstaged(Checkout.Tree, Index);
   end;
   if not NewId.IsZero then
@@ -770,12 +878,13 @@ end;
 function WithRenames(
   const Repo: TRepo;
   const Changes: TArray<TChange>;
-  const Options: TShowOptions
+  const Options: TShowOptions;
+  const ReadNew: TContentReader = nil
 ): TArray<TChange>;
 begin
   if Options.RenameScore = 0 then
     Exit(Changes);
-  Result := DetectRenames(Repo.Objects, Changes, Options.RenameScore);
+  Result := DetectRenames(Repo.Objects, Changes, Options.RenameScore, True, nil, ReadNew);
 end;
 
 // Splits the free arguments into revisions and paths
@@ -1005,8 +1114,7 @@ begin
   Changes := FilterChanges(Changes, Spec);
   if Args.Has('R') then
     raise EPit.CreateError('-R is not supported', 129);
-  if not Assigned(Reader) then
-    Changes := WithRenames(Repo, Changes, Options);
+  Changes := WithRenames(Repo, Changes, Options, Reader);
   if not Args.Has('quiet') then
     ShowChanges(Repo, Changes, Options, Reader, Combined);
   Result := 0;
@@ -1026,7 +1134,7 @@ const
   LogFlags = ShowFlags + 'n|max-count= skip= # oneline pretty=? format= abbrev-commit ' +
       'no-abbrev-commit reverse merges no-merges first-parent all branches tags date= decorate=? ' +
       'no-decorate topo-order date-order count author= grep= since= until= parents no-walk ' +
-      'left-right follow';
+      'left-right follow not';
 
 function FormatFrom(const Repo: TRepo; const Args: TArgs): TCommitFormat;
 begin
@@ -1051,6 +1159,15 @@ begin
   );
 end;
 
+// Whether options name references to start from
+function HasGroups(const Args: TArgs): Boolean;
+begin
+  Result := False;
+  var Options: TArray<string> := ['all', 'branches', 'tags'];
+  for var Name in Options do
+    Result := Result or Args.Has(Name) or Args.Has('not:' + Name);
+end;
+
 procedure CollectRevisions(
   const Repo: TRepo;
   const Args: TArgs;
@@ -1061,26 +1178,33 @@ begin
   for var Name in Names do
     if not TryAddRevision(Repo, Name, Revisions) then
       raise UnknownRevision(Name);
-  var Groups: TArray<string> := [];
-  if Args.Has('all') then
-    Groups := ['refs/']
-  else
-  begin
-    if Args.Has('branches') then
-      Groups := Groups + ['refs/heads/'];
-    if Args.Has('tags') then
-      Groups := Groups + ['refs/tags/'];
-  end;
-  for var Group in Groups do
-    for var Item in Repo.Refs.List(Group) do
-    begin
-      var Id: TOid;
-      if Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) then
-        Revisions.Shown := Revisions.Shown + [Id];
-    end;
-  if Args.Has('all') and not Repo.HeadCommit.IsZero then
-    Revisions.Shown := Revisions.Shown + [Repo.HeadCommit];
-  if (Length(Revisions.Shown) = 0) and (Length(Groups) = 0) then
+  var AddGroups: TFunc<string, TArray<TOid>> :=
+      function(Before: string): TArray<TOid>
+      begin
+        Result := [];
+        var Groups: TArray<string> := [];
+        if Args.Has(Before + 'all') then
+          Groups := ['refs/']
+        else
+        begin
+          if Args.Has(Before + 'branches') then
+            Groups := Groups + ['refs/heads/'];
+          if Args.Has(Before + 'tags') then
+            Groups := Groups + ['refs/tags/'];
+        end;
+        for var Group in Groups do
+          for var Item in Repo.Refs.List(Group) do
+          begin
+            var Id: TOid;
+            if Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) then
+              Result := Result + [Id];
+          end;
+        if Args.Has(Before + 'all') and not Repo.HeadCommit.IsZero then
+          Result := Result + [Repo.HeadCommit];
+      end;
+  Revisions.Shown := Revisions.Shown + AddGroups('');
+  Revisions.Hidden := Revisions.Hidden + AddGroups('not:');
+  if (Length(Names) = 0) and not HasGroups(Args) then
   begin
     if Repo.HeadCommit.IsZero then
       raise EPit.CreateFmt(
@@ -1282,6 +1406,75 @@ begin
   Result := 0;
 end;
 
+// The lines of `--objects`: tags that were named, then trees and files in the order in which the
+// commits show them first
+function ObjectsOf(
+  const Repo: TRepo;
+  const Names: TArray<string>;
+  const Commits: TArray<TCommit>;
+  const Hidden: TArray<TOid>;
+  const Spec: TPathSpec
+): TArray<string>;
+begin
+  var Lines := TVec<string>.Create;
+  var Seen := THashSet<TOid>.Create;
+  try
+    var AddTree: TProc<TOid, string, Boolean> := nil;
+    AddTree :=
+        procedure(Id: TOid; Path: string; IsShown: Boolean)
+        begin
+          if not Seen.Add(Id) then
+            Exit;
+          if IsShown then
+            Lines.Add(Id.ToHex + ' ' + Path);
+          for var Entry in Repo.Objects.ReadTree(Id) do
+          begin
+            var Below := JoinPath(Path, Entry.Name);
+            if Entry.IsTree then
+            begin
+              if not IsShown or Spec.IsEmpty or Spec.CanMatchBelow(Below) then
+                AddTree(Entry.Id, Below, IsShown);
+            end
+            else if (Entry.Mode <> ModeSubmodule) and
+                (not IsShown or Spec.IsEmpty or Spec.Matches(Below)) and Seen.Add(Entry.Id) and
+                IsShown then
+              Lines.Add(Entry.Id.ToHex + ' ' + Below);
+          end;
+        end;
+    for var Name in Names do
+    begin
+      var Id: TOid;
+      if TryResolve(Repo, Name, Id) and (Repo.Objects.Read(Id).Kind = TObjectKind.Tag) and
+          Seen.Add(Id) then
+        Lines.Add(Id.ToHex + ' ' + Repo.Objects.ReadTag(Id).Name);
+    end;
+    if Length(Hidden) > 0 then
+    begin
+      // What the commits at the border have is known to the reader of the list
+      var Border := THashSet<TOid>.Create;
+      var Reached := Reachable(Repo.Objects, Hidden);
+      try
+        for var Id in Hidden do
+          Border.Add(Id);
+        for var Commit in Commits do
+          for var Parent in Commit.Parents do
+            if Reached.Contains(Parent) then
+              Border.Add(Parent);
+        for var Id in Border.ToArray do
+          AddTree(Repo.Objects.ReadCommit(Id).Tree, '', False);
+      finally
+        Border.Free;
+        Reached.Free;
+      end;
+    end;
+    for var Commit in Commits do
+      AddTree(Commit.Tree, '', True);
+    Result := Lines.ToArray;
+  finally
+    Seen.Free;
+  end;
+end;
+
 function RunRevList(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, LogFlags + ' objects');
@@ -1289,7 +1482,7 @@ begin
   var Names: TArray<string>;
   var Paths: TArray<string>;
   SplitArguments(Repo, Args, Names, Paths);
-  if (Length(Names) = 0) and not Args.Has('all') then
+  if (Length(Names) = 0) and not HasGroups(Args) then
     raise EPit.CreateError('usage: pit rev-list [<options>] <commit>... [--] [<path>...]', 129);
   var Revisions := Default(TRevisionSet);
   CollectRevisions(Repo, Args, Names, Revisions);
@@ -1300,9 +1493,12 @@ begin
     WalkOptions(Repo, Args, TPathSpec.Create(Repo, Paths))
   );
   Result := 0;
+  var Objects: TArray<string> := [];
+  if Args.Has('objects') then
+    Objects := ObjectsOf(Repo, Names, Found, Revisions.Hidden, TPathSpec.Create(Repo, Paths));
   if Args.Has('count') then
   begin
-    EmitLine(Length(Found).ToString);
+    EmitLine((Length(Found) + Length(Objects)).ToString);
     Exit;
   end;
   for var Commit in Found do
@@ -1315,6 +1511,8 @@ begin
         Line := Line + ' ' + Parent.ToHex;
     EmitLine(Line);
   end;
+  for var Line in Objects do
+    EmitLine(Line);
 end;
 
 function RunShow(const Context: TContext): Integer;

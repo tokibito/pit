@@ -18,6 +18,7 @@ type
   TStatus = class(TRefObject)
   private
     FRepo: TRepo;
+    procedure ShowChanges(const Changes: TArray<TChange>);
     procedure Header(ForCommit: Boolean);
     procedure TrackingLines(const Branch: string);
     procedure OperationLines;
@@ -123,7 +124,17 @@ begin
     Staged := Kept.ToArray;
   end;
   var Tree := TWorkTree.Create(ARepo);
-  Unstaged := Tree.Changes(Index, Spec, True);
+  Unstaged := DetectRenames(
+    ARepo.Objects,
+    Tree.Changes(Index, Spec, True),
+    DefaultRenameScore,
+    True,
+    nil,
+    function(const Change: TChange): TBytes
+    begin
+      Result := Tree.ReadContents(Change.Path, StateOf(ARepo.FullPath(Change.Path)));
+    end
+  );
   for var Path in Index.UnmergedPaths do
     if (Spec = nil) or Spec.Matches(Path) then
       Unmerged := Unmerged + [Path];
@@ -381,6 +392,18 @@ begin
   Result := Result.PadRight(12);
 end;
 
+procedure TStatus.ShowChanges(const Changes: TArray<TChange>);
+begin
+  for var Change in Changes do
+    if Change.Status = 'R' then
+      EmitLine(
+        #9 + LongMark(Change) + QuotePath(RelativeTo(FRepo.Prefix, Change.OldPath)) + ' -> ' +
+            QuotePath(RelativeTo(FRepo.Prefix, Change.Path))
+      )
+    else
+      ShowPath(LongMark(Change), Change.Path);
+end;
+
 procedure TStatus.ShowLong(ForCommit: Boolean);
 begin
   Header(ForCommit);
@@ -394,14 +417,7 @@ begin
     EmitLine('Changes to be committed:');
     if IsPlain then
       EmitLine(UnstageHint);
-    for var Change in Staged do
-      if Change.Status = 'R' then
-        EmitLine(
-          #9 + LongMark(Change) + QuotePath(RelativeTo(FRepo.Prefix, Change.OldPath)) + ' -> ' +
-              QuotePath(RelativeTo(FRepo.Prefix, Change.Path))
-        )
-      else
-        ShowPath(LongMark(Change), Change.Path);
+    ShowChanges(Staged);
     EmitLine('');
   end;
   if Length(Unmerged) > 0 then
@@ -454,8 +470,7 @@ begin
     else
       EmitLine('  (use "git add <file>..." to update what will be committed)');
     EmitLine('  (use "git restore <file>..." to discard changes in working directory)');
-    for var Change in Unstaged do
-      ShowPath(LongMark(Change), Change.Path);
+    ShowChanges(Unstaged);
     EmitLine('');
   end;
   if Length(Untracked) > 0 then
@@ -546,6 +561,8 @@ begin
         Codes[Change.Path] := Old[1] + Change.Status
       else
         Codes.Add(Change.Path, ' ' + Change.Status);
+      if Change.Status = 'R' then
+        OldNames.AddOrSetValue(Change.Path, Change.OldPath);
     end;
     for var Path in Unmerged do
       Codes.AddOrSetValue(Path, ConflictCode(Index, Path));

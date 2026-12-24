@@ -16,7 +16,7 @@ type
   TIgnoreTest = reference to function(const Path: string; IsDirectory: Boolean): Boolean;
 
   // The words of the messages
-  TCheckoutReason = (ByCheckout, ByMerge);
+  TCheckoutReason = (ByCheckout, ByMerge, ByReset);
 
   TCheckout = class(TRefObject)
   private
@@ -163,6 +163,13 @@ end;
 
 procedure TCheckout.Move(const OldTree, NewTree: TOid; Reason: TCheckoutReason);
 begin
+  // A reset stops at the first problem
+  var Refuse: TProc<string> :=
+      procedure(Text: string)
+      begin
+        if Reason = TCheckoutReason.ByReset then
+          raise EPit.CreateError(Text);
+      end;
   if FIndex.HasConflicts then
     raise EPit.CreateError('you need to resolve your current index first');
   var Removed := TVec<string>.Create;
@@ -176,13 +183,21 @@ begin
     if IsNew then
       // The index is there already
       Continue;
+    if (InIndex or (Change.Status = 'M')) and
+        ((Entry.Id <> Change.OldId) or (Entry.Mode <> Change.OldMode)) then
+      Refuse('Entry ''' + Change.Path + ''' would be overwritten by merge. Cannot merge.')
+    else if InIndex and not IsClean(Change.Path) then
+      Refuse('Entry ''' + Change.Path + ''' not uptodate. Cannot merge.');
     if Change.Status = 'D' then
     begin
       if not InIndex then
       begin
         if StateOf(FRepo.FullPath(Change.Path)).Exists and
             not Ignore.IsIgnored(Change.Path, False) then
+        begin
+          Refuse('Untracked working tree file ''' + Change.Path + ''' would be removed by merge.');
           FLost.Add(Change.Path);
+        end;
         Continue;
       end;
       if (Entry.Id <> Change.OldId) or (Entry.Mode <> Change.OldMode) or
@@ -195,7 +210,13 @@ begin
     if not InIndex then
     begin
       if Change.Status = 'A' then
-        CheckAbsent(Change.Path, Ignore.IsIgnored)
+      begin
+        CheckAbsent(Change.Path, Ignore.IsIgnored);
+        if FUntracked.Count > 0 then
+          Refuse(
+            'Untracked working tree file ''' + Change.Path + ''' would be overwritten by merge.'
+          );
+      end
       else
         FDirty.Add(Change.Path);
     end

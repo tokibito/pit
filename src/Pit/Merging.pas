@@ -174,6 +174,7 @@ type
     Squash: Boolean;
     NoCommit: Boolean;
     Quiet: Boolean;
+    NoStat: Boolean;
     AllowUnrelated: Boolean;
     Favor: TFavor;
   end;
@@ -248,7 +249,7 @@ begin
         EmitLine('Fast-forward');
       Repo.Refs.Update('HEAD', Id, Settings.Action + ': Fast-forward');
     end;
-    if not Settings.Quiet then
+    if not Settings.Quiet and not Settings.NoStat then
       ShowMerged(Repo, OldTree, NewTree);
     Exit(0);
   end;
@@ -337,7 +338,8 @@ begin
   if not Settings.Quiet then
   begin
     EmitLine('Merge made by the ''ort'' strategy.');
-    ShowMerged(Repo, OldTree, Merged.Tree);
+    if not Settings.NoStat then
+      ShowMerged(Repo, OldTree, Merged.Tree);
   end;
   Result := 0;
 end;
@@ -407,7 +409,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'm|message= F|file= no-ff ff-only ff squash commit no-commit abort continue quit q|quiet ' +
-        'no-edit edit e X|strategy-option= s|strategy= allow-unrelated-histories stat n no-stat'
+        'no-edit X|strategy-option= s|strategy= allow-unrelated-histories stat n no-stat'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -455,6 +457,7 @@ begin
   Settings.Squash := Args.Has('squash');
   Settings.NoCommit := Args.Has('no-commit');
   Settings.Quiet := Args.Has('quiet');
+  Settings.NoStat := Args.Has('no-stat') or Args.Has('n');
   Settings.AllowUnrelated := Args.Has('allow-unrelated-histories');
   Settings.Favor := FavorOf(Args);
   if Args.Has('message') then
@@ -732,7 +735,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'n|no-commit x m|mainline= abort continue skip quit allow-empty keep-redundant-commits ' +
-        'X|strategy-option= no-edit e|edit s|signoff ff strategy='
+        'X|strategy-option= no-edit ff strategy='
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;

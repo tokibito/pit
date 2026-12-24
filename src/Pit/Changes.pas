@@ -54,6 +54,8 @@ procedure SortChanges(var Changes: TArray<TChange>);
 
 type
   // Whether it matters where a deleted file went
+  // Gives the new contents of a change that is not in the object database
+  TContentReader = reference to function(const Change: TChange): TBytes;
   TSourceFilter = reference to function(const Path: string): Boolean;
 
 // Joins deleted and added files that are alike to renames. Empty files count only when
@@ -64,7 +66,8 @@ function DetectRenames(
   const Changes: TArray<TChange>;
   MinScore: Integer = DefaultRenameScore;
   RenameEmpty: Boolean = True;
-  const Relevant: TSourceFilter = nil
+  const Relevant: TSourceFilter = nil;
+  const ReadNew: TContentReader = nil
 ): TArray<TChange>;
 
 // How much of the contents is the same, from 0 to MaxSimilarity
@@ -440,7 +443,8 @@ function DetectRenames(
   const Changes: TArray<TChange>;
   MinScore: Integer;
   RenameEmpty: Boolean;
-  const Relevant: TSourceFilter
+  const Relevant: TSourceFilter;
+  const ReadNew: TContentReader
 ): TArray<TChange>;
 begin
   var Sources := TVec<Integer>.Create;
@@ -539,7 +543,10 @@ begin
           function(Source, Target: Integer): Integer
           begin
             var A := ChunksOf(Changes[Source].OldId);
-            var B := ChunksOf(Changes[Target].NewId);
+            var B: TChunks;
+            if Assigned(ReadNew) and not Cache.TryGetValue(Changes[Target].NewId, B) then
+              Cache.Add(Changes[Target].NewId, MakeChunks(ReadNew(Changes[Target])));
+            B := ChunksOf(Changes[Target].NewId);
             // The sizes alone may say that there is too little in common
             if Int64(Min(A.Size, B.Size)) * MaxSimilarity < Int64(Max(A.Size, B.Size)) * Limit then
               Exit(0);

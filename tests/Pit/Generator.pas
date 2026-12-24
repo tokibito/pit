@@ -16,6 +16,8 @@ type
     Packs: Boolean;
     // Rarer forms of the commands
     More: Boolean;
+    // Further options and commands that only print
+    Wider: Boolean;
     // Texts with many equal lines, where several differences are equally good
     Ambiguous: Boolean;
   end;
@@ -54,6 +56,7 @@ type
     procedure CommitAll;
     procedure Step;
     procedure ExtraStep;
+    procedure WiderStep;
     function SomeFolder: string;
     procedure MergeStep;
     procedure PackStep;
@@ -255,6 +258,11 @@ end;
 
 procedure TGenerator.Step;
 begin
+  if FOptions.Wider and Chance(40) then
+  begin
+    WiderStep;
+    Exit;
+  end;
   if FOptions.More and Chance(30) then
   begin
     ExtraStep;
@@ -395,6 +403,63 @@ begin
     end;
     FPair.Compare;
     Finish;
+  end;
+end;
+
+procedure TGenerator.WiderStep;
+begin
+  FPair.CompareOutput := True;
+  try
+    case FRandom.Next(40) of
+      0: FPair.Run(['mv', '-k', '-v', SomeTracked, SomeFile, SomeFolder]);
+      1: FPair.Run(['mv', '-f', '-v', SomeTracked, SomeFile]);
+      2: FPair.Run(['mv', '-n', SomeFolder, SomeFolder]);
+      3: FPair.Run(['mv', '-k', SomeTracked, NewPath]);
+      4: FPair.Run(['rm', '-n', '-r', '--', SomeFolder]);
+      5: FPair.Run(['rm', '-r', '--cached', '--', SomeFolder]);
+      6: FPair.Run(['rm', '--ignore-unmatch', '--', SomeFile, SomeTracked]);
+      7: FPair.Run(['add', '-n', '--', SomeFolder]);
+      8: FPair.Run(['add', '-v', '--', SomeFolder]);
+      9: FPair.Run(['add', '-f', '--', SomeFile]);
+      10: FPair.Run(['add', '-A', '-n']);
+      11:
+      begin
+        // Where only the time of a file has changed git refuses until the index is refreshed
+        FPair.Do_('status');
+        FPair.Run(['reset', '--keep', SomeCommit]);
+      end;
+      12: FPair.Run(['restore', '-S', '-W', '--', SomeFolder]);
+      13: FPair.Run(['checkout', SomeCommit, '--', SomeFolder]);
+      14: FPair.Run(['checkout', '--no-overlay', SomeCommit, '--', SomeFolder]);
+      15: FPair.Run(['checkout', '--detach']);
+      16: FPair.Run(['diff', '--stat']);
+      17: FPair.Run(['diff', '--cached', '--stat', '--summary']);
+      18: FPair.Run(['diff', '--numstat', SomeCommit]);
+      19: FPair.Run(['diff', '--raw', SomeCommit, SomeCommit]);
+      20: FPair.Run(['diff', '--name-status', '-M', '--cached', SomeCommit]);
+      21: FPair.Run(['diff', '--name-only', SomeCommit + '...' + SomeCommit]);
+      22: FPair.Run(['show', '--stat', '--format=%H %an %s', SomeCommit]);
+      23: FPair.Run(['log', '--name-status', '--format=%h', '-n', '6', SomeCommit]);
+      24: FPair.Run(['log', '--first-parent', '--format=%h %s', SomeCommit]);
+      25: FPair.Run(['log', '--reverse', '--format=%h', '--no-merges', SomeCommit]);
+      26: FPair.Run(['log', '--merges', '--format=%h %P', '--all']);
+      27: FPair.Run(['rev-list', '--count', SomeCommit, '--not', SomeBranch]);
+      28: FPair.Run(['rev-list', '--objects', SomeCommit]);
+      29: FPair.Run(['rev-parse', SomeCommit + '^{tree}', SomeBranch + '~1']);
+      30: FPair.Run(['branch', '--contains', SomeCommit]);
+      31: FPair.Run(['branch', '--merged', SomeCommit]);
+      32: FPair.Run(['branch', '--no-merged', SomeCommit]);
+      33: FPair.Run(['tag', '-n', '--contains', SomeCommit]);
+      34: FPair.Run(['ls-files', '-s', '-u', '--', SomeFolder]);
+      35: FPair.Run(['ls-files', '-o', '-m', '-d', '--exclude-standard']);
+      36: FPair.Run(['show-ref']);
+      37: FPair.Run(['reflog', 'show', SomeBranch]);
+      38: FPair.Run(['status', '-sb', '--', SomeFolder]);
+    else
+      FPair.Run(['for-each-ref', '--format=%(refname) %(objecttype) %(objectname:short)']);
+    end;
+  finally
+    FPair.CompareOutput := False;
   end;
 end;
 

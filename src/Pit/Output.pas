@@ -20,6 +20,8 @@ type
   // The arguments of a command in the style of git. Options lists them separated by spaces:
   // `a|all` takes no value, `m|message=` takes one, `abbrev=?` takes one only after `=`, and
   // `contains=*` takes the next argument unless it is the last one.
+  // `not` turns the meaning of the revisions after it around: `x` becomes `^x`, and `--all`
+  // becomes the option `not:all`.
   // `#` allows a number as an option (`-3`), given as the option `#`.
   TArgs = class(TRefObject)
   private
@@ -27,6 +29,8 @@ type
     FFree: TArray<string>;
     FAfterDashes: TArray<string>;
     FHasDashes: Boolean;
+    // After an odd number of `--not`
+    FNegated: Boolean;
   public
     constructor Create(const Arguments: TArray<string>; const Options: string);
     destructor Destroy; override;
@@ -138,6 +142,8 @@ begin
         procedure(Name, Text: string)
         begin
           var Key := Names[Name];
+          if FNegated and ((Key = 'all') or (Key = 'branches') or (Key = 'tags')) then
+            Key := 'not:' + Key;
           var Old: TArray<string>;
           if not FValues.TryGetValue(Key, Old) then
             Old := [];
@@ -157,12 +163,27 @@ begin
       end;
       if (Text = '-') or not Text.StartsWith('-') then
       begin
-        FFree := FFree + [Text];
+        if not FNegated then
+          FFree := FFree + [Text]
+        else if Text.StartsWith('^') then
+          FFree := FFree + [Text.Substring(1)]
+        else if Text.Contains('..') and not Text.Contains('...') then
+        begin
+          var Ends := Text.Split(['..']);
+          FFree := FFree + [Ends[0], '^' + Ends[1]];
+        end
+        else
+          FFree := FFree + ['^' + Text];
         Continue;
       end;
       if IsDigits(Text.Substring(1)) and Kinds.ContainsKey('#') then
       begin
         Store('#', Text.Substring(1));
+        Continue;
+      end;
+      if (Text = '--not') and Kinds.ContainsKey('not') then
+      begin
+        FNegated := not FNegated;
         Continue;
       end;
       if Text.StartsWith('--') then

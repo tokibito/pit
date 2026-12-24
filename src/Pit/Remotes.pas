@@ -648,8 +648,8 @@ function RunClone(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'q|quiet bare n|no-checkout b|branch= o|origin= no-local l|local no-tags tags v|verbose ' +
-        'depth= single-branch no-single-branch mirror progress c|config='
+    'q|quiet bare n|no-checkout b|branch= o|origin= no-local l|local tags v|verbose ' +
+        'depth= no-single-branch mirror progress c|config='
   );
   if Args.Has('depth') or Args.Has('mirror') then
     raise EPit.CreateError('--depth and --mirror are not supported', 129);
@@ -843,7 +843,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'f|force d|delete u|set-upstream all branches tags n|dry-run q|quiet v|verbose ' +
-        'force-with-lease=? follow-tags porcelain progress'
+        'force-with-lease=? progress'
   );
   var Repo := Context.Repo;
   var Names := Args.All;
@@ -1120,7 +1120,7 @@ begin
     Verb := Arguments[0];
     Arguments := Copy(Arguments, 1, Length(Arguments));
   end;
-  var Args := TArgs.Create(Arguments, 'v|verbose f push all');
+  var Args := TArgs.Create(Arguments, 'v|verbose push all');
   var Names := Args.All;
   var Need: TProc<Integer> :=
       procedure(Count: Integer)
