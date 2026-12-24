@@ -350,7 +350,7 @@ begin
     else
       WriteLog('HEAD', OldId, NewId, Message);
   end
-  else if (OldId <> NewId) or (Name = 'HEAD') then
+  else if OldId <> NewId then
     WriteLog(Final, OldId, NewId, Message);
 end;
 

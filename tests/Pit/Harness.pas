@@ -90,6 +90,10 @@ type
     // Compares index, references, HEAD, files and logs
     procedure Compare;
     procedure Fsck;
+    // Checks the output of `pit diff`. Several shortest differences can be equally good, so it is
+    // not compared with the one of git as text: git must be able to apply it to the index, with
+    // the files as the result, and the numbers of lines must be the same.
+    procedure CheckPatch;
     function Has(const Name: string): Boolean;
     property Sandbox: TSandbox read FSandbox;
     // What was done, as a shell script
@@ -191,10 +195,11 @@ begin
   Command.EnvClear;
   Command.Env('PATH', GetEnvironmentVariable('PATH'));
   for var Item in FEnvironment do
-    Command.Env(
-      Item.Substring(0, Item.IndexOf('=')),
-      Item.Substring(Item.IndexOf('=') + 1)
-    );
+    if not Item.EndsWith('=') then
+      Command.Env(
+        Item.Substring(0, Item.IndexOf('=')),
+        Item.Substring(Item.IndexOf('=') + 1)
+      );
   var Output := Command.Input(Input).Output(False);
   Result := Default(TRunResult);
   Result.Code := Integer(Output.Status.Code);
@@ -352,6 +357,29 @@ end;
 procedure TPair.Write(const Name, Contents: string);
 begin
   WriteBytes(Name, TEncoding.UTF8.GetBytes(Contents));
+end;
+
+procedure TPair.CheckPatch;
+begin
+  var Left := FSandbox.Git(GitSide, ['diff', '--numstat']);
+  var Right := FSandbox.Pit(PitSide, ['diff', '--numstat']);
+  if Left.Output <> Right.Output then
+    Fail('sizes of `git diff` differ' + Difference(Left.Output, Right.Output));
+  var Patch := FSandbox.Pit(PitSide, ['diff']).Output;
+  if Patch = '' then
+    Exit;
+  FSandbox.WriteBytes('index', TFile.ReadAllBytes(FSandbox.PathOf(PitSide + '/.git/index')));
+  FSandbox.SetVariable('GIT_INDEX_FILE', FSandbox.PathOf('index'));
+  try
+    var Applied := FSandbox.Git(PitSide, ['apply', '--cached', '--whitespace=nowarn', '-'], Patch);
+    if Applied.Code <> 0 then
+      Fail('git cannot apply the output of `pit diff`: ' + Applied.Error + #10 + Patch);
+    var Rest := FSandbox.Git(PitSide, ['diff', '--stat']);
+    if Rest.Output <> '' then
+      Fail('the output of `pit diff` is not complete'#10 + Rest.Output + #10 + Patch);
+  finally
+    FSandbox.SetVariable('GIT_INDEX_FILE', '');
+  end;
 end;
 
 function TPair.Has(const Name: string): Boolean;

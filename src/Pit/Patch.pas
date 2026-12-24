@@ -206,6 +206,8 @@ end;
 
 function RenameText(const OldPath, NewPath: string): string;
 begin
+  if (QuotePath(OldPath) <> OldPath) or (QuotePath(NewPath) <> NewPath) then
+    Exit(QuotePath(OldPath) + ' => ' + QuotePath(NewPath));
   // The directories that are the same at the start and at the end
   var Head := 0;
   for var I := 1 to Min(Length(OldPath), Length(NewPath)) do

@@ -1,0 +1,400 @@
+unit Pit.Generator;
+
+// Makes random operations from a seed and runs them with git and pit.
+
+interface
+
+uses
+  Pit.Harness;
+
+type
+  TFuzzOptions = record
+    Seed: Int64;
+    Steps: Integer;
+    // Groups of operations, see TGenerator
+    Merges: Boolean;
+    Packs: Boolean;
+    // Texts with many equal lines, where several differences are equally good
+    Ambiguous: Boolean;
+  end;
+
+// Raises EMismatch with the history when the programs do not agree
+procedure RunFuzz(const Options: TFuzzOptions);
+
+implementation
+
+uses
+  Puy.Random,
+  System.Generics.Collections,
+  System.SysUtils;
+
+type
+  TGenerator = class(TRefObject)
+  private
+    FRandom: TRandom;
+    FPair: TPair;
+    FOptions: TFuzzOptions;
+    FBranches: Integer;
+    FTags: Integer;
+    FWords: Integer;
+    function Pick(const Items: TArray<string>): string;
+    function Chance(Percent: Integer): Boolean;
+    function RandomLine: string;
+    function RandomText: string;
+    function Edited(const Text: string): string;
+    function NewPath: string;
+    // A file of the work tree, or a new name when there is none
+    function SomeFile: string;
+    function SomeTracked: string;
+    function SomeBranch: string;
+    function SomeCommit: string;
+    procedure ChangeFiles;
+    procedure CommitAll;
+    procedure Step;
+    procedure MergeStep;
+    procedure Finish;
+  end;
+
+const
+  Folders: array[0..6] of string = ('', '', '', 'src/', 'src/deep/', 'doc/', 'a b/');
+  Names: array[0..11] of string = (
+    'a',
+    'b',
+    'c',
+    'main.c',
+    'README',
+    'a.txt',
+    'a-b',
+    'x.o',
+    'é.txt',
+    'q"',
+    'src',
+    'doc'
+  );
+
+function TGenerator.Pick(const Items: TArray<string>): string;
+begin
+  Result := Items[FRandom.Next(Length(Items))];
+end;
+
+function TGenerator.Chance(Percent: Integer): Boolean;
+begin
+  Result := FRandom.Next(100) < Percent;
+end;
+
+function TGenerator.RandomLine: string;
+begin
+  if FOptions.Ambiguous then
+    Exit(Pick(['', '{', '}', '  x;', '  y;', '    if (x) {', '    }', 'end', 'int f()']));
+  Inc(FWords);
+  Result := Pick(['red', 'green', 'blue', 'black', 'white']) + ' ' + FWords.ToString;
+  if Chance(10) then
+    Result := '';
+  if Chance(10) then
+    Result := '  ' + Result;
+end;
+
+function TGenerator.RandomText: string;
+begin
+  Result := '';
+  var Count := FRandom.Next(1, 12);
+  if Chance(15) then
+    Count := FRandom.Next(20, 60);
+  for var I := 1 to Count do
+    Result := Result + RandomLine + #10;
+  if Chance(8) then
+    Result := Result + 'no line break';
+end;
+
+// Replaces Count items at the index. Delete and Insert are not used: FRICTION.md F-17
+function Splice(
+  const Items: TArray<string>;
+  At, Count: Integer;
+  const New: TArray<string>
+): TArray<string>;
+begin
+  Result := Copy(Items, 0, At) + New + Copy(Items, At + Count, Length(Items));
+end;
+
+function TGenerator.Edited(const Text: string): string;
+begin
+  var Lines := Text.Split([#10]);
+  for var I := 1 to FRandom.Next(1, 4) do
+  begin
+    var At := FRandom.Next(Length(Lines) + 1);
+    case FRandom.Next(4) of
+      0: Lines := Splice(Lines, At, 0, [RandomLine]);
+      1:
+        if At < Length(Lines) then
+          Lines := Splice(Lines, At, FRandom.Next(1, 3), []);
+      2:
+        if At < Length(Lines) then
+          Lines[At] := RandomLine;
+    else
+      // The same lines once more
+      Lines := Copy(Lines, 0, At) + Copy(Lines, FRandom.Next(Length(Lines) + 1), 2) +
+          Copy(Lines, At, Length(Lines));
+    end;
+  end;
+  Result := string.Join(#10, Lines);
+end;
+
+function TGenerator.NewPath: string;
+begin
+  Result := Folders[FRandom.Next(Length(Folders))] + Names[FRandom.Next(Length(Names))];
+end;
+
+function Lines(const Text: string): TArray<string>;
+begin
+  Result := [];
+  for var Line in Text.Split([#0]) do
+    if Line <> '' then
+      Result := Result + [Line];
+end;
+
+function TGenerator.SomeFile: string;
+begin
+  var Found := Lines(
+    FPair.Sandbox.Git('g', ['ls-files', '-z', '--cached', '--others']).Output
+  );
+  if Length(Found) = 0 then
+    Exit(NewPath);
+  Result := Pick(Found);
+end;
+
+function TGenerator.SomeTracked: string;
+begin
+  var Found := Lines(FPair.Sandbox.Git('g', ['ls-files', '-z']).Output);
+  if Length(Found) = 0 then
+    Exit(NewPath);
+  Result := Pick(Found);
+end;
+
+function TGenerator.SomeBranch: string;
+begin
+  var Found := FPair.Sandbox.Git(
+    'g',
+    ['for-each-ref', '--format=%(refname:short)', 'refs/heads']
+  ).Output.Trim.Split([#10]);
+  Result := Pick(Found);
+  if Result = '' then
+    Result := 'main';
+end;
+
+function TGenerator.SomeCommit: string;
+begin
+  case FRandom.Next(5) of
+    0: Result := 'HEAD';
+    1: Result := 'HEAD~' + FRandom.Next(1, 4).ToString;
+    2: Result := SomeBranch;
+    3: Result := SomeBranch + '~1';
+  else
+    Result := 'HEAD^{commit}';
+  end;
+end;
+
+procedure TGenerator.ChangeFiles;
+begin
+  for var I := 1 to FRandom.Next(1, 5) do
+    case FRandom.Next(12) of
+      0..2:
+      begin
+        var Path := NewPath;
+        // A name can be in the way as a file or as a directory
+        var Slash := Path.IndexOf('/');
+        if DirectoryExists(FPair.Sandbox.PathOf('g/' + Path)) or
+            (Slash > 0) and
+            FileExists(FPair.Sandbox.PathOf('g/' + Path.Substring(0, Slash)), False) then
+          Continue;
+        if Path.StartsWith('src/deep/') and
+            FileExists(FPair.Sandbox.PathOf('g/src/deep'), False) then
+          Continue;
+        FPair.Remove(Path);
+        FPair.Write(Path, RandomText);
+      end;
+      3..7:
+      begin
+        var Path := SomeFile;
+        if FileExists(FPair.Sandbox.PathOf('g/' + Path)) and
+            (FPair.Sandbox.Tool('test', 'g', ['-L', Path]).Code <> 0) then
+          FPair.Write(Path, Edited(FPair.Sandbox.ReadFile('g/' + Path)));
+      end;
+      8: FPair.Remove(SomeFile);
+      9:
+      begin
+        var Path := SomeFile;
+        if FileExists(FPair.Sandbox.PathOf('g/' + Path)) then
+          FPair.SetMode(Path, Pick(['755', '644']));
+      end;
+      10:
+        if Chance(30) then
+        begin
+          var Path := SomeFile;
+          if FPair.Has(Path) then
+          begin
+            FPair.Remove(Path);
+            FPair.Link(Pick(['a', 'nowhere', '../x y']), Path);
+          end;
+        end;
+    else
+      if Chance(20) then
+        FPair.Write('.gitignore', Pick(['*.o'#10, 'doc/'#10'!doc/a'#10, '/a'#10'*.txt'#10]));
+    end;
+end;
+
+procedure TGenerator.CommitAll;
+begin
+  FPair.Do_('add -A');
+  FPair.Run(['commit', '-q', '-m', 'commit ' + FRandom.Next(1000).ToString]);
+end;
+
+procedure TGenerator.Step;
+begin
+  if FOptions.Merges and Chance(35) then
+  begin
+    MergeStep;
+    Exit;
+  end;
+  case FRandom.Next(26) of
+    0..3: CommitAll;
+    4: FPair.Do_('add -A');
+    5: FPair.Run(['add', '--', SomeFile]);
+    6: FPair.Run(['commit', '-a', '-m', 'all of it']);
+    7: FPair.Run(['commit', '-m', 'what is staged']);
+    8: FPair.Run(['commit', '--amend', '-m', 'amended ' + FRandom.Next(100).ToString]);
+    9: FPair.Run(['rm', '-q', '--', SomeTracked]);
+    10: FPair.Run(['rm', '-f', '--cached', '--', SomeTracked]);
+    11: FPair.Run(['mv', SomeTracked, NewPath]);
+    12: FPair.Run(['restore', '--', SomeTracked]);
+    13: FPair.Run(['restore', '--staged', '--', SomeTracked]);
+    14: FPair.Run(['restore', '--source', SomeCommit, '--staged', '--worktree', '.']);
+    15:
+    begin
+      Inc(FBranches);
+      FPair.Run(['switch', '-c', 'b' + FBranches.ToString]);
+    end;
+    16, 17: FPair.Run(['switch', SomeBranch]);
+    18: FPair.Run(['switch', '--detach', SomeCommit]);
+    19: FPair.Run(['switch', '-f', SomeBranch]);
+    20:
+      if Chance(50) then
+        FPair.Run(['branch', '-d', SomeBranch])
+      else
+      begin
+        Inc(FBranches);
+        FPair.Run(['branch', 'b' + FBranches.ToString, SomeCommit]);
+      end;
+    21: FPair.Run(['reset', '-q', Pick(['--soft', '--mixed', '--hard']), SomeCommit]);
+    22:
+    begin
+      Inc(FTags);
+      if Chance(50) then
+        FPair.Run(['tag', 't' + FTags.ToString])
+      else
+        FPair.Run(['tag', '-m', 'message', 't' + FTags.ToString, SomeCommit]);
+    end;
+    23: FPair.Run(['checkout', SomeCommit, '--', SomeTracked]);
+    24: FPair.Run(['branch', '-m', SomeBranch, 'n' + FRandom.Next(5).ToString]);
+  else
+    FPair.Run(['checkout', SomeBranch]);
+  end;
+end;
+
+procedure TGenerator.MergeStep;
+begin
+  // Mostly from a clean state; else both have to refuse
+  if Chance(85) then
+    CommitAll;
+  case FRandom.Next(10) of
+    0..3:
+      if Chance(25) then
+        FPair.Run(['merge', '--no-ff', '--no-edit', SomeBranch])
+      else
+        FPair.Run(['merge', '--no-edit', SomeBranch]);
+    4: FPair.Run(['merge', '--no-edit', '-X', Pick(['ours', 'theirs']), SomeBranch]);
+    5, 6: FPair.Run(['cherry-pick', SomeCommit]);
+    7: FPair.Run(['revert', '--no-edit', SomeCommit]);
+  else
+    FPair.Run(['rebase', SomeBranch]);
+  end;
+  FPair.Compare;
+  Finish;
+end;
+
+// Resolves or aborts what the last command has left
+procedure TGenerator.Finish;
+begin
+  for var Round := 1 to 20 do
+  begin
+    var Operation := '';
+    var Folder := FPair.Sandbox.PathOf('g/.git/');
+    if DirectoryExists(Folder + 'rebase-merge') then
+      Operation := 'rebase'
+    else if FileExists(Folder + 'MERGE_HEAD') then
+      Operation := 'merge'
+    else if FileExists(Folder + 'CHERRY_PICK_HEAD') then
+      Operation := 'cherry-pick'
+    else if FileExists(Folder + 'REVERT_HEAD') then
+      Operation := 'revert'
+    else
+      Exit;
+    if Chance(30) then
+      FPair.Do_('status');
+    case FRandom.Next(5) of
+      0: FPair.Run([Operation, '--abort']);
+      1:
+        if Operation <> 'merge' then
+          FPair.Run([Operation, '--skip'])
+        else
+          FPair.Do_('reset -q --hard');
+    else
+      if Chance(30) then
+        ChangeFiles;
+      FPair.Do_('add -A');
+      if (Operation = 'merge') and Chance(50) then
+        FPair.Do_('commit -q --no-edit')
+      else
+        FPair.Run([Operation, '--continue']);
+      FPair.Compare;
+      // It may have become empty
+      if (Operation = 'cherry-pick') and FileExists(Folder + 'CHERRY_PICK_HEAD') or
+          (Operation = 'revert') and FileExists(Folder + 'REVERT_HEAD') then
+        FPair.Run([Operation, '--skip']);
+    end;
+    FPair.Compare;
+  end;
+end;
+
+procedure RunFuzz(const Options: TFuzzOptions);
+begin
+  var Generator := TGenerator.Create;
+  Generator.FOptions := Options;
+  Generator.FRandom := TRandom.Create(Options.Seed);
+  Generator.FPair := TPair.Create;
+  var Pair := Generator.FPair;
+  try
+    for var I := 1 to Options.Steps do
+    begin
+      if Generator.Chance(70) then
+        Generator.ChangeFiles;
+      Generator.Step;
+      Pair.Compare;
+      // What the commands print
+      if I mod 5 = 0 then
+      begin
+        Pair.CompareOutput := True;
+        Pair.Do_('status');
+        Pair.Do_('log --oneline --stat -n 3');
+        Pair.Do_('diff --cached -M --stat --summary');
+        Pair.CompareOutput := False;
+        Pair.CheckPatch;
+      end;
+    end;
+    Pair.Fsck;
+  except
+    on E: EMismatch do
+      raise EMismatch.Create('seed ' + Options.Seed.ToString + ': ' + E.Message);
+  end;
+end;
+
+end.

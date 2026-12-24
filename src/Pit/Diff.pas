@@ -517,37 +517,29 @@ begin
   Result := -1;
 end;
 
-// How badly the text is cut before the line At: lower is better. A cut is good before a line
-// with little indentation and after a blank line.
+// How badly the text is cut before the line At: lower is better. A cut is good next to blank lines,
+// and before a line with little indentation.
 function CutCost(const Keys: TArray<string>; At: Integer): Integer;
 begin
-  if At >= Length(Keys) then
-    Exit(0);
-  var Indent := IndentOf(Keys[At]);
-  var Blanks := 0;
   var Before := At - 1;
+  var BlanksBefore := 0;
   while (Before >= 0) and (IndentOf(Keys[Before]) < 0) do
   begin
-    Inc(Blanks);
+    Inc(BlanksBefore);
     Dec(Before);
   end;
-  if Indent < 0 then
-  begin
-    // Before a blank line: as good as the text after it, but the blank line belongs to the text
-    // before
-    var After := At;
-    while (After < Length(Keys)) and (IndentOf(Keys[After]) < 0) do
-      Inc(After);
-    if After >= Length(Keys) then
-      Exit(0);
-    Exit(IndentOf(Keys[After]) * 10 + 5);
-  end;
-  Result := Indent * 10;
-  if Blanks > 0 then
-    Dec(Result, 5);
-  // Inside of a block: the line before has less indentation
-  if (Before >= 0) and (IndentOf(Keys[Before]) < Indent) then
-    Inc(Result, 5);
+  var After := At;
+  while (After < Length(Keys)) and (IndentOf(Keys[After]) < 0) do
+    Inc(After);
+  var BlanksAfter := After - At;
+  var Indent := 0;
+  if After < Length(Keys) then
+    Indent := IndentOf(Keys[After]);
+  // The weights fit what git shows for random texts (tests/diffcheck.pas)
+  Result := Indent * 10 - (BlanksBefore + BlanksAfter) * 8;
+  if Before >= 0 then
+    if Indent > IndentOf(Keys[Before]) then
+      Inc(Result, 5);
 end;
 
 // A run of changed lines can often move up or down over equal lines. Joins runs that meet, puts

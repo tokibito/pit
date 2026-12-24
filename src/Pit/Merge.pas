@@ -1,0 +1,1127 @@
+unit Pit.Merge;
+
+// Three-way merges of texts and of trees (git-merge, git-merge-file). Trees are merged with
+// renames; the conflicts get the stages that git gives them.
+
+interface
+
+uses
+  Pit.Base,
+  Pit.Index,
+  Pit.Objects,
+  Pit.Oid,
+  System.SysUtils;
+
+type
+  TConflictStyle = (Merge, Diff3);
+
+  // Which side a conflict in a text is resolved to
+  TFavor = (None, Ours, Theirs);
+
+  TMergeLabels = record
+    Base, Ours, Theirs: string;
+  end;
+
+  TTextMerge = record
+    Contents: TBytes;
+    Conflicts: Integer;
+  end;
+
+  TMergeOptions = record
+    Labels: TMergeLabels;
+    Style: TConflictStyle;
+    Favor: TFavor;
+    // How deep in the merge of merge bases this is
+    Depth: Integer;
+  end;
+
+  TMergedFile = record
+    Path: string;
+    Mode: Integer;
+    Id: TOid;
+  end;
+
+  TTreeMerge = class(TRefObject)
+  public
+    // The tree with the files as they go to the work tree, conflicts with their marks
+    Tree: TOid;
+    // The entries of the conflicts with their stages
+    Stages: TArray<TIndexEntry>;
+    // The paths in Tree that have conflicts, or that are only there because of one
+    Conflicted: TArray<string>;
+    Messages: TArray<string>;
+    function IsClean: Boolean;
+  end;
+
+function MergeTexts(const Base, Ours, Theirs: TBytes; const Options: TMergeOptions): TTextMerge;
+
+function MergeTrees(
+  const Objects: TObjectStore;
+  const Base, Ours, Theirs: TOid;
+  const Options: TMergeOptions
+): TTreeMerge;
+
+// Merges two commits with the tree of their merge bases, which are merged first when there are
+// more than one
+function MergeCommits(
+  const Objects: TObjectStore;
+  const Ours, Theirs: TOid;
+  const Options: TMergeOptions
+): TTreeMerge;
+
+implementation
+
+uses
+  Pit.Changes,
+  Pit.Diff,
+  Pit.Files,
+  Pit.History,
+  Pit.Pack,
+  System.Generics.Collections,
+  System.Math;
+
+{ Texts }
+
+type
+  // A part of the result: lines Start to Stop of one text, or a conflict
+  TPart = record
+    IsConflict: Boolean;
+    // Of a part without a conflict: 0 base, 1 ours, 2 theirs, or CommonSide
+    Side: Integer;
+    BaseStart, BaseStop: Integer;
+    OursStart, OursStop: Integer;
+    TheirsStart, TheirsStop: Integer;
+  end;
+
+const
+  MarkSize = 7;
+  // Lines of ours that were in a conflict and are the same in theirs
+  CommonSide = 3;
+
+function MakePart(Side, Start, Stop: Integer): TPart;
+begin
+  Result := Default(TPart);
+  Result.Side := Side;
+  case Side of
+    0:
+    begin
+      Result.BaseStart := Start;
+      Result.BaseStop := Stop;
+    end;
+    1, CommonSide:
+    begin
+      Result.OursStart := Start;
+      Result.OursStop := Stop;
+    end;
+  else
+    Result.TheirsStart := Start;
+    Result.TheirsStop := Stop;
+  end;
+end;
+
+// Takes what both sides have in common out of a conflict
+procedure SplitConflict(
+  const Part: TPart;
+  const Ours, Theirs: TArray<Integer>;
+  const OursKeys, TheirsKeys: TArray<string>;
+  const Parts: TVec<TPart>
+);
+begin
+  if (Part.OursStart = Part.OursStop) or (Part.TheirsStart = Part.TheirsStop) then
+  begin
+    Parts.Add(Part);
+    Exit;
+  end;
+  var Hunks := CompareNumbers(
+    Copy(Ours, Part.OursStart, Part.OursStop - Part.OursStart),
+    Copy(Theirs, Part.TheirsStart, Part.TheirsStop - Part.TheirsStart),
+    Copy(OursKeys, Part.OursStart, Part.OursStop - Part.OursStart),
+    Copy(TheirsKeys, Part.TheirsStart, Part.TheirsStop - Part.TheirsStart),
+    TDiffAlgorithm.Histogram
+  );
+  var At := Part.OursStart;
+  for var Hunk in Hunks do
+  begin
+    var Item := Part;
+    Item.OursStart := Part.OursStart + Hunk.OldStart;
+    Item.OursStop := Item.OursStart + Hunk.OldCount;
+    Item.TheirsStart := Part.TheirsStart + Hunk.NewStart;
+    Item.TheirsStop := Item.TheirsStart + Hunk.NewCount;
+    if Item.OursStart > At then
+      Parts.Add(MakePart(CommonSide, At, Item.OursStart));
+    Parts.Add(Item);
+    At := Item.OursStop;
+  end;
+  if At < Part.OursStop then
+    Parts.Add(MakePart(CommonSide, At, Part.OursStop));
+end;
+
+// Makes one conflict of two that have only a few lines between them, which all texts share
+function JoinConflicts(const Parts: TArray<TPart>): TArray<TPart>;
+const
+  MaxGap = 3;
+begin
+  var Joined := TVec<TPart>.Create;
+  var I := 0;
+  while I < Length(Parts) do
+  begin
+    var Item := Parts[I];
+    Inc(I);
+    if Item.IsConflict then
+      while I < Length(Parts) do
+      begin
+        var Next := Parts[I];
+        var Taken := 1;
+        if not Next.IsConflict then
+        begin
+          var Gap := Next.BaseStop - Next.BaseStart;
+          if Next.Side = CommonSide then
+            Gap := Next.OursStop - Next.OursStart
+          else if Next.Side <> 0 then
+            Break;
+          if (Gap > MaxGap) or (I = High(Parts)) or not Parts[I + 1].IsConflict then
+            Break;
+          Next := Parts[I + 1];
+          Taken := 2;
+        end;
+        Item.BaseStop := Next.BaseStop;
+        Item.OursStop := Next.OursStop;
+        Item.TheirsStop := Next.TheirsStop;
+        Inc(I, Taken);
+      end;
+    Joined.Add(Item);
+  end;
+  Result := Joined.ToArray;
+end;
+
+// The parts of the result, from the changes of both sides
+function MergeParts(
+  const Base, Ours, Theirs: TArray<Integer>;
+  const BaseKeys, OursKeys, TheirsKeys: TArray<string>;
+  Refine: Boolean
+): TArray<TPart>;
+begin
+  var Parts := TVec<TPart>.Create;
+  var A := CompareNumbers(Base, Ours, BaseKeys, OursKeys, TDiffAlgorithm.Histogram);
+  var B := CompareNumbers(Base, Theirs, BaseKeys, TheirsKeys, TDiffAlgorithm.Histogram);
+  var I := 0;
+  var J := 0;
+  var At := 0;
+  while (I < Length(A)) or (J < Length(B)) do
+  begin
+    // The changes that touch each other
+    var Start := MaxInt;
+    if I < Length(A) then
+      Start := A[I].OldStart;
+    if J < Length(B) then
+      Start := Min(Start, B[J].OldStart);
+    var Stop := Start;
+    var FirstA := I;
+    var FirstB := J;
+    var Grown := True;
+    while Grown do
+    begin
+      Grown := False;
+      if (I < Length(A)) and (A[I].OldStart <= Stop) then
+      begin
+        Stop := Max(Stop, A[I].OldStart + A[I].OldCount);
+        Inc(I);
+        Grown := True;
+      end;
+      if (J < Length(B)) and (B[J].OldStart <= Stop) then
+      begin
+        Stop := Max(Stop, B[J].OldStart + B[J].OldCount);
+        Inc(J);
+        Grown := True;
+      end;
+    end;
+    // Runs of one side only are next to each other in the base and stay separate
+    if Start > At then
+      Parts.Add(MakePart(0, At, Start));
+    var Part := Default(TPart);
+    Part.BaseStart := Start;
+    Part.BaseStop := Stop;
+    // Where the range starts and stops in the other texts
+    if I > FirstA then
+    begin
+      Part.OursStart := A[FirstA].NewStart - (A[FirstA].OldStart - Start);
+      Part.OursStop := A[I - 1].NewStart + A[I - 1].NewCount +
+          (Stop - A[I - 1].OldStart - A[I - 1].OldCount);
+    end;
+    if J > FirstB then
+    begin
+      Part.TheirsStart := B[FirstB].NewStart - (B[FirstB].OldStart - Start);
+      Part.TheirsStop := B[J - 1].NewStart + B[J - 1].NewCount +
+          (Stop - B[J - 1].OldStart - B[J - 1].OldCount);
+    end;
+    if J = FirstB then
+      Parts.Add(MakePart(1, Part.OursStart, Part.OursStop))
+    else if I = FirstA then
+      Parts.Add(MakePart(2, Part.TheirsStart, Part.TheirsStop))
+    else if KeyEquals(
+      Copy(Ours, Part.OursStart, Part.OursStop - Part.OursStart),
+      Copy(Theirs, Part.TheirsStart, Part.TheirsStop - Part.TheirsStart)
+    ) then
+      Parts.Add(MakePart(1, Part.OursStart, Part.OursStop))
+    else
+    begin
+      Part.IsConflict := True;
+      if Refine then
+        SplitConflict(Part, Ours, Theirs, OursKeys, TheirsKeys, Parts)
+      else
+        Parts.Add(Part);
+    end;
+    At := Stop;
+  end;
+  if At < Length(Base) then
+    Parts.Add(MakePart(0, At, Length(Base)));
+  Result := Parts.ToArray;
+  if Refine then
+    Result := JoinConflicts(Result);
+end;
+
+function MergeTexts(const Base, Ours, Theirs: TBytes; const Options: TMergeOptions): TTextMerge;
+begin
+  Result := Default(TTextMerge);
+  var Utf8 := IsUtf8(Base) and IsUtf8(Ours) and IsUtf8(Theirs);
+  var Texts: TArray<TTextLines> := [
+    TTextLines.Create(Base, Utf8),
+    TTextLines.Create(Ours, Utf8),
+    TTextLines.Create(Theirs, Utf8)
+  ];
+  var Numbers := NumberLines(Texts);
+  var Parts := MergeParts(
+    Numbers[0],
+    Numbers[1],
+    Numbers[2],
+    Texts[0].Items,
+    Texts[1].Items,
+    Texts[2].Items,
+    Options.Style = TConflictStyle.Merge
+  );
+  var Target := TByteBuilder.Create;
+  // Lines of a conflict always end with a line break
+  var AddLines: TProc<Integer, Integer, Integer, Boolean> :=
+      procedure(Side, Start, Stop: Integer; IsWhole: Boolean)
+      begin
+        for var I := Start to Stop - 1 do
+        begin
+          Target.Add(Texts[Side].LineBytes(I));
+          if IsWhole and Texts[Side].NoNewLine and (I = Texts[Side].Count - 1) then
+            Target.AddByte(10);
+        end;
+      end;
+  var AddMark: TProc<Char, string> :=
+      procedure(Mark: Char; Name: string)
+      begin
+        var Line := StringOfChar(Mark, MarkSize + 2 * Options.Depth);
+        if Name <> '' then
+          Line := Line + ' ' + Name;
+        Target.AddLine(Line);
+      end;
+  for var Part in Parts do
+  begin
+    if not Part.IsConflict then
+    begin
+      case Part.Side of
+        0: AddLines(0, Part.BaseStart, Part.BaseStop, False);
+        1, CommonSide: AddLines(1, Part.OursStart, Part.OursStop, False);
+      else
+        AddLines(2, Part.TheirsStart, Part.TheirsStop, False);
+      end;
+      Continue;
+    end;
+    case Options.Favor of
+      TFavor.Ours:
+      begin
+        AddLines(1, Part.OursStart, Part.OursStop, False);
+        Continue;
+      end;
+      TFavor.Theirs:
+      begin
+        AddLines(2, Part.TheirsStart, Part.TheirsStop, False);
+        Continue;
+      end;
+    end;
+    Inc(Result.Conflicts);
+    AddMark('<', Options.Labels.Ours);
+    AddLines(1, Part.OursStart, Part.OursStop, True);
+    if Options.Style = TConflictStyle.Diff3 then
+    begin
+      AddMark('|', Options.Labels.Base);
+      AddLines(0, Part.BaseStart, Part.BaseStop, True);
+    end;
+    AddMark('=', '');
+    AddLines(2, Part.TheirsStart, Part.TheirsStop, True);
+    AddMark('>', Options.Labels.Theirs);
+  end;
+  Result.Contents := Target.ToBytes;
+end;
+
+{ Trees }
+
+type
+  // One version of a file; Mode is 0 when there is none
+  TVersion = record
+    Mode: Integer;
+    Id: TOid;
+    function Exists: Boolean;
+    function IsText: Boolean;
+    function Same(const Other: TVersion): Boolean;
+  end;
+
+  // The versions of a file that belong together. The paths differ when a side has renamed it
+  TTriple = class(TRefObject)
+  public
+    Path: string;
+    Base, Ours, Theirs: TVersion;
+    BasePath, OursPath, TheirsPath: string;
+    // A conflict that is already known, for the message and the result
+    Handled: Boolean;
+  end;
+
+  TTreeMerger = class(TRefObject)
+  private
+    FObjects: TObjectStore;
+    FOptions: TMergeOptions;
+    FTriples: TDictionary<string, TTriple>;
+    // The result by path
+    FFiles: TDictionary<string, TVersion>;
+    // Which side a file of the result comes from, when it is not a merged one: 1 or 2
+    FSides: TDictionary<string, Integer>;
+    FStages: TDictionary<string, TArray<TIndexEntry>>;
+    FMessages: TDictionary<string, string>;
+    // The directories of all files of both sides
+    FFolders: THashSet<string>;
+    function TripleOf(const Path: string): TTriple;
+    procedure Say(const Path, Text: string);
+    procedure AddStage(const Path: string; Stage: Integer; const Version: TVersion);
+    procedure Put(const Path: string; const Version: TVersion; Side: Integer);
+    procedure LoadChanges(const Changes: TArray<TChange>; IsOurs: Boolean);
+    procedure JoinRenames(const OurChanges, TheirChanges: TArray<TChange>);
+    function MergeContents(
+      const Path: string;
+      const Base, Ours, Theirs: TVersion;
+      const BasePath, OursPath, TheirsPath: string;
+      out IsClean: Boolean
+    ): TVersion;
+    procedure Resolve(const Triple: TTriple);
+    procedure ResolveBesideDirectory(const Triple: TTriple);
+    function FreeName(const Path: string; Side: Integer): string;
+    function MayBeDirectory(const Path: string): Boolean;
+    function LabelOf(Side: Integer): string;
+  public
+    constructor Create(const AObjects: TObjectStore; const AOptions: TMergeOptions);
+    destructor Destroy; override;
+    function Run(const Base, Ours, Theirs: TOid): TTreeMerge;
+  end;
+
+function TTreeMerge.IsClean: Boolean;
+begin
+  Result := Length(Conflicted) = 0;
+end;
+
+function TVersion.Exists: Boolean;
+begin
+  Result := Mode <> 0;
+end;
+
+function TVersion.IsText: Boolean;
+begin
+  Result := (Mode and $F000) = $8000;
+end;
+
+function TVersion.Same(const Other: TVersion): Boolean;
+begin
+  Result := (Mode = Other.Mode) and (Id = Other.Id);
+end;
+
+function VersionOf(Mode: Integer; const Id: TOid): TVersion;
+begin
+  Result := Default(TVersion);
+  Result.Mode := Mode;
+  Result.Id := Id;
+end;
+
+constructor TTreeMerger.Create(const AObjects: TObjectStore; const AOptions: TMergeOptions);
+begin
+  inherited Create;
+  FObjects := AObjects;
+  FOptions := AOptions;
+  FTriples := TDictionary<string, TTriple>.Create;
+  FFiles := TDictionary<string, TVersion>.Create;
+  FSides := TDictionary<string, Integer>.Create;
+  FStages := TDictionary<string, TArray<TIndexEntry>>.Create;
+  FMessages := TDictionary<string, string>.Create;
+  FFolders := THashSet<string>.Create;
+end;
+
+destructor TTreeMerger.Destroy;
+begin
+  FTriples.Free;
+  FFiles.Free;
+  FSides.Free;
+  FStages.Free;
+  FMessages.Free;
+  FFolders.Free;
+  inherited Destroy;
+end;
+
+function TTreeMerger.LabelOf(Side: Integer): string;
+begin
+  if Side = 1 then
+    Result := FOptions.Labels.Ours
+  else
+    Result := FOptions.Labels.Theirs;
+end;
+
+procedure TTreeMerger.Say(const Path, Text: string);
+begin
+  var Old: string;
+  if FMessages.TryGetValue(Path, Old) then
+    FMessages[Path] := Old + Text + NewLine
+  else
+    FMessages.Add(Path, Text + NewLine);
+end;
+
+procedure TTreeMerger.AddStage(const Path: string; Stage: Integer; const Version: TVersion);
+begin
+  if not Version.Exists then
+    Exit;
+  var Old: TArray<TIndexEntry>;
+  if not FStages.TryGetValue(Path, Old) then
+    Old := [];
+  FStages.AddOrSetValue(Path, Old + [MakeEntry(Path, Version.Mode, Version.Id, Stage)]);
+end;
+
+procedure TTreeMerger.Put(const Path: string; const Version: TVersion; Side: Integer);
+begin
+  if Version.Exists then
+  begin
+    FFiles.AddOrSetValue(Path, Version);
+    FSides.AddOrSetValue(Path, Side);
+  end
+  else if FFiles.ContainsKey(Path) then
+    FFiles.Remove(Path);
+end;
+
+function TTreeMerger.TripleOf(const Path: string): TTriple;
+begin
+  if FTriples.TryGetValue(Path, Result) then
+    Exit;
+  Result := TTriple.Create;
+  Result.Path := Path;
+  Result.BasePath := Path;
+  Result.OursPath := Path;
+  Result.TheirsPath := Path;
+  FTriples.Add(Path, Result);
+end;
+
+// A path that only one side has changed has the version of the base on the other side
+procedure TTreeMerger.LoadChanges(const Changes: TArray<TChange>; IsOurs: Boolean);
+begin
+  for var Change in Changes do
+  begin
+    var IsNew := not FTriples.ContainsKey(Change.Path);
+    var Triple := TripleOf(Change.Path);
+    if IsNew then
+    begin
+      Triple.Base := VersionOf(Change.OldMode, Change.OldId);
+      Triple.Ours := Triple.Base;
+      Triple.Theirs := Triple.Base;
+    end;
+    if IsOurs then
+      Triple.Ours := VersionOf(Change.NewMode, Change.NewId)
+    else
+      Triple.Theirs := VersionOf(Change.NewMode, Change.NewId);
+  end;
+end;
+
+// Merges three versions of one file, of which none is like another
+function TTreeMerger.MergeContents(
+  const Path: string;
+  const Base, Ours, Theirs: TVersion;
+  const BasePath, OursPath, TheirsPath: string;
+  out IsClean: Boolean
+): TVersion;
+begin
+  IsClean := True;
+  Result := Ours;
+  // The mode of the side that has changed it
+  if Base.Exists and (Ours.Mode = Base.Mode) or (Ours.Mode = Theirs.Mode) then
+    Result.Mode := Theirs.Mode
+  else if Base.Exists and (Theirs.Mode <> Base.Mode) or not Base.Exists then
+    IsClean := False;
+  if Ours.Id = Theirs.Id then
+    Exit;
+  if Base.Exists and (Base.Id = Ours.Id) then
+  begin
+    Result.Id := Theirs.Id;
+    Exit;
+  end;
+  if Base.Exists and (Base.Id = Theirs.Id) then
+    Exit;
+  if not Ours.IsText then
+  begin
+    // Links are not merged
+    IsClean := False;
+    if FOptions.Depth > 0 then
+      if Base.Exists then
+        Result.Id := Base.Id
+      else
+        Result.Id := HashObject(TObjectKind.Blob, []);
+    if FOptions.Favor = TFavor.Theirs then
+    begin
+      Result.Id := Theirs.Id;
+      IsClean := True;
+    end
+    else if FOptions.Favor = TFavor.Ours then
+      IsClean := True;
+    Exit;
+  end;
+  var BaseData: TBytes := [];
+  if Base.Exists and Base.IsText then
+    BaseData := FObjects.ReadBlob(Base.Id);
+  var OurData := FObjects.ReadBlob(Ours.Id);
+  var TheirData := FObjects.ReadBlob(Theirs.Id);
+  if IsBinary(BaseData) or IsBinary(OurData) or IsBinary(TheirData) then
+  begin
+    case FOptions.Favor of
+      TFavor.Theirs: Result.Id := Theirs.Id;
+      TFavor.None:
+      begin
+        if FOptions.Depth = 0 then
+          Say(
+            Path,
+            'warning: Cannot merge binary files: ' + Path + ' (' + FOptions.Labels.Ours +
+                ' vs. ' + FOptions.Labels.Theirs + ')'
+          )
+        else if Base.Exists then
+          Result.Id := Base.Id;
+        IsClean := False;
+      end;
+    end;
+    Exit;
+  end;
+  var Options := FOptions;
+  // The names of the file when they are not the same
+  if (OursPath <> TheirsPath) or (BasePath <> OursPath) then
+  begin
+    Options.Labels.Ours := Options.Labels.Ours + ':' + OursPath;
+    Options.Labels.Theirs := Options.Labels.Theirs + ':' + TheirsPath;
+    Options.Labels.Base := Options.Labels.Base + ':' + BasePath;
+  end;
+  var Merged := MergeTexts(BaseData, OurData, TheirData, Options);
+  Result.Id := FObjects.Write(TObjectKind.Blob, Merged.Contents);
+  if Merged.Conflicts > 0 then
+    IsClean := False;
+end;
+
+procedure TTreeMerger.JoinRenames(const OurChanges, TheirChanges: TArray<TChange>);
+begin
+  var OurRenames := TDictionary<string, string>.Create;
+  var TheirRenames := TDictionary<string, string>.Create;
+  try
+    for var Change in OurChanges do
+      if Change.Status = 'R' then
+        OurRenames.Add(Change.OldPath, Change.Path);
+    for var Change in TheirChanges do
+      if Change.Status = 'R' then
+        TheirRenames.Add(Change.OldPath, Change.Path);
+
+    var Handle: TProc<string, string, Boolean> :=
+        procedure(OldPath, NewPath: string; IsOurs: Boolean)
+        begin
+          var Old := TripleOf(OldPath);
+          var New := TripleOf(NewPath);
+          var OtherPath: string;
+          var OtherRenamed := TheirRenames.TryGetValue(OldPath, OtherPath);
+          if not IsOurs then
+            OtherRenamed := OurRenames.TryGetValue(OldPath, OtherPath);
+          if OtherRenamed then
+          begin
+            // Each pair is handled once, with ours
+            if not IsOurs then
+              Exit;
+            if OtherPath = NewPath then
+            begin
+              New.Base := Old.Base;
+              New.BasePath := OldPath;
+              Old.Base := Default(TVersion);
+              Exit;
+            end;
+            // Two different names
+            var Other := TripleOf(OtherPath);
+            var Merged := New.Ours;
+            if not New.Ours.Same(Other.Theirs) then
+            begin
+              var IsClean: Boolean;
+              Merged := MergeContents(
+                OldPath,
+                Old.Base,
+                New.Ours,
+                Other.Theirs,
+                OldPath,
+                NewPath,
+                OtherPath,
+                IsClean
+              );
+            end;
+            Say(
+              OldPath,
+              'CONFLICT (rename/rename): ' + OldPath + ' renamed to ' + NewPath + ' in ' +
+                  LabelOf(1) + ' and to ' + OtherPath + ' in ' + LabelOf(2) + '.'
+            );
+            AddStage(OldPath, 1, Old.Base);
+            Put(OldPath, Default(TVersion), 0);
+            Old.Handled := True;
+            New.Ours := Merged;
+            Other.Theirs := Merged;
+            if not New.Theirs.Exists then
+            begin
+              AddStage(NewPath, 2, Merged);
+              Put(NewPath, Merged, 1);
+              New.Handled := True;
+            end;
+            if not Other.Ours.Exists then
+            begin
+              AddStage(OtherPath, 3, Merged);
+              Put(OtherPath, Merged, 2);
+              Other.Handled := True;
+            end;
+            Exit;
+          end;
+          var Kept := Old.Theirs;
+          if not IsOurs then
+            Kept := Old.Ours;
+          var Taken := New.Theirs;
+          if not IsOurs then
+            Taken := New.Ours;
+          if not Kept.Exists then
+          begin
+            var Side := 1;
+            if not IsOurs then
+              Side := 2;
+            Say(
+              NewPath,
+              'CONFLICT (rename/delete): ' + OldPath + ' renamed to ' + NewPath + ' in ' +
+                  LabelOf(Side) + ', but deleted in ' + LabelOf(3 - Side) + '.'
+            );
+            var Mine := New.Ours;
+            if not IsOurs then
+              Mine := New.Theirs;
+            if Taken.Exists then
+              Exit;
+            if Mine.Same(Old.Base) then
+            begin
+              AddStage(NewPath, 1, Old.Base);
+              AddStage(NewPath, Side + 1, Mine);
+              Put(NewPath, Mine, Side);
+              New.Handled := True;
+            end
+            else
+            begin
+              New.Base := Old.Base;
+              New.BasePath := OldPath;
+            end;
+            Old.Handled := True;
+            Exit;
+          end;
+          if Taken.Exists then
+          begin
+            // The other side has another file with the new name
+            var Mine := New.Ours;
+            if not IsOurs then
+              Mine := New.Theirs;
+            var IsClean := True;
+            var Merged := Mine;
+            if not Kept.Same(Old.Base) and not Kept.Same(Mine) then
+              if IsOurs then
+                Merged := MergeContents(
+                  NewPath,
+                  Old.Base,
+                  Mine,
+                  Kept,
+                  OldPath,
+                  NewPath,
+                  OldPath,
+                  IsClean
+                )
+              else
+                Merged := MergeContents(
+                  NewPath,
+                  Old.Base,
+                  Kept,
+                  Mine,
+                  OldPath,
+                  OldPath,
+                  NewPath,
+                  IsClean
+                );
+            if IsOurs then
+              New.Ours := Merged
+            else
+              New.Theirs := Merged;
+            Old.Handled := True;
+            Put(OldPath, Default(TVersion), 0);
+            Exit;
+          end;
+          New.Base := Old.Base;
+          New.BasePath := OldPath;
+          if IsOurs then
+          begin
+            New.Theirs := Kept;
+            New.TheirsPath := OldPath;
+          end
+          else
+          begin
+            New.Ours := Kept;
+            New.OursPath := OldPath;
+          end;
+          Old.Handled := True;
+          Put(OldPath, Default(TVersion), 0);
+        end;
+
+    for var Change in OurChanges do
+      if Change.Status = 'R' then
+        Handle(Change.OldPath, Change.Path, True);
+    for var Change in TheirChanges do
+      if Change.Status = 'R' then
+        Handle(Change.OldPath, Change.Path, False);
+  finally
+    OurRenames.Free;
+    TheirRenames.Free;
+  end;
+end;
+
+procedure TTreeMerger.Resolve(const Triple: TTriple);
+begin
+  var Path := Triple.Path;
+  var Base := Triple.Base;
+  var Ours := Triple.Ours;
+  var Theirs := Triple.Theirs;
+  if Ours.Same(Theirs) then
+  begin
+    Put(Path, Ours, 0);
+    Exit;
+  end;
+  if Base.Same(Ours) then
+  begin
+    Put(Path, Theirs, 2);
+    Exit;
+  end;
+  if Base.Same(Theirs) then
+  begin
+    Put(Path, Ours, 1);
+    Exit;
+  end;
+  if not Ours.Exists or not Theirs.Exists then
+  begin
+    // One side has deleted what the other one has changed
+    var Side := 1;
+    var Kept := Ours;
+    if not Ours.Exists then
+    begin
+      Side := 2;
+      Kept := Theirs;
+    end;
+    Say(
+      Path,
+      'CONFLICT (modify/delete): ' + Path + ' deleted in ' + LabelOf(3 - Side) +
+          ' and modified in ' + LabelOf(Side) + '.  Version ' + LabelOf(Side) + ' of ' + Path +
+          ' left in tree.'
+    );
+    AddStage(Path, 1, Base);
+    AddStage(Path, Side + 1, Kept);
+    if FOptions.Depth > 0 then
+      Put(Path, Base, 0)
+    else
+      Put(Path, Kept, Side);
+    Exit;
+  end;
+  if (Ours.Mode and $F000) <> (Theirs.Mode and $F000) then
+  begin
+    // A file and a link: the file gets another name
+    var OursName := Path;
+    var TheirsName := Path;
+    if Ours.IsText then
+      OursName := FreeName(Path, 1)
+    else
+      TheirsName := FreeName(Path, 2);
+    Say(
+      Path,
+      'CONFLICT (distinct types): ' + Path +
+          ' had different types on each side; renamed one of them so each can be recorded somewhere.'
+    );
+    Put(Path, Default(TVersion), 0);
+    Put(OursName, Ours, 1);
+    Put(TheirsName, Theirs, 2);
+    var BaseName := Path;
+    if Base.Exists then
+      if (Base.Mode and $F000) = (Ours.Mode and $F000) then
+        BaseName := OursName
+      else
+        BaseName := TheirsName;
+    AddStage(BaseName, 1, Base);
+    AddStage(OursName, 2, Ours);
+    AddStage(TheirsName, 3, Theirs);
+    Exit;
+  end;
+  var IsClean: Boolean;
+  var UsedBase := Base;
+  // A base of another type is no base
+  if Base.Exists and ((Base.Mode and $F000) <> (Ours.Mode and $F000)) then
+    UsedBase := Default(TVersion);
+  var NeedsMerge := (Ours.Id <> Theirs.Id) and
+      not (UsedBase.Exists and ((UsedBase.Id = Ours.Id) or (UsedBase.Id = Theirs.Id)));
+  if NeedsMerge and Ours.IsText then
+    Say(Path, 'Auto-merging ' + Path);
+  var Merged := MergeContents(
+    Path,
+    UsedBase,
+    Ours,
+    Theirs,
+    Triple.BasePath,
+    Triple.OursPath,
+    Triple.TheirsPath,
+    IsClean
+  );
+  Put(Path, Merged, 0);
+  if IsClean then
+    Exit;
+  var Reason := 'content';
+  if not UsedBase.Exists then
+    Reason := 'add/add';
+  if Ours.Mode = ModeSubmodule then
+    Reason := 'submodule';
+  Say(Path, 'CONFLICT (' + Reason + '): Merge conflict in ' + Path);
+  AddStage(Path, 1, Base);
+  AddStage(Path, 2, Ours);
+  AddStage(Path, 3, Theirs);
+end;
+
+// Whether something is or may come below a path
+function TTreeMerger.MayBeDirectory(const Path: string): Boolean;
+begin
+  Result := FFolders.Contains(Path);
+end;
+
+// PATH~LABEL, or with a number when that is taken
+function TTreeMerger.FreeName(const Path: string; Side: Integer): string;
+begin
+  var Base := Path + '~' + LabelOf(Side).Replace('/', '_');
+  Result := Base;
+  var Number := 0;
+  while FFiles.ContainsKey(Result) or MayBeDirectory(Result) do
+  begin
+    Result := Base + '_' + Number.ToString;
+    Inc(Number);
+  end;
+end;
+
+// A file and a directory cannot have the same name: the file gets another one
+procedure TTreeMerger.ResolveBesideDirectory(const Triple: TTriple);
+begin
+  var Path := Triple.Path;
+  var Ours := Triple.Ours;
+  var Theirs := Triple.Theirs;
+  var Kept := Ours;
+  var Side := 1;
+  if not Ours.Exists or (Theirs.Exists and Ours.Same(Triple.Base)) then
+  begin
+    Kept := Theirs;
+    Side := 2;
+  end;
+  var IsDeleted := not Kept.Exists or
+      (Ours.Same(Triple.Base) and not Theirs.Exists) or
+      (Theirs.Same(Triple.Base) and not Ours.Exists);
+  if FFiles.ContainsKey(Path) then
+    FFiles.Remove(Path);
+  if IsDeleted then
+    Exit;
+  var IsFolder := False;
+  for var Name in FFiles.Keys do
+    if Name.StartsWith(Path + '/') then
+    begin
+      IsFolder := True;
+      Break;
+    end;
+  if not IsFolder then
+  begin
+    Resolve(Triple);
+    Exit;
+  end;
+  var NewPath := FreeName(Path, Side);
+  Say(
+    Path,
+    'CONFLICT (file/directory): directory in the way of ' + Path + ' from ' + LabelOf(Side) +
+        '; moving it to ' + NewPath + ' instead.'
+  );
+  Triple.Path := NewPath;
+  if Ours.Same(Theirs) or Triple.Base.Same(Ours) or Triple.Base.Same(Theirs) then
+  begin
+    Put(NewPath, Kept, Side);
+    AddStage(NewPath, 1, Triple.Base);
+    AddStage(NewPath, Side + 1, Kept);
+  end
+  else
+    Resolve(Triple);
+end;
+
+function TTreeMerger.Run(const Base, Ours, Theirs: TOid): TTreeMerge;
+begin
+  Result := TTreeMerge.Create;
+  var OurChanges := DiffTrees(FObjects, Base, Ours);
+  var TheirChanges := DiffTrees(FObjects, Base, Theirs);
+  LoadChanges(OurChanges, True);
+  LoadChanges(TheirChanges, False);
+  for var Item in FlattenTree(FObjects, Ours) do
+  begin
+    FFiles.Add(Item.Path, VersionOf(Item.Mode, Item.Id));
+    FSides.Add(Item.Path, 1);
+  end;
+  JoinRenames(
+    DetectRenames(FObjects, OurChanges, DefaultRenameScore, False),
+    DetectRenames(FObjects, TheirChanges, DefaultRenameScore, False)
+  );
+  var Paths := FTriples.Keys.ToArray;
+  TArray.Sort<string>(Paths);
+  var AddFolders: TProc<string> :=
+      procedure(Path: string)
+      begin
+        var Parent := ParentOf(Path);
+        while (Parent <> '') and FFolders.Add(Parent) do
+          Parent := ParentOf(Parent);
+      end;
+  for var Path in FFiles.Keys do
+    AddFolders(Path);
+  for var Path in Paths do
+    if FTriples[Path].Theirs.Exists then
+      AddFolders(Path);
+  for var Path in Paths do
+    if not FTriples[Path].Handled and not MayBeDirectory(Path) then
+      Resolve(FTriples[Path]);
+  // From the deepest one on: what is below a path has to be known
+  for var I := High(Paths) downto 0 do
+    if not FTriples[Paths[I]].Handled and MayBeDirectory(Paths[I]) then
+      ResolveBesideDirectory(FTriples[Paths[I]]);
+
+  var Index := TIndex.Create('', '');
+  for var Pair in FFiles do
+    Index.Put(MakeEntry(Pair.Key, Pair.Value.Mode, Pair.Value.Id));
+  Result.Tree := WriteTreeOf(Index, FObjects);
+  var Conflicted := FStages.Keys.ToArray;
+  TArray.Sort<string>(Conflicted);
+  Result.Conflicted := Conflicted;
+  for var Path in Conflicted do
+    Result.Stages := Result.Stages + FStages[Path];
+  var Spoken := FMessages.Keys.ToArray;
+  TArray.Sort<string>(Spoken);
+  for var Path in Spoken do
+    Result.Messages := Result.Messages + [FMessages[Path]];
+end;
+
+function MergeTrees(
+  const Objects: TObjectStore;
+  const Base, Ours, Theirs: TOid;
+  const Options: TMergeOptions
+): TTreeMerge;
+begin
+  Result := TTreeMerger.Create(Objects, Options).Run(Base, Ours, Theirs);
+end;
+
+type
+  // A commit, or the result of merging merge bases, with what it comes from
+  TVirtualCommit = class(TRefObject)
+  public
+    Tree: TOid;
+    Commits: TArray<TOid>;
+  end;
+
+function MergeVirtual(
+  const Objects: TObjectStore;
+  const Bases: TArray<TOid>;
+  Depth: Integer
+): TOid; forward;
+
+function BaseTree(
+  const Objects: TObjectStore;
+  const Ours, Theirs: TArray<TOid>;
+  Depth: Integer
+): TOid;
+begin
+  // The best common ancestors of the groups
+  var Found := TVec<TOid>.Create;
+  var Seen := THashSet<TOid>.Create;
+  try
+    for var A in Ours do
+      for var B in Theirs do
+        for var Id in MergeBases(Objects, A, B) do
+          if Seen.Add(Id) then
+            Found.Add(Id);
+  finally
+    Seen.Free;
+  end;
+  var Bases: TArray<TOid> := [];
+  for var Id in Found.ToArray do
+  begin
+    var IsBest := True;
+    for var Other in Found.ToArray do
+      if (Other <> Id) and IsAncestor(Objects, Id, Other) then
+        IsBest := False;
+    if IsBest then
+      Bases := Bases + [Id];
+  end;
+  if Length(Bases) = 0 then
+    Exit(TOid.Parse(EmptyTreeHex));
+  if Length(Bases) = 1 then
+    Exit(Objects.ReadCommit(Bases[0]).Tree);
+  Result := MergeVirtual(Objects, Bases, Depth + 1);
+end;
+
+function MergeVirtual(const Objects: TObjectStore; const Bases: TArray<TOid>; Depth: Integer): TOid;
+begin
+  // The oldest first
+  var Sorted := Copy(Bases, 0, Length(Bases));
+  for var I := 0 to High(Sorted) div 2 do
+    Exchange(Sorted, I, High(Sorted) - I);
+  var Current := TVirtualCommit.Create;
+  Current.Tree := Objects.ReadCommit(Sorted[0]).Tree;
+  Current.Commits := [Sorted[0]];
+  for var I := 1 to High(Sorted) do
+  begin
+    var Options := Default(TMergeOptions);
+    Options.Depth := Depth;
+    Options.Labels.Ours := 'Temporary merge branch 1';
+    Options.Labels.Theirs := 'Temporary merge branch 2';
+    Options.Labels.Base := 'merged common ancestors';
+    var Base := BaseTree(Objects, Current.Commits, [Sorted[I]], Depth);
+    var Merged := MergeTrees(
+      Objects,
+      Base,
+      Current.Tree,
+      Objects.ReadCommit(Sorted[I]).Tree,
+      Options
+    );
+    Current.Tree := Merged.Tree;
+    Current.Commits := Current.Commits + [Sorted[I]];
+  end;
+  Result := Current.Tree;
+end;
+
+function MergeCommits(
+  const Objects: TObjectStore;
+  const Ours, Theirs: TOid;
+  const Options: TMergeOptions
+): TTreeMerge;
+begin
+  Result := MergeTrees(
+    Objects,
+    BaseTree(Objects, [Ours], [Theirs], 0),
+    Objects.ReadCommit(Ours).Tree,
+    Objects.ReadCommit(Theirs).Tree,
+    Options
+  );
+end;
+
+end.
