@@ -69,6 +69,7 @@ end;
 [TestCase(1139)]
 [TestCase(1210)]
 [TestCase(1226)]
+[TestCase(1249)]
 [TestCase(2120)]
 [TestCase(2132)]
 procedure AgreesOnRarerForms(Seed: Integer);
@@ -99,6 +100,13 @@ end;
 [TestCase(3452)]
 [TestCase(3502)]
 [TestCase(3539)]
+[TestCase(3734)]
+[TestCase(4011)]
+[TestCase(4023)]
+[TestCase(4042)]
+[TestCase(4053)]
+[TestCase(4155)]
+[TestCase(4210)]
 procedure AgreesOnFurtherOptions(Seed: Integer);
 begin
   var Options := OptionsOf(Seed);

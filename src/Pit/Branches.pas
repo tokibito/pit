@@ -357,6 +357,28 @@ begin
     Result := 'no';
 end;
 
+function NoBranch(const Repo: TRepo; const Name: string): EPit;
+begin
+  var Full := FullRefName(Repo, Name);
+  var Kind := 'commit ';
+  var Shown := Name;
+  if Full = 'HEAD' then
+  begin
+    Kind := '';
+    if Repo.Refs.HeadBranch <> '' then
+      Shown := Repo.Refs.HeadBranch;
+  end
+  else if Full.StartsWith('refs/tags/') then
+    Kind := 'tag '
+  else if Full.StartsWith('refs/remotes/') then
+    Kind := 'remote branch ';
+  Result := EPit.CreateFmt(
+    'a branch is expected, got %s''%s'''#10 +
+        'hint: If you want to detach HEAD at the commit, try again with the --detach option.',
+    [Kind, Shown]
+  );
+end;
+
 function RunSwitch(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -411,6 +433,16 @@ begin
   end;
   if Length(Names) > 1 then
     raise EPit.Create('only one reference expected');
+  if (Names[0] = '-') or Names[0].StartsWith('@{-') then
+  begin
+    var Number := 1;
+    if (Names[0] <> '-') and not TryStrToInt(Names[0].Substring(3).TrimRight(['}']), Number) then
+      Number := 1;
+    var Previous := PreviousBranch(Repo, Number);
+    if (Previous <> '') and not Args.Has('detach') and
+        not Repo.Refs.Exists('refs/heads/' + Previous) then
+      Names := [Previous];
+  end;
   var IsBranch := (Names[0] = '-') or Names[0].StartsWith('@{-') or
       IsValidRefName('refs/heads/' + Names[0]) and Repo.Refs.Exists('refs/heads/' + Names[0]);
   if not Args.Has('detach') and not IsBranch then
@@ -423,11 +455,7 @@ begin
     end;
     var Id: TOid;
     if TryResolveCommit(Repo, Names[0], Id) then
-      raise EPit.CreateFmt(
-        'a branch is expected, got ''%s'''#10 +
-            'hint: If you want to detach HEAD at the commit, try again with the --detach option.',
-        [Names[0]]
-      );
+      raise NoBranch(Repo, Names[0]);
     raise EPit.CreateFmt('invalid reference: %s', [Names[0]]);
   end;
   SwitchToExisting(Repo, Names[0], Args.Has('detach'), Force, Quiet);
@@ -470,8 +498,6 @@ begin
       for var Entry in Index.Entries do
       begin
         if not Spec.Matches(Entry.Path) then
-          Continue;
-        if Entry.IntentToAdd then
           Continue;
         if Entry.Stage = 0 then
         begin
@@ -556,6 +582,7 @@ begin
       end;
       Tree.ClearWay(Entry.Path);
       var Written := Tree.WriteEntry(Entry.Path, Entry.Mode, Entry.Id);
+      Written.IntentToAdd := Entry.IntentToAdd;
       Inc(Result);
       // The sides of a conflict stay in the index
       if (Entry.Stage = 0) and (Options.Staged or IsKnown) then

@@ -751,23 +751,37 @@ begin
           var Taken := New.Theirs;
           if not IsOurs then
             Taken := New.Ours;
-          if not Kept.Exists then
+          // A file that has become a link, or the other way round, counts as deleted, with a new one
+          // in its place
+          var IsReplaced := Kept.Exists and Old.Base.Exists and (Kept.IsText <> Old.Base.IsText);
+          if not Kept.Exists or IsReplaced then
           begin
             var Side := 1;
             if not IsOurs then
               Side := 2;
-            Say(
-              NewPath,
-              'CONFLICT (rename/delete): ' + OldPath + ' renamed to ' + NewPath + ' in ' +
-                  LabelOf(Side) + ', but deleted in ' + LabelOf(3 - Side) + '.'
-            );
+            if IsReplaced then
+              Put(OldPath, Kept, 3 - Side);
+            if IsReplaced then
+              Say(
+                NewPath,
+                'CONFLICT (modify/delete): ' + NewPath + ' deleted in ' + LabelOf(3 - Side) +
+                    ' and modified in ' + LabelOf(Side) + '.  Version ' + LabelOf(Side) + ' of ' +
+                    NewPath + ' left in tree.'
+              )
+            else
+              Say(
+                NewPath,
+                'CONFLICT (rename/delete): ' + OldPath + ' renamed to ' + NewPath + ' in ' +
+                    LabelOf(Side) + ', but deleted in ' + LabelOf(3 - Side) + '.'
+              );
             var Mine := New.Ours;
             if not IsOurs then
               Mine := New.Theirs;
             if Taken.Exists then
             begin
               Old.Handled := True;
-              Put(OldPath, Default(TVersion), 0);
+              if not IsReplaced then
+                Put(OldPath, Default(TVersion), 0);
               New.IsConflict := True;
               Exit;
             end;

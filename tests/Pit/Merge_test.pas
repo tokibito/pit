@@ -26,6 +26,40 @@ const
       ''';
 
 [Test]
+procedure MergesARenameWithAChangeOfType;
+begin
+  TPair.Create.Script(
+    '''
+    write a 'one\ntwo\nthree\nfour\n'
+    link nowhere l
+    git add .
+    git commit -m one
+    git switch -c x
+    git mv a b
+    git mv l k
+    git commit -m renamed
+    git switch main
+    rm a
+    link nowhere a
+    rm l
+    write l 'a file\n'
+    git add .
+    git commit -m replaced
+    git switch -f x
+    git merge main
+    git ls-files -s
+    git status -s
+    git reset -q --hard
+    git switch -f main
+    git merge x
+    git ls-files -s
+    git status -s
+    git reset -q --hard
+    '''
+  );
+end;
+
+[Test]
 procedure ComparesDuringAConflict;
 begin
   TPair.Create.Script(

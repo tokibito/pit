@@ -1255,7 +1255,10 @@ begin
         var OldId := Repo.HeadCommit;
         var Text := RebaseAction + ': checkout ' + Names[1];
         if Branch = '' then
-          Repo.Refs.UpdateDirect('HEAD', Head, Text)
+        begin
+          if (Repo.Refs.HeadBranch <> '') or (OldId <> Head) then
+            Repo.Refs.UpdateDirect('HEAD', Head, Text);
+        end
         else
         begin
           // git says it twice when the branch is the current one
@@ -1275,9 +1278,25 @@ begin
   end;
 
   var Todo := CommitsToRebase(Repo, Upstream, Head);
+  var Lines := '';
+  for var Id in Todo do
+    Lines := Lines + TodoLine(Repo, Id);
+  // Commits that would stay as they are do not have to be made again
+  var Start := Onto;
+  var Skipped := 0;
+  var Done := '';
+  while Skipped < Length(Todo) do
+  begin
+    var Parents := Repo.Objects.ReadCommit(Todo[Skipped]).Parents;
+    if (Length(Parents) <> 1) or (Parents[0] <> Start) then
+      Break;
+    Start := Todo[Skipped];
+    Done := Done + TodoLine(Repo, Start);
+    Inc(Skipped);
+  end;
   // The files first: nothing has changed when they cannot be written
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
-  TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(Onto).Tree);
+  TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(Start).Tree);
   Index.Save;
   MakeDirectories(Repo.GitPath(StateFolder));
   if Branch = '' then
@@ -1290,14 +1309,15 @@ begin
   SaveState(Repo, 'drop_redundant_commits', '');
   SaveState(Repo, 'no-reschedule-failed-exec', '');
   SaveState(Repo, 'end', Length(Todo).ToString + NewLine);
-  SaveState(Repo, 'done', '');
-  var Text := '';
-  for var Id in Todo do
-    Text := Text + TodoLine(Repo, Id);
-  SaveState(Repo, 'git-rebase-todo', Text);
-  SaveState(Repo, 'git-rebase-todo.backup', Text);
+  if Skipped > 0 then
+    SaveState(Repo, 'msgnum', Skipped.ToString + NewLine);
+  SaveState(Repo, 'done', Done);
+  SaveState(Repo, 'git-rebase-todo', Lines.Substring(Length(Done)));
+  SaveState(Repo, 'git-rebase-todo.backup', Lines);
   Repo.Refs.SetDirect('ORIG_HEAD', Head);
-  Repo.Refs.UpdateDirect('HEAD', Onto, RebaseAction + ' (start): checkout ' + OntoName);
+  // A detached HEAD that is there already gets no entry in its log
+  if (Repo.Refs.HeadBranch <> '') or (Repo.HeadCommit <> Start) then
+    Repo.Refs.UpdateDirect('HEAD', Start, RebaseAction + ' (start): checkout ' + OntoName);
   Result := ContinueRebase(Repo);
 end;
 
