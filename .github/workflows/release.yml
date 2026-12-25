@@ -3,8 +3,6 @@ name: Release
 on:
   release:
     types: [published]
-  push:
-    branches: [claude/gifted-gauss-vebfzd]
 
 permissions:
   contents: write
@@ -41,7 +39,7 @@ jobs:
           puy test
       - name: build zip files
         env:
-          TAG: ${{ github.event.release.tag_name || 'trial' }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           # pit works only on Linux (it needs GNU find, chmod and ln)
           for target in linux-x64 linux-arm64; do
@@ -49,9 +47,8 @@ jobs:
             zip -j "dist/pit-$TAG-$target.zip" "dist/$target/pit" README.md
           done
       - name: attach to the release
-        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name || 'trial' }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           gh release upload "$TAG" dist/*.zip --clobber --repo "$GITHUB_REPOSITORY"
