@@ -7,6 +7,9 @@ Object Pascal([Puy](https://github.com/puy-lang/puy))だけで書いた、Git �
 
 ## 使い方
 
+[Releases](https://github.com/tokibito/pit/releases) の zip(linux-x64、linux-arm64)を展開すると、`pit` をそのまま使える。
+ソースからビルドするには次のようにする。
+
 ```
 curl -fsSL https://github.com/puy-lang/puy/releases/download/v0.3.0/install.sh | PUY_VERSION=0.3.0 sh
 export PATH="$HOME/.puy/bin:$PATH"
@@ -26,6 +29,8 @@ puy run tests/fuzz.pas -- --merges --packs --more --wider 1 20    # 乱数の操
 ```
 
 テストには `git`(2.43.0 で確認)が要る。操作はすべて一時ディレクトリの中で行う。
+
+GitHub でリリースを公開すると、`.github/workflows/release.yml` がテストとビルドを行い、zip をリリースに添付する。
 
 | 文書 | 内容 |
 | --- | --- |
