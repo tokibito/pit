@@ -185,7 +185,10 @@ begin
   Box.Tool(
     'sh',
     'r',
-    ['-c', 'cp .git/objects/pack/*.pack ../x.pack; cp .git/objects/pack/*.idx ../git.idx']
+    [
+      '-c',
+      'cp .git/objects/pack/*.pack ../x.pack; cp .git/objects/pack/*.idx ../git.idx; chmod u+w ../x.pack'
+    ]
   );
   Succeeds(Box.Pit('', ['index-pack', 'x.pack']));
   Assert(Box.Tool('cmp', '', ['x.idx', 'git.idx']).Code = 0);
