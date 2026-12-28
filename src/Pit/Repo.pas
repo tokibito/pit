@@ -46,6 +46,8 @@ type
     property Refs: TRefStore read FRefs;
   end;
 
+// The settings of `-c name=value`
+procedure ApplyOverrides(const Config: TConfig; const Overrides: TArray<string>);
 // Looks for the repository from the directory upwards
 function FindRepo(const Directory: string; const Overrides: TArray<string>): TRepo;
 // Makes the files of a new repository, whose objects have the names of UseObjectFormat. Existing ones are kept. Returns whether it is new.
@@ -81,6 +83,18 @@ begin
   Result := CleanIdent(Name) + ' <' + CleanIdent(Email) + '> ' + DateFrom('GIT_' + Role + '_DATE');
 end;
 
+procedure ApplyOverrides(const Config: TConfig; const Overrides: TArray<string>);
+begin
+  for var Item in Overrides do
+  begin
+    var Equal := Pos('=', Item);
+    if Equal = 0 then
+      Config.Override(Item, 'true')
+    else
+      Config.Override(Copy(Item, 1, Equal - 1), Copy(Item, Equal + 1, Length(Item)));
+  end;
+end;
+
 { TRepo }
 
 constructor TRepo.Create(
@@ -94,14 +108,7 @@ begin
   FPrefix := APrefix;
   FConfig := TConfig.Create;
   FConfig.LoadAll(AGitDir + '/config');
-  for var Item in Overrides do
-  begin
-    var Equal := Pos('=', Item);
-    if Equal = 0 then
-      FConfig.Override(Item, 'true')
-    else
-      FConfig.Override(Copy(Item, 1, Equal - 1), Copy(Item, Equal + 1, Length(Item)));
-  end;
+  ApplyOverrides(FConfig, Overrides);
   FBare := FConfig.GetBool('core.bare', AWorkTree = '');
   var Version := FConfig.GetInt('core.repositoryformatversion', 0);
   if Version > 1 then

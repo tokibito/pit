@@ -17,6 +17,7 @@ uses
   Pit.Basic,
   Pit.Branches,
   Pit.Command,
+  Pit.Credentials,
   Pit.Files,
   Pit.Maintenance,
   Pit.Merging,
@@ -32,6 +33,7 @@ begin
   RegisterBranches;
   RegisterMerging;
   RegisterRemotes;
+  RegisterCredentials;
   RegisterMaintenance;
   RegisterPlumbing;
 end;

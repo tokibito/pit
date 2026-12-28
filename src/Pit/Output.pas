@@ -64,6 +64,8 @@ begin
   var Bytes := Pending.ToBytes;
   Pending.Clear;
   TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes));
+  // Someone at the other end of a pipe may be waiting
+  Flush(Output);
 end;
 
 function Buffer: TByteBuilder;
