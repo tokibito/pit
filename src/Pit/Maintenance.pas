@@ -21,6 +21,7 @@ uses
   Pit.Output,
   Pit.Pack,
   Pit.PackWriter,
+  Pit.RefLogs,
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
@@ -236,93 +237,225 @@ end;
 
 function PruneLimit(const Text: string): Int64;
 begin
-  var Now := TInstant.Now.ToUnixSeconds;
-  if (Text = 'now') or (Text = 'all') then
-    Exit(High(Int64));
-  if Text = 'never' then
-    Exit(-1);
   if Text = '' then
-    Exit(Now - 14 * 86400);
-  raise EPit.CreateFmt('the time ''%s'' is not supported: use now or never', [Text]);
+    TryParseAge('2.weeks.ago', Result)
+  else if not TryParseAge(Text, Result) then
+    raise EPit.CreateFmt('malformed expiration date ''%s''', [Text]);
+  // Nothing is older than that
+  if Result = 0 then
+    Result := -1;
 end;
 
-// Drops old entries of the logs: after 90 days, or after 30 days when the branch no longer has
-// the commit (gc.reflogExpire and gc.reflogExpireUnreachable)
+// Drops old entries of the logs
 procedure ExpireLogs(const Repo: TRepo);
-const
-  Day = 86400;
 begin
-  var Now := TInstant.Now.ToUnixSeconds;
   var Names: TArray<string> := ['HEAD'];
   for var Item in Repo.Refs.List do
     Names := Names + [Item.Name];
   for var Name in Names do
-  begin
-    if not Repo.Refs.HasLog(Name) then
-      Continue;
-    var Entries := Repo.Refs.ReadLog(Name);
-    var Reached: THashSet<TOid> := nil;
-    var Kept := TVec<TReflogEntry>.Create;
-    try
-      for var Entry in Entries do
-      begin
-        var Who: string;
-        var Email: string;
-        var Time: Int64;
-        var Zone: string;
-        SplitIdent(Entry.Who, Who, Email, Time, Zone);
-        if Time < Now - 90 * Day then
-          Continue;
-        if Time < Now - 30 * Day then
-        begin
-          var Tip: TOid;
-          if Reached = nil then
-            if Repo.Refs.TryRead(Name, Tip) and
-                Repo.Objects.TryPeel(Tip, TObjectKind.Commit, Tip) then
-              Reached := Reachable(Repo.Objects, [Tip])
-            else
-              Reached := THashSet<TOid>.Create;
-          if not Reached.Contains(Entry.NewId) then
-            Continue;
-        end;
-        Kept.Add(Entry);
-      end;
-    finally
-      if Reached <> nil then
-        Reached.Free;
-    end;
-    if Kept.Count < Length(Entries) then
-      Repo.Refs.RewriteLog(Name, Entries, Kept.ToArray);
-  end;
+    if Repo.Refs.HasLog(Name) then
+      ExpireLog(Repo, Name, DefaultExpiry(Repo, Name));
+end;
+
+// Whether there is so much to pack that it is worth it: more loose objects than gc.auto, or more
+// packs than gc.autoPackLimit
+function NeedsGc(const Repo: TRepo): Boolean;
+begin
+  var Limit := Repo.Config.GetInt('gc.auto', 6700);
+  if Limit <= 0 then
+    Exit(False);
+  var PackLimit := Repo.Config.GetInt('gc.autopacklimit', 50);
+  var Packs := 0;
+  for var Pack in Repo.Objects.Packs do
+    if not IsFile(Pack.Path + '.keep') then
+      Inc(Packs);
+  Result := (Length(Repo.Objects.LooseIds) > Limit) or (PackLimit > 0) and (Packs > PackLimit);
 end;
 
 function RunGc(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'prune=? no-prune q|quiet aggressive auto force window= depth= f'
+    'prune=? no-prune q|quiet aggressive auto force window= depth= f cruft no-cruft ' +
+        'keep-largest-pack'
   );
+  if Args.Has('keep-largest-pack') then
+    raise EPit.CreateError('unknown option `keep-largest-pack''', 129);
   var Repo := Context.Repo;
   Result := 0;
   if Args.Has('auto') then
   begin
-    var Limit := Repo.Config.GetInt('gc.auto', 6700);
-    if (Limit <= 0) or
-        (Length(Repo.Objects.LooseIds) < Limit) and
-        (Length(Repo.Objects.Packs) < 50) then
+    if not NeedsGc(Repo) then
       Exit;
+    if not Args.Has('quiet') then
+      Note(
+        'Auto packing the repository for optimum performance.'#10 +
+            'See "git help gc" for manual housekeeping.'
+      );
+  end;
+  // Only one at a time
+  var Lock: TLockFile := nil;
+  try
+    Lock := TLockFile.Create(Repo.GitPath('gc.pid'));
+  except
+    on EPit do
+      if Args.Has('auto') then
+        Exit
+      else if not Args.Has('force') then
+        raise EPit.Create('gc is already running (use --force if not)');
   end;
   ExpireLogs(Repo);
-  PackRefs(Repo);
+  if Repo.Config.Get('gc.packrefs', 'true').ToLower <> 'false' then
+    PackRefs(Repo);
   var Settings := PackSettings(Args);
   if Args.Has('aggressive') then
   begin
     Settings.Reuse := False;
-    Settings.Window := 50;
+    Settings.Window := Repo.Config.GetInt('gc.aggressivewindow', 250);
+    Settings.Depth := Repo.Config.GetInt('gc.aggressivedepth', 50);
   end;
   Repack(Repo, Settings, True);
   if not Args.Has('no-prune') then
-    PruneLoose(Repo, PruneLimit(Args.Get('prune')), False, False);
+  begin
+    var Age := Args.Get('prune');
+    if Age = '' then
+      Age := Repo.Config.Get('gc.pruneexpire');
+    PruneLoose(Repo, PruneLimit(Age), False, False);
+  end;
+  if Lock <> nil then
+    Lock.Release;
+end;
+
+{ maintenance }
+
+// Puts the loose objects into a pack of their own
+procedure PackLoose(const Repo: TRepo);
+begin
+  PrunePacked(Repo);
+  var Items: TArray<TPackItem> := [];
+  for var Id in Repo.Objects.LooseIds do
+  begin
+    var Item := Default(TPackItem);
+    Item.Id := Id;
+    Items := Items + [Item];
+  end;
+  if Length(Items) = 0 then
+    Exit;
+  SavePack(Repo.Objects, WritePack(Repo.Objects, Items, TPackSettings.Default));
+  Repo.Objects.Reload;
+  PrunePacked(Repo);
+end;
+
+function RunMaintenance(const Context: TContext): Integer;
+begin
+  if Length(Context.Arguments) = 0 then
+    raise EPit.CreateError('need a subcommand', 129);
+  var Verb := Context.Arguments[0];
+  var Rest := Copy(Context.Arguments, 1, Length(Context.Arguments));
+  var Repo := Context.Repo;
+  Result := 0;
+  case Verb of
+    'run':
+    begin
+      var Args := TArgs.Create(Rest, 'auto quiet no-quiet schedule= task=');
+      if Args.Has('auto') and Args.Has('schedule') then
+        raise EPit.Create('use at most one of --auto and --schedule=<frequency>');
+      case Args.Get('schedule') of
+        '', 'hourly', 'daily', 'weekly': ;
+      else
+        raise EPit.CreateFmt('unrecognized --schedule argument ''%s''', [Args.Get('schedule')]);
+      end;
+      var Tasks := Args.GetAll('task');
+      for var I := 0 to High(Tasks) do
+      begin
+        case Tasks[I] of
+          'gc', 'loose-objects', 'pack-refs', 'incremental-repack', 'commit-graph': ;
+          'prefetch': raise EPit.Create('the task ''prefetch'' is not supported');
+        else
+          raise EPit.CreateError('''' + Tasks[I] + ''' is not a valid task', 129);
+        end;
+        for var J := 0 to I - 1 do
+          if Tasks[J] = Tasks[I] then
+            raise EPit.CreateError(
+              'task ''' + Tasks[I] + ''' cannot be selected multiple times',
+              129
+            );
+      end;
+      if Length(Tasks) = 0 then
+      begin
+        // The settings turn tasks on; without them it is gc
+        for var Name in [
+          'gc',
+          'loose-objects',
+          'pack-refs',
+          'incremental-repack',
+          'commit-graph'
+        ] do
+          if Repo.Config.GetBool('maintenance.' + Name + '.enabled', Name = 'gc') then
+            Tasks := Tasks + [Name];
+      end;
+      for var Task in Tasks do
+        case Task of
+          'gc':
+          begin
+            var Options: TArray<string> := ['--quiet'];
+            if Args.Has('auto') then
+              Options := Options + ['--auto'];
+            Context.Arguments := Options;
+            RunGc(Context);
+          end;
+          'loose-objects':
+            if not Args.Has('auto') or
+                (Length(Repo.Objects.LooseIds) >=
+                Repo.Config.GetInt('maintenance.loose-objects.auto', 100)) then
+              PackLoose(Repo);
+          'pack-refs': PackRefs(Repo);
+          // The other two only make files that speed git up, which pit does not write
+        end;
+    end;
+    'register', 'unregister':
+    begin
+      var Args := TArgs.Create(Rest, 'config-file= force');
+      var Path := Args.Get('config-file', GlobalConfigPath);
+      var Folder := Repo.WorkTree;
+      if Folder = '' then
+        Folder := Repo.GitDir;
+      if Verb = 'register' then
+      begin
+        SetConfigValue(Repo.GitPath('config'), 'maintenance.auto', 'false');
+        if Repo.Config.Get('maintenance.strategy') = '' then
+          SetConfigValue(Repo.GitPath('config'), 'maintenance.strategy', 'incremental');
+      end;
+      var Global := TConfig.Create;
+      Global.LoadFile(Path);
+      var Known := TArray.Contains<string>(Global.GetAll('maintenance.repo'), Folder);
+      if Verb = 'register' then
+      begin
+        if not Known then
+          SetConfigValue(Path, 'maintenance.repo', Folder, True);
+        Exit;
+      end;
+      if not Known then
+      begin
+        if Args.Has('force') then
+          Exit;
+        raise EPit.CreateFmt('repository ''%s'' is not registered', [Folder]);
+      end;
+      var Edit := Default(TConfigEdit);
+      Edit.Unset := True;
+      Edit.All := True;
+      Edit.Filter :=
+          function(const Value: string): Boolean
+          begin
+            Result := Value = Folder;
+          end;
+      EditConfigValues(Path, 'maintenance.repo', Edit);
+    end;
+    'start', 'stop':
+      raise EPit.Create('scheduling by the system is not supported: use `maintenance run`');
+  else
+    raise EPit.CreateError('unknown subcommand: `' + Verb + '''', 129);
+  end;
 end;
 
 function RunRepack(const Context: TContext): Integer;
@@ -980,6 +1113,7 @@ end;
 procedure RegisterMaintenance;
 begin
   RegisterCommand('gc', 'Pack everything and remove what is not needed', RunGc);
+  RegisterCommand('maintenance', 'Keep the repository in shape', RunMaintenance);
   RegisterCommand('fsck', 'Check the objects and what they refer to', RunFsck);
   RegisterCommand('repack', 'Put objects into one pack', RunRepack);
   RegisterCommand('prune', 'Remove objects nothing refers to', RunPrune);

@@ -460,9 +460,15 @@ begin
   var Args := TArgs.Create(Context.Arguments, 'strict no-strict');
   var Repo := Context.Repo;
   var Data := ReadInput;
+  var IsLenient := False;
   var Fail: TProc<string> :=
       procedure(Text: string)
       begin
+        if IsLenient then
+        begin
+          Note('warning: tag input does not pass fsck: ' + Text);
+          Exit;
+        end;
         Note('error: tag input does not pass fsck: ' + Text);
         raise EPit.Create('tag on stdin did not pass our strict fsck check');
       end;
@@ -490,8 +496,9 @@ begin
     Fail('badTagName: invalid ''tag'' name: ' + LineAt(2).Substring(4));
   if not LineAt(3).StartsWith('tagger ') then
   begin
-    if not Args.Has('no-strict') then
-      Fail('missingTaggerEntry: invalid format - expected ''tagger'' line');
+    IsLenient := Args.Has('no-strict');
+    Fail('missingTaggerEntry: invalid format - expected ''tagger'' line');
+    IsLenient := False;
   end
   else
   begin
@@ -550,6 +557,70 @@ end;
 
 { merge-tree }
 
+// What a message of a merge is about, for programs: the paths, the kind and the message
+function MessageFields(const Text: string): TArray<string>;
+begin
+  var Kind := '';
+  var Paths: TArray<string> := [];
+  // Takes the text between two others
+  var Between: TFunc<string, string, string> :=
+      function(Start, Stop: string): string
+      begin
+        var At := Text.IndexOf(Start);
+        if At < 0 then
+          Exit('');
+        Result := Text.Substring(At + Length(Start));
+        if Stop <> '' then
+          Result := Result.Substring(0, (Result + Stop).IndexOf(Stop));
+      end;
+  var Line := Chomp(Text);
+  if Line.StartsWith('Auto-merging ') then
+  begin
+    Kind := 'Auto-merging';
+    Paths := [Line.Substring(13)];
+  end
+  else if Line.StartsWith('warning: Cannot merge binary files: ') then
+  begin
+    Kind := 'CONFLICT (binary)';
+    Paths := [Between('files: ', ' (')];
+  end
+  else if Line.StartsWith('CONFLICT (') then
+  begin
+    var Name := Between('CONFLICT (', '): ');
+    var Rest := Between('): ', '');
+    Kind := 'CONFLICT (' + Name + ')';
+    case Name of
+      'content', 'add/add':
+      begin
+        Kind := 'CONFLICT (contents)';
+        Paths := [Chomp(Between(' conflict in ', ''))];
+      end;
+      'rename/rename':
+        if Rest.Contains(' and to ') then
+          Paths := [
+            Rest.Substring(0, Rest.IndexOf(' renamed to ')),
+            Between(' renamed to ', ' in '),
+            Between(' and to ', ' in ')
+          ];
+      'modify/delete': Paths := [Rest.Substring(0, Rest.IndexOf(' deleted in '))];
+      'rename/delete':
+        Paths := [
+          Between(' renamed to ', ' in '),
+          Rest.Substring(0, Rest.IndexOf(' renamed to '))
+        ];
+      'file location':
+      begin
+        Kind := 'CONFLICT (directory rename suggested)';
+        var Old := Rest.Substring(0, Rest.IndexOf(' added in '));
+        if Rest.Contains(' renamed to ') then
+          Old := Rest.Substring(0, Rest.IndexOf(' renamed to '));
+        Paths := [Chomp(Between('be moved to ', '')).TrimRight(['.']), Old];
+      end;
+    end;
+  end;
+  Result := [Length(Paths).ToString] + Paths + [Kind, Text];
+end;
+
 function RunMergeTree(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -603,7 +674,10 @@ begin
           begin
             var Id: TOid;
             if not TryResolveCommit(Repo, Name, Id) then
-              raise EPit.CreateError(Name + ' - not something we can merge');
+            begin
+              Note('merge-tree: ' + Name + ' - not something we can merge');
+              raise EPit.CreateSilent(1);
+            end;
           end;
           Ours := ResolveCommit(Repo, OursName);
           Theirs := ResolveCommit(Repo, TheirsName);
@@ -645,8 +719,20 @@ begin
         if Args.Has('messages') or not Args.Has('no-messages') and not Result then
         begin
           Emit(Stop);
+          var Lines: TArray<string> := [];
           for var Text in Merged.Messages do
-            Emit(Text);
+            for var Line in Chomp(Text).Split([NewLine]) do
+              if Line.StartsWith('warning: Cannot merge binary') and (Length(Lines) > 0) then
+                // Before the line about the merge
+                Lines := Copy(Lines, 0, High(Lines)) + [Line + NewLine, Lines[High(Lines)]]
+              else
+                Lines := Lines + [Line + NewLine];
+          for var Text in Lines do
+            if WithZeros then
+              for var Field in MessageFields(Text) do
+                Emit(Field + Stop)
+            else
+              Emit(Text);
         end;
         if Args.Has('stdin') then
           Emit(Stop);

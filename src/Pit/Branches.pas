@@ -40,6 +40,7 @@ uses
   Pit.Pack,
   Pit.PathSpec,
   Pit.RefList,
+  Pit.RefLogs,
   Pit.Refs,
   Pit.Revisions,
   Pit.Status,
@@ -1210,60 +1211,12 @@ begin
         Arguments := Copy(Arguments, 1, Length(Arguments));
       end;
     end;
-  var Args := TArgs.Create(
-    Arguments,
-    'n|max-count= # expire= all'
-  );
+  if Verb <> 'show' then
+    Exit(RunLogVerb(Context, Verb, Arguments));
+  var Args := TArgs.Create(Arguments, 'n|max-count= #');
   var Repo := Context.Repo;
   var Names := Args.All;
   Result := 0;
-  case Verb of
-    'exists':
-    begin
-      if (Length(Names) <> 1) or not Repo.Refs.HasLog(Names[0]) then
-        Exit(1);
-      Exit;
-    end;
-    'expire':
-    begin
-      if Args.Has('all') then
-      begin
-        Names := ['HEAD'];
-        for var Item in Repo.Refs.List do
-          Names := Names + [Item.Name];
-      end;
-      if Args.Get('expire') <> 'now' then
-        raise EPit.CreateError('only --expire=now is supported');
-      for var Name in Names do
-      begin
-        var Full := FullRefName(Repo, Name);
-        if (Full <> '') and Repo.Refs.HasLog(Full) then
-          Repo.Refs.RewriteLog(Full, Repo.Refs.ReadLog(Full), []);
-      end;
-      Exit;
-    end;
-    'delete':
-    begin
-      for var Name in Names do
-      begin
-        var Open := Name.IndexOf('@{');
-        var Number: Integer;
-        if (Open < 0) or
-            not TryStrToInt(Name.Substring(Open + 2, Length(Name) - Open - 3), Number) then
-          raise EPit.CreateError('not a reflog: ' + Name);
-        var Full := FullRefName(Repo, Name.Substring(0, Open));
-        var Entries := Repo.Refs.ReadLog(Full);
-        var At := High(Entries) - Number;
-        if (At >= 0) and (Number >= 0) then
-          Repo.Refs.RewriteLog(
-            Full,
-            Entries,
-            Copy(Entries, 0, At) + Copy(Entries, At + 1, Length(Entries))
-          );
-      end;
-      Exit;
-    end;
-  end;
   var Name := 'HEAD';
   if Length(Names) > 0 then
     Name := Names[0];

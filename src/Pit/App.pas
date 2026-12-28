@@ -22,12 +22,14 @@ uses
   Pit.FastExport,
   Pit.Files,
   Pit.FormatPatch,
+  Pit.IndexCommands,
   Pit.Mail,
   Pit.MailMap,
   Pit.Maintenance,
   Pit.Merging,
   Pit.Misc,
   Pit.Notes,
+  Pit.ObjectCommands,
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
@@ -52,6 +54,8 @@ begin
   RegisterPlumbing;
   RegisterApply;
   RegisterMail;
+  RegisterObjectCommands;
+  RegisterIndexCommands;
   RegisterFastExport;
   RegisterShowBranch;
   RegisterRevList;

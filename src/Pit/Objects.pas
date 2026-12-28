@@ -94,6 +94,8 @@ type
     function PathOfLoose(const Id: TOid): string;
     // How much the object takes: of its file, or of its part of a pack
     function DiskSize(const Id: TOid): Int64;
+    // The object a packed one is stored as a difference to, or zero
+    function DeltaBase(const Id: TOid): TOid;
     property Directory: string read FDirectory;
     property Packs: TArray<TPack> read GetPacks;
   end;
@@ -411,6 +413,20 @@ begin
     if (Pack.OffsetAt(I) > Offset) and (Pack.OffsetAt(I) < Next) then
       Next := Pack.OffsetAt(I);
   Result := Next - Offset;
+end;
+
+function TObjectStore.DeltaBase(const Id: TOid): TOid;
+begin
+  Result := TOid.Zero;
+  var Pack: TPack;
+  var Position := FindPacked(Id, Pack);
+  if Position < 0 then
+    Exit;
+  var Entry := Pack.ReadEntry(Pack.OffsetAt(Position));
+  case Entry.EntryKind of
+    TPackEntryKind.OffsetDelta: Result := Pack.IdAtOffset(Entry.BaseOffset);
+    TPackEntryKind.RefDelta: Result := Entry.BaseId;
+  end;
 end;
 
 function TObjectStore.PathOfLoose(const Id: TOid): string;

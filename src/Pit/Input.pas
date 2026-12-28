@@ -15,6 +15,8 @@ function InputItems(WithZeros: Boolean): TArray<string>;
 // The next line, or False at the end. Reads no more than it needs when the input is a pipe that
 // another program writes to while it waits for answers
 function ReadInputLine(out Line: string): Boolean;
+// As ReadInputLine, or up to the next zero byte
+function ReadInputItem(WithZeros: Boolean; out Item: string): Boolean;
 
 implementation
 
@@ -79,13 +81,21 @@ end;
 
 function ReadInputLine(out Line: string): Boolean;
 begin
-  Line := '';
+  Result := ReadInputItem(False, Line);
+end;
+
+function ReadInputItem(WithZeros: Boolean; out Item: string): Boolean;
+begin
+  Item := '';
+  var StopByte := 10;
+  if WithZeros then
+    StopByte := 0;
   while True do
   begin
-    var Stop := IndexOfByte(Rest, 10, At);
+    var Stop := IndexOfByte(Rest, StopByte, At);
     if Stop >= 0 then
     begin
-      Line := TextOf(Rest, At, Stop - At);
+      Item := TextOf(Rest, At, Stop - At);
       At := Stop + 1;
       Exit(True);
     end;
@@ -93,7 +103,7 @@ begin
     begin
       Result := At < Length(Rest);
       if Result then
-        Line := TextOf(Rest, At, Length(Rest) - At);
+        Item := TextOf(Rest, At, Length(Rest) - At);
       At := Length(Rest);
       Exit;
     end;
