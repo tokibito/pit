@@ -46,6 +46,10 @@ type
     property Refs: TRefStore read FRefs;
   end;
 
+var
+  // Set by the unit for partial clones, which depends on this one
+  OnOpen: procedure(const Repo: TRepo);
+
 // The settings of `-c name=value`
 procedure ApplyOverrides(const Config: TConfig; const Overrides: TArray<string>);
 // Looks for the repository from the directory upwards
@@ -120,6 +124,9 @@ begin
   if FConfig.Get('extensions.refstorage', 'files') <> 'files' then
     raise EPit.Create('only the files backend of references is supported');
   FObjects := TObjectStore.Create(AGitDir + '/objects');
+  FObjects.ShallowPath := AGitDir + '/shallow';
+  if Assigned(OnOpen) then
+    OnOpen(Self);
   // The repository has the references: a strong reference back would keep both alive
   var Config := FConfig;
   FRefs := TRefStore.Create(
