@@ -35,6 +35,7 @@ uses
   Pit.Format,
   Pit.History,
   Pit.Ignore,
+  Pit.Interactive,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,
@@ -42,7 +43,9 @@ uses
   Pit.Patch,
   Pit.Refs,
   Pit.Repo,
+  Pit.Rerere,
   Pit.Revisions,
+  Pit.Stash,
   Pit.Status,
   Puy.Console,
   System.Classes,
@@ -95,11 +98,20 @@ function RunAdd(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add renormalize'
+    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add renormalize ' +
+        'p|patch i|interactive'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
+  if (Args.Has('patch') or Args.Has('interactive')) and Args.Has('dry-run') then
+    raise EPit.Create(
+      'options ''--dry-run'' and ''--interactive/--patch'' cannot be used together'
+    );
+  if Args.Has('patch') then
+    Exit(RunAddPatch(Context, Names));
+  if Args.Has('interactive') then
+    Exit(RunAddInteractive(Context, Names));
   Result := 0;
   if (Length(Names) = 0) and not Args.Has('all') and not Args.Has('update') and
       not Args.Has('renormalize') then
@@ -586,7 +598,7 @@ end;
 
 function RunReset(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'soft mixed hard keep q|quiet');
+  var Args := TArgs.Create(Context.Arguments, 'soft mixed hard keep q|quiet p|patch');
   var Repo := Context.Repo;
   var Names := Args.Free;
   var Target := 'HEAD';
@@ -604,6 +616,12 @@ begin
         not TIndex.Create(Repo.IndexPath, Repo.WorkTree).Contains(RepoPath(Repo, Names[0])) then
       raise UnknownRevision(Names[0]);
   var Paths := Names + Args.AfterDashes;
+  if Args.Has('patch') then
+  begin
+    if Args.Has('soft') or Args.Has('mixed') or Args.Has('hard') or Args.Has('keep') then
+      raise EPit.Create('options ''--patch'' and ''--{hard,mixed,soft}'' cannot be used together');
+    Exit(RunResetPatch(Repo, Target, Paths));
+  end;
   Result := 0;
   if Length(Paths) > 0 then
   begin
@@ -635,6 +653,7 @@ begin
     finally
       Files.Free;
     end;
+    Index.HasOtherEntries := True;
     Index.Save;
     if not Args.Has('quiet') and not Repo.Bare then
       ShowUnstaged(TWorkTree.Create(Repo), Index);
@@ -681,6 +700,7 @@ begin
       Checkout.Force(NewTree)
     else
       Checkout.ResetIndex(NewTree);
+    Index.HasOtherEntries := not Index.HasMovedFiles;
     Index.Save;
     if not Args.Has('hard') and not Args.Has('keep') and not Args.Has('quiet') then
       ShowUnstaged(Checkout.Tree, Index);
@@ -697,7 +717,12 @@ begin
       );
   end;
   if not Args.Has('soft') then
+  begin
     ClearOperation(Repo);
+    // What rerere has noted about the merge belongs to it
+    RemoveFile(Repo.GitPath('MERGE_RR'));
+    EndMergeAutoStash(Repo, False);
+  end;
 end;
 
 { diff, log, show }

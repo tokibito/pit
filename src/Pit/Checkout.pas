@@ -243,6 +243,7 @@ begin
     FTree.Remove(Path);
     FIndex.Remove(Path);
   end;
+  FIndex.HasMovedFiles := True;
   CheckoutAttributes(FRepo).UseTree(NewTree);
   for var Change in Written.ToArray do
   begin
@@ -269,6 +270,7 @@ begin
   finally
     Wanted.Free;
   end;
+  FIndex.HasMovedFiles := True;
   CheckoutAttributes(FRepo).UseTree(NewTree);
   for var Item in Files do
   begin

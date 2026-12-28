@@ -25,6 +25,7 @@ uses
   Pit.Pack,
   Pit.PackWriter,
   Pit.Platform,
+  Pit.Rebase,
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
@@ -581,7 +582,7 @@ function RunPull(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    FetchFlags + 'r|rebase no-rebase ff ff-only no-ff no-edit e|edit'
+    FetchFlags + 'r|rebase=? no-rebase ff ff-only no-ff no-edit e|edit autostash no-autostash'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -614,7 +615,22 @@ begin
   var CanForward := Head.IsZero or IsAncestor(Repo.Objects, Head, Target);
   var IsCurrent := not Head.IsZero and IsAncestor(Repo.Objects, Target, Head);
   var Setting := Repo.Config.Get('pull.rebase');
-  var WantsRebase := Args.Has('rebase') or not Args.Has('no-rebase') and (Setting = 'true');
+  if Args.Has('rebase') then
+    Setting := Args.Get('rebase').ToLower;
+  var RebaseOptions: TArray<string> := [];
+  case Setting of
+    'merges', 'm': RebaseOptions := ['--rebase-merges'];
+    'interactive', 'i': RebaseOptions := ['--interactive'];
+  end;
+  var WantsRebase := (Args.Has('rebase') or not Args.Has('no-rebase')) and
+      ((Length(RebaseOptions) > 0) or (Setting = 'true') or
+      Args.Has('rebase') and (Setting = ''));
+  if Args.Has('autostash') then
+    RebaseOptions := RebaseOptions + ['--autostash']
+  else if Args.Has('no-autostash') then
+    RebaseOptions := RebaseOptions + ['--no-autostash'];
+  var AutoStash := (Args.Has('autostash') or Repo.Config.GetBool('merge.autostash', False)) and
+      not Args.Has('no-autostash');
   var OnlyForward := Args.Has('ff-only') or (Repo.Config.Get('pull.ff') = 'only');
   if not CanForward and not IsCurrent then
   begin
@@ -629,7 +645,7 @@ begin
   end;
   if WantsRebase and not CanForward then
   begin
-    Exit(RebaseForPull(Context, Target, Action));
+    Exit(RebaseForPull(Context, Target, Action, RebaseOptions));
   end;
   var Branch := Repo.Refs.HeadBranch;
   var Message := 'Merge ' + Words;
@@ -641,7 +657,8 @@ begin
     Action,
     Message + NewLine,
     Args.Has('no-ff'),
-    Args.Has('quiet')
+    Args.Has('quiet'),
+    AutoStash
   );
 end;
 

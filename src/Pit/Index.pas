@@ -54,6 +54,10 @@ type
     function ToBytes: TBytes;
     function MayHideChange(const Entry: TIndexEntry): Boolean;
   public
+    // For the hook post-index-change: the files were brought up to date with it, or entries were
+    // changed that the files may not fit to
+    HasMovedFiles: Boolean;
+    HasOtherEntries: Boolean;
     // WorkTree is where the files are, or empty when there are none. Only an index that was read
     // with Lock can be saved. No other process can change the file from then on until it is saved
     // or the object goes away.
@@ -99,6 +103,8 @@ type
 var
   // The name that the contents of a file of the work tree get when they are stored
   HashStored: THashStored;
+  // Told about each index that was written
+  IndexSaved: reference to procedure(const Path: string; MovedFiles, OtherEntries: Boolean);
 
 function MakeEntry(
   const Path: string;
@@ -317,6 +323,8 @@ begin
     raise EPit.Create('BUG: the index is saved without the lock it was read with');
   FState := FLock.Commit(ToBytes);
   FLock := nil;
+  if Assigned(IndexSaved) then
+    IndexSaved(FPath, HasMovedFiles, HasOtherEntries);
 end;
 
 procedure TIndex.SaveTo(const Path: string);
@@ -346,7 +354,11 @@ begin
     var State := StateOf(FPath);
     if (State.Exists = FState.Exists) and (State.Inode = FState.Inode) and
         (State.Size = FState.Size) and (State.Modified = FState.Modified) then
+    begin
       FState := Lock.Commit(ToBytes);
+      if Assigned(IndexSaved) then
+        IndexSaved(FPath, False, False);
+    end;
   except
     // Only a cache: another process may hold the lock, or the directory may be read-only
     on EPit do

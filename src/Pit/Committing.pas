@@ -25,6 +25,8 @@ type
     // the new commit would push out the ones of another process.
     Head: TOid;
     Author: string;
+    // Empty for the usual one
+    Committer: string;
     Message: string;
     // The start of the log entry, such as `commit (amend)`
     Action: string;
@@ -36,6 +38,10 @@ type
     ShowDate: Boolean;
   end;
 
+var
+  // The start of the log entry in place of the one of the command, while another command uses it
+  LogAction: string;
+
 // How the options `S|gpg-sign=? no-gpg-sign` of a command want commits to be signed
 function SigningOf(const Args: TArgs): TSigning;
 // Stores the commit, signed when it is wanted, and returns its name
@@ -44,8 +50,8 @@ function StoreCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
 function MakeCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
 // `[main 1234567] subject` and the changed files
 procedure ShowCommitted(const Repo: TRepo; const Id: TOid; ShowDate, IsInitial: Boolean);
-// Lets the user edit a text in an editor
-function EditText(const Repo: TRepo; const Path, Text: string): string;
+// Lets the user edit a text in an editor, which is the one of the configuration without a given one
+function EditText(const Repo: TRepo; const Path, Text: string; const Given: string = ''): string;
 // Removes what an unfinished merge, cherry-pick or revert has left
 procedure ClearOperation(const Repo: TRepo);
 
@@ -66,13 +72,14 @@ uses
 
 procedure ClearOperation(const Repo: TRepo);
 const
-  Names: array[0..5] of string = (
+  Names: array[0..6] of string = (
     'MERGE_HEAD',
     'MERGE_MSG',
     'MERGE_MODE',
     'CHERRY_PICK_HEAD',
     'REVERT_HEAD',
-    'SQUASH_MSG'
+    'SQUASH_MSG',
+    'AUTO_MERGE'
   );
 begin
   for var Name in Names do
@@ -127,11 +134,14 @@ end;
 
 function StoreCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
 begin
+  var Committer := Details.Committer;
+  if Committer = '' then
+    Committer := Repo.CommitterIdent;
   var Data := BuildCommit(
     Details.Tree,
     Details.Parents,
     Details.Author,
-    Repo.CommitterIdent,
+    Committer,
     Details.Message
   );
   if WantsSignature(
@@ -154,10 +164,12 @@ begin
     ShowCommitted(Repo, Result, Details.ShowDate, IsInitial);
 end;
 
-function EditText(const Repo: TRepo; const Path, Text: string): string;
+function EditText(const Repo: TRepo; const Path, Text, Given: string): string;
 begin
   WriteText(Path, Text);
-  var Editor := EnvVar('GIT_EDITOR');
+  var Editor := Given;
+  if Editor = '' then
+    Editor := EnvVar('GIT_EDITOR');
   if Editor = '' then
     Editor := Repo.Config.Get('core.editor', EnvVar('VISUAL'));
   if Editor = '' then

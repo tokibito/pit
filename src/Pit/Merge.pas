@@ -13,10 +13,28 @@ uses
   System.SysUtils;
 
 type
-  TConflictStyle = (Merge, Diff3);
+  TConflictStyle = (Merge, Diff3, ZDiff3);
 
   // Which side a conflict in a text is resolved to
   TFavor = (None, Ours, Theirs, Union);
+
+  // Which changes of spaces do not count in a merge
+  TSpaceMode = (Exact, Change, All, AtEol, CrAtEol);
+
+  // The choices of `-X` besides `ours` and `theirs`
+  TStrategyChoices = record
+    Space: TSpaceMode;
+    // Myers in place of the usual one
+    UsesMyers: Boolean;
+    // Files are compared as they would be stored today
+    Renormalize: Boolean;
+    // From 1 to 100; 0 for the usual one
+    RenameScore: Integer;
+    NoRenames: Boolean;
+    // One history has the files of the other one in a directory. An empty path is looked for
+    Subtree: Boolean;
+    SubtreePath: string;
+  end;
 
   TMergeLabels = record
     Base, Ours, Theirs: string;
@@ -31,6 +49,7 @@ type
     Labels: TMergeLabels;
     Style: TConflictStyle;
     Favor: TFavor;
+    Choices: TStrategyChoices;
     // How deep in the merge of merge bases this is
     Depth: Integer;
     // Added to the length of the marks, for a result that is merged once more
@@ -71,6 +90,8 @@ type
 var
   // nil to merge all files as text
   MergeDriver: TMergeDriver;
+  // A blob as its file would be stored now, for the choice Renormalize
+  StoreAgain: reference to function(const Path: string; const Data: TBytes): TBytes;
 
 function MergeTrees(
   const Objects: TObjectStore;
@@ -214,14 +235,29 @@ end;
 // The parts of the result, from the changes of both sides
 function MergeParts(
   const Base, Ours, Theirs: TArray<Integer>;
-  Refine: Boolean
+  Style: TConflictStyle;
+  Algorithm: TDiffAlgorithm
 ): TArray<TPart>;
 begin
+  var Refine := Style = TConflictStyle.Merge;
   // Without the text of the lines runs always go as far down as they can: the indentation only
   // matters for what is shown to people
   var Parts := TVec<TPart>.Create;
-  var A := CompareNumbers(Base, Ours, nil, nil, TDiffAlgorithm.Histogram);
-  var B := CompareNumbers(Base, Theirs, nil, nil, TDiffAlgorithm.Histogram);
+  var A := CompareNumbers(Base, Ours, nil, nil, Algorithm);
+  var B := CompareNumbers(Base, Theirs, nil, nil, Algorithm);
+  // Lines that nobody has changed are taken from ours: with a TSpaceMode they can differ
+  var AddCommon: TProc<Integer, Integer, Integer> :=
+      procedure(First, Start, Stop: Integer)
+      begin
+        var Shift := 0;
+        if First > 0 then
+          Shift := A[First - 1].NewStart + A[First - 1].NewCount - A[First - 1].OldStart -
+              A[First - 1].OldCount;
+        var Part := MakePart(0, Start, Stop);
+        Part.OursStart := Start + Shift;
+        Part.OursStop := Stop + Shift;
+        Parts.Add(Part);
+      end;
   var I := 0;
   var J := 0;
   var At := 0;
@@ -255,7 +291,7 @@ begin
     end;
     // Runs of one side only are next to each other in the base and stay separate
     if Start > At then
-      Parts.Add(MakePart(0, At, Start));
+      AddCommon(FirstA, At, Start);
     var Part := Default(TPart);
     Part.BaseStart := Start;
     Part.BaseStop := Stop;
@@ -286,16 +322,86 @@ begin
       Part.IsConflict := True;
       if Refine then
         SplitConflict(Part, Ours, Theirs, Parts)
+      else if Style = TConflictStyle.ZDiff3 then
+      begin
+        // What both sides have in common at the start and at the end
+        var Head := Part.OursStart;
+        while (Part.OursStart < Part.OursStop) and (Part.TheirsStart < Part.TheirsStop) and
+            (Ours[Part.OursStart] = Theirs[Part.TheirsStart]) do
+        begin
+          Inc(Part.OursStart);
+          Inc(Part.TheirsStart);
+        end;
+        var Tail := Part.OursStop;
+        while (Part.OursStart < Part.OursStop) and (Part.TheirsStart < Part.TheirsStop) and
+            (Ours[Part.OursStop - 1] = Theirs[Part.TheirsStop - 1]) do
+        begin
+          Dec(Part.OursStop);
+          Dec(Part.TheirsStop);
+        end;
+        if Part.OursStart > Head then
+          Parts.Add(MakePart(CommonSide, Head, Part.OursStart));
+        Parts.Add(Part);
+        if Part.OursStop < Tail then
+          Parts.Add(MakePart(CommonSide, Part.OursStop, Tail));
+      end
       else
         Parts.Add(Part);
     end;
     At := Stop;
   end;
   if At < Length(Base) then
-    Parts.Add(MakePart(0, At, Length(Base)));
+    AddCommon(Length(A), At, Length(Base));
   Result := Parts.ToArray;
   if Refine then
     Result := JoinConflicts(Result);
+end;
+
+// A line as it is compared
+function WithoutSpaces(const Line: string; Mode: TSpaceMode): string;
+begin
+  if Mode = TSpaceMode.Exact then
+    Exit(Line);
+  // The mark for a last line without a line break stays
+  var Text := Line;
+  var Mark := '';
+  var Break_ := Text.IndexOf(#10);
+  if Break_ >= 0 then
+  begin
+    Mark := Text.Substring(Break_);
+    Text := Text.Substring(0, Break_);
+  end;
+  case Mode of
+    TSpaceMode.CrAtEol: Text := Text.TrimRight([#13]);
+    TSpaceMode.AtEol: Text := Text.TrimRight([' ', #9, #13, #11, #12]);
+    TSpaceMode.All:
+      Text := Text.Replace(' ', '')
+          .Replace(#9, '')
+          .Replace(#13, '')
+          .Replace(#11, '')
+          .Replace(
+            #12,
+            ''
+          );
+    TSpaceMode.Change:
+    begin
+      Text := Text.TrimRight([' ', #9, #13, #11, #12]);
+      var Joined := '';
+      var InSpace := False;
+      for var C in Text do
+        if (C = ' ') or (C >= #9) and (C <= #13) then
+          InSpace := True
+        else
+        begin
+          if InSpace then
+            Joined := Joined + ' ';
+          InSpace := False;
+          Joined := Joined + C;
+        end;
+      Text := Joined;
+    end;
+  end;
+  Result := Text + Mark;
 end;
 
 function MergeTexts(const Base, Ours, Theirs: TBytes; const Options: TMergeOptions): TTextMerge;
@@ -307,13 +413,17 @@ begin
     TTextLines.Create(Ours, Utf8),
     TTextLines.Create(Theirs, Utf8)
   ];
-  var Numbers := NumberLines(Texts);
-  var Parts := MergeParts(
-    Numbers[0],
-    Numbers[1],
-    Numbers[2],
-    Options.Style = TConflictStyle.Merge
+  var Numbers := NumberLines(
+    Texts,
+    function(Line: string): string
+    begin
+      Result := WithoutSpaces(Line, Options.Choices.Space);
+    end
   );
+  var Algorithm := TDiffAlgorithm.Histogram;
+  if Options.Choices.UsesMyers then
+    Algorithm := TDiffAlgorithm.Myers;
+  var Parts := MergeParts(Numbers[0], Numbers[1], Numbers[2], Options.Style, Algorithm);
   var Target := TByteBuilder.Create;
   // Lines of a conflict always end with a line break
   var AddLines: TProc<Integer, Integer, Integer, Boolean> :=
@@ -339,7 +449,11 @@ begin
     if not Part.IsConflict then
     begin
       case Part.Side of
-        0: AddLines(0, Part.BaseStart, Part.BaseStop, False);
+        0:
+          if Options.Choices.Space = TSpaceMode.Exact then
+            AddLines(0, Part.BaseStart, Part.BaseStop, False)
+          else
+            AddLines(1, Part.OursStart, Part.OursStop, False);
         1, CommonSide: AddLines(1, Part.OursStart, Part.OursStop, False);
       else
         AddLines(2, Part.TheirsStart, Part.TheirsStop, False);
@@ -367,7 +481,7 @@ begin
     Inc(Result.Conflicts);
     AddMark('<', Options.Labels.Ours);
     AddLines(1, Part.OursStart, Part.OursStop, True);
-    if Options.Style = TConflictStyle.Diff3 then
+    if Options.Style <> TConflictStyle.Merge then
     begin
       AddMark('|', Options.Labels.Base);
       AddLines(0, Part.BaseStart, Part.BaseStop, True);
@@ -638,6 +752,12 @@ begin
     BaseData := FObjects.ReadBlob(Base.Id);
   var OurData := FObjects.ReadBlob(Ours.Id);
   var TheirData := FObjects.ReadBlob(Theirs.Id);
+  if FOptions.Choices.Renormalize and Assigned(StoreAgain) then
+  begin
+    BaseData := StoreAgain(Path, BaseData);
+    OurData := StoreAgain(Path, OurData);
+    TheirData := StoreAgain(Path, TheirData);
+  end;
   var Options := FOptions;
   Options.MoreMarks := FMoreMarks;
   // The names of the file when they are not the same
@@ -1331,20 +1451,28 @@ begin
     FFiles.Add(Item.Path, VersionOf(Item.Mode, Item.Id));
     FSides.Add(Item.Path, 1);
   end;
-  var OurRenames := DetectRenames(
-    FObjects,
-    OurChanges,
-    DefaultRenameScore,
-    False,
-    RelevantFor(TheirChanges)
-  );
-  var TheirRenames := DetectRenames(
-    FObjects,
-    TheirChanges,
-    DefaultRenameScore,
-    False,
-    RelevantFor(OurChanges)
-  );
+  var OurRenames := OurChanges;
+  var TheirRenames := TheirChanges;
+  if not FOptions.Choices.NoRenames then
+  begin
+    var Score := FOptions.Choices.RenameScore;
+    if Score = 0 then
+      Score := DefaultRenameScore;
+    OurRenames := DetectRenames(
+      FObjects,
+      OurChanges,
+      Score,
+      False,
+      RelevantFor(TheirChanges)
+    );
+    TheirRenames := DetectRenames(
+      FObjects,
+      TheirChanges,
+      Score,
+      False,
+      RelevantFor(OurChanges)
+    );
+  end;
   if FOptions.Depth = 0 then
   begin
     var TheirFiles := FlattenTree(FObjects, Theirs);
@@ -1418,13 +1546,155 @@ begin
     Result.Messages := Result.Messages + [FMessages[Path]];
 end;
 
+{ Subtrees }
+
+// The entry of a tree at a path, or zero
+function TreeAt(const Objects: TObjectStore; const Tree: TOid; const Path: string): TOid;
+begin
+  Result := Tree;
+  for var Part in Path.Split(['/']) do
+  begin
+    if Part = '' then
+      Continue;
+    var Next := TOid.Zero;
+    for var Entry in Objects.ReadTree(Result) do
+      if (Entry.Name = Part) and Entry.IsTree then
+        Next := Entry.Id;
+    if Next.IsZero then
+      Exit(Next);
+    Result := Next;
+  end;
+end;
+
+// The tree with another one in place of a directory
+function Splice(const Objects: TObjectStore; const Tree, New: TOid; const Path: string): TOid;
+begin
+  if Path = '' then
+    Exit(New);
+  var Name := Path;
+  var Rest := '';
+  if Path.Contains('/') then
+  begin
+    Name := Path.Substring(0, Path.IndexOf('/'));
+    Rest := Path.Substring(Path.IndexOf('/') + 1);
+  end;
+  var Entries: TArray<TTreeEntry> := [];
+  var Old := EmptyTree;
+  for var Entry in Objects.ReadTree(Tree) do
+    if Entry.Name <> Name then
+      Entries := Entries + [Entry]
+    else if Entry.IsTree then
+      Old := Entry.Id;
+  var Item := Default(TTreeEntry);
+  Item.Mode := ModeTree;
+  Item.Name := Name;
+  Item.Id := Splice(Objects, Old, New, Rest);
+  Entries := Entries + [Item];
+  SortTree(Entries);
+  Result := Objects.Write(TObjectKind.Tree, BuildTree(Entries));
+end;
+
+// How much two directories look like the same one
+function Likeness(const Objects: TObjectStore; const A, B: TOid): Integer;
+begin
+  Result := 0;
+  var Others := TDictionary<string, TTreeEntry>.Create;
+  try
+    for var Entry in Objects.ReadTree(A) do
+      Others.Add(Entry.Name, Entry);
+    Dec(Result, Others.Count);
+    for var Entry in Objects.ReadTree(B) do
+    begin
+      var Other: TTreeEntry;
+      if not Others.TryGetValue(Entry.Name, Other) or (Other.IsTree <> Entry.IsTree) then
+        Dec(Result)
+      else if Other.Id = Entry.Id then
+        Inc(Result, 6)
+      else
+        Inc(Result, 3);
+    end;
+  finally
+    Others.Free;
+  end;
+end;
+
+// The directory of a tree that is most like the other tree, when it is more so than the top
+function FindLikeness(
+  const Objects: TObjectStore;
+  const Tree, Other: TOid;
+  out Path: string
+): Integer;
+const
+  MaxDepth = 4;
+begin
+  var Best := Likeness(Objects, Tree, Other);
+  var Found := '';
+  var Look: TProc<TOid, string, Integer> := nil;
+  Look :=
+      procedure(Id: TOid; Folder: string; Depth: Integer)
+      begin
+        for var Entry in Objects.ReadTree(Id) do
+        begin
+          if not Entry.IsTree then
+            Continue;
+          var Name := JoinPath(Folder, Entry.Name);
+          var Score := Likeness(Objects, Entry.Id, Other);
+          if Score > Best then
+          begin
+            Best := Score;
+            Found := Name;
+          end;
+          if Depth < MaxDepth then
+            Look(Entry.Id, Name, Depth + 1);
+        end;
+      end;
+  Look(Tree, '', 1);
+  Path := Found;
+  Result := Best;
+end;
+
+// The other tree in the shape of ours: moved into a directory, or taken out of one
+function ShiftTree(
+  const Objects: TObjectStore;
+  const Ours, Other: TOid;
+  const Path: string
+): TOid;
+begin
+  if Path <> '' then
+  begin
+    var Name := Path.TrimRight(['/']);
+    if not TreeAt(Objects, Ours, Name).IsZero then
+      Exit(Splice(Objects, Ours, Other, Name));
+    Result := TreeAt(Objects, Other, Name);
+    if Result.IsZero then
+      Result := Other;
+    Exit;
+  end;
+  var Inside: string;
+  var Outside: string;
+  var InScore := FindLikeness(Objects, Ours, Other, Inside);
+  var OutScore := FindLikeness(Objects, Other, Ours, Outside);
+  if (Inside <> '') and (InScore >= OutScore) then
+    Exit(Splice(Objects, Ours, Other, Inside));
+  if Outside <> '' then
+    Exit(TreeAt(Objects, Other, Outside));
+  Result := Other;
+end;
+
 function MergeTrees(
   const Objects: TObjectStore;
   const Base, Ours, Theirs: TOid;
   const Options: TMergeOptions
 ): TTreeMerge;
 begin
-  Result := TTreeMerger.Create(Objects, Options).Run(Base, Ours, Theirs);
+  var OldTree := Base;
+  var TheirTree := Theirs;
+  if Options.Choices.Subtree then
+  begin
+    OldTree := ShiftTree(Objects, Ours, Base, Options.Choices.SubtreePath);
+    TheirTree := ShiftTree(Objects, Ours, Theirs, Options.Choices.SubtreePath);
+  end;
+  Result := TTreeMerger.Create(Objects, Options).Run(OldTree, Ours, TheirTree);
 end;
 
 type

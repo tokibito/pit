@@ -65,7 +65,11 @@ function CompareNumbers(
 ): TArray<THunk>;
 
 // Gives the lines of several texts numbers that are equal for equal lines
-function NumberLines(const Texts: array of TTextLines): TArray<TArray<Integer>>;
+function NumberLines(
+  const Texts: array of TTextLines;
+  // What counts of a line. nil for all of it
+  const KeyOf: TFunc<string, string> = nil
+): TArray<TArray<Integer>>;
 
 // The heading after the second @@: the last line before the hunk that looks like the start of a
 // function, that is with a letter, `_` or `$` in the first column
@@ -147,7 +151,10 @@ begin
     Inc(Result, Hunk.OldCount);
 end;
 
-function NumberLines(const Texts: array of TTextLines): TArray<TArray<Integer>>;
+function NumberLines(
+  const Texts: array of TTextLines;
+  const KeyOf: TFunc<string, string>
+): TArray<TArray<Integer>>;
 begin
   SetLength(Result, Length(Texts));
   var Numbers := TDictionary<string, Integer>.Create;
@@ -160,10 +167,13 @@ begin
       for var I := 0 to High(Items) do
       begin
         var Number: Integer;
-        if not Numbers.TryGetValue(Items[I], Number) then
+        var Key := Items[I];
+        if Assigned(KeyOf) then
+          Key := KeyOf(Key);
+        if not Numbers.TryGetValue(Key, Number) then
         begin
           Number := Numbers.Count;
-          Numbers.Add(Items[I], Number);
+          Numbers.Add(Key, Number);
         end;
         Line[I] := Number;
       end;

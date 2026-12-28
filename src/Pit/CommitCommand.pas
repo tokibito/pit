@@ -13,12 +13,14 @@ uses
   Pit.Basic,
   Pit.Changes,
   Pit.Command,
+  Pit.CommitMessage,
   Pit.Committing,
   Pit.Dates,
   Pit.Files,
   Pit.History,
   Pit.Hooks,
   Pit.Index,
+  Pit.Interactive,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,
@@ -28,11 +30,14 @@ uses
   Pit.Platform,
   Pit.Refs,
   Pit.Repo,
+  Pit.Rerere,
   Pit.Revisions,
+  Pit.Stash,
   Pit.Status,
   Pit.Trailers,
   Pit.WorkTree,
   Puy.OS,
+  System.Generics.Collections,
   System.SysUtils;
 
 const
@@ -41,8 +46,8 @@ const
       'c|reedit-message= author= date= q|quiet n|no-verify e|edit no-edit i|include o|only ' +
       's|signoff reset-author dry-run v|verbose S|gpg-sign=? no-gpg-sign status no-status ' +
       't|template= cleanup= trailer= fixup= squash= pathspec-from-file= pathspec-file-nul ' +
-      'short porcelain long branch z|null u|untracked-files=? no-post-rewrite';
-  MessageFile = 'COMMIT_EDITMSG';
+      'short porcelain long branch z|null u|untracked-files=? no-post-rewrite ' +
+      'p|patch interactive';
 
 function ReadMessageFile(const Context: TContext; const Name: string): string;
 begin
@@ -129,120 +134,105 @@ begin
   );
 end;
 
-// The identity without the time
-function WhoOf(const Ident: string): string;
-begin
-  Result := Ident.Substring(0, Ident.LastIndexOf('>') + 1);
-end;
+function RunCommit(const Context: TContext): Integer; forward;
 
-// What the status says about the commit, for the comments in the editor
-function StatusText(const Status: TStatus): string;
+// `commit -p`: the index is as it was before when the commit fails
+function CommitChosen(const Context: TContext; const Args: TArgs): Integer;
 begin
-  Result := '';
-  var Shown := TextOf(
-    CaptureOutput(
-      procedure
-      begin
-        Status.ShowLong(True);
-      end
-    )
-  );
-  for var Line in Chomp(Shown).Split([NewLine]) do
-    if (not Line.StartsWith('  (') or Line.Contains('git pull') or Line.Contains('git push')) and
-        not Line.StartsWith('nothing to commit') and
-        not Line.StartsWith('nothing added to commit') and
-        not Line.StartsWith('no changes added to commit') then
-      Result := Result + Line + NewLine;
+  var Repo := Context.Repo;
+  if Args.Has('all') then
+    raise EPit.Create(
+      'options ''-a/--all'' and ''-p/--patch'' cannot be used together'
+    );
+  var Paths := Args.All;
+  var Rest: TArray<string> := [];
+  // The paths only say what to ask about
+  for var Text in Context.Arguments do
+  begin
+    if Text = '--' then
+      Break;
+    if (Text = '--patch') or (Text = '--interactive') or
+        TArray.Contains<string>(Args.Free, Text) then
+      Continue;
+    if Text.StartsWith('-') and not Text.StartsWith('--') and Text.Contains('p') and
+        ((Text.IndexOf('m') < 0) or (Text.IndexOf('p') < Text.IndexOf('m'))) then
+    begin
+      if Text <> '-p' then
+        Rest := Rest + [Text.Remove(Text.IndexOf('p'), 1)];
+      Continue;
+    end;
+    Rest := Rest + [Text];
+  end;
+  var Before: TBytes := [];
+  var HadIndex := IsFile(Repo.IndexPath);
+  if HadIndex then
+    Before := ReadFile(Repo.IndexPath);
+  if Args.Has('interactive') then
+    RunAddInteractive(Context, Paths)
+  else
+    RunAddPatch(Context, Paths);
+  Context.Arguments := Rest;
+  Result := 1;
+  try
+    Result := RunCommit(Context);
+  finally
+    if Result <> 0 then
+      if HadIndex then
+        TLockFile.Create(Repo.IndexPath).Commit(Before)
+      else
+        RemoveFile(Repo.IndexPath);
+  end;
 end;
 
 type
-  // What the user sees below the message
-  THints = record
-    Mode: TCleanup;
-    Comment: string;
-    Verbose: Boolean;
-    MayBeEmpty: Boolean;
-    // MERGE_HEAD or CHERRY_PICK_HEAD, or empty
-    Operation: string;
-    Author, Committer: string;
-    // Empty when nobody has chosen it
-    Date: string;
-    Changes: TArray<TChange>;
+  // `--fixup` and `--squash`: a commit that `rebase --autosquash` melts into another one
+  TMelting = record
+    IsGiven: Boolean;
+    Target: TCommit;
+    // fixup, amend, reword or squash
+    Kind: string;
   end;
 
-function ScissorsText(const Comment: string): string;
+function MeltingOf(const Repo: TRepo; const Args: TArgs): TMelting;
 begin
-  Result := ScissorsLine(Comment).Substring(2) +
-      #10'Do not modify or remove the line above.'#10'Everything below it will be ignored.'#10;
-end;
-
-function HintText(const Repo: TRepo; const Hints: THints; const Status: TStatus): string;
-begin
-  var C := Hints.Comment;
-  if Hints.Operation = '' then
-    Result := NewLine
-  else
-  begin
-    var Name := 'merge';
-    if Hints.Operation <> 'MERGE_HEAD' then
-      Name := 'cherry-pick';
-    Result := CommentLines(
-      NewLine + 'It looks like you may be committing a ' + Name + '.'#10 +
-          'If this is not correct, please run'#10#9'git update-ref -d ' + Hints.Operation +
-          #10'and try again.'#10,
-      C
-    ) + NewLine + NewLine;
-  end;
-  var Lines := '';
-  case Hints.Mode of
-    TCleanup.Strip:
-    begin
-      Lines := 'Please enter the commit message for your changes. Lines starting'#10'with ''' + C +
-          ''' will be ignored';
-      if not Hints.MayBeEmpty then
-        Lines := Lines + ', and an empty message aborts the commit';
-      Lines := Lines + '.' + NewLine;
-    end;
-    TCleanup.Scissors:
-      if Hints.Operation = '' then
-        Lines := ScissorsText(C);
-  else
-    Lines := 'Please enter the commit message for your changes. Lines starting'#10'with ''' + C +
-        ''' will be kept; you may remove them yourself if you want to.'#10;
-    if not Hints.MayBeEmpty then
-      Lines := Lines + 'An empty message aborts the commit.'#10;
-  end;
-  Result := Result + CommentLines(Lines, C);
-  var Text: string := NewLine;
-  if WhoOf(Hints.Author) <> WhoOf(Hints.Committer) then
-    Text := Text + 'Author:    ' + WhoOf(Hints.Author) + NewLine;
-  if Hints.Date <> '' then
-    Text := Text + 'Date:      ' + Hints.Date + NewLine;
-  if Text <> NewLine then
-    Text := Text + NewLine;
-  Result := Result + CommentLines(Text + StatusText(Status), C);
-  if not Hints.Verbose then
+  Result := Default(TMelting);
+  if not Args.Has('fixup') and not Args.Has('squash') then
     Exit;
-  Result := Result + CommentLines(ScissorsText(C), C);
-  var Options := TShowOptions.Default;
-  Options.Patch := True;
-  Result := Result + TextOf(
-    CaptureOutput(
-      procedure
-      begin
-        ShowChanges(Repo, Hints.Changes, Options);
-      end
-    )
-  );
-end;
-
-// Whether nothing is left but lines that were added by --signoff
-function IsEmptyMessage(const Text: string): Boolean;
-begin
-  for var Line in Text.Split([NewLine]) do
-    if (Line.Trim <> '') and not Line.StartsWith('Signed-off-by: ') then
-      Exit(False);
-  Result := True;
+  if Args.Has('fixup') and Args.Has('squash') then
+    raise EPit.Create('options ''--squash'' and ''--fixup'' cannot be used together');
+  Result.IsGiven := True;
+  Result.Kind := 'squash';
+  var Name := Args.Get('squash');
+  if Args.Has('fixup') then
+  begin
+    Result.Kind := 'fixup';
+    Name := Args.Get('fixup');
+    if Args.Has('reuse-message') then
+      raise EPit.Create('options ''-C'' and ''--fixup'' cannot be used together');
+    if Args.Has('file') then
+      raise EPit.Create('options ''-F'' and ''--fixup'' cannot be used together');
+    if Name.Contains(':') then
+    begin
+      Result.Kind := Name.Substring(0, Name.IndexOf(':'));
+      if (Result.Kind <> 'amend') and (Result.Kind <> 'reword') then
+        raise EPit.CreateFmt('unknown option: --fixup=%s', [Name]);
+      Name := Name.Substring(Name.IndexOf(':') + 1);
+      if Args.Has('message') then
+        raise EPit.CreateFmt(
+          'options ''-m'' and ''--fixup:%s'' cannot be used together',
+          [Result.Kind]
+        );
+      if (Result.Kind = 'reword') and (Length(Args.All) > 0) then
+        raise EPit.CreateFmt(
+          'reword option of ''--fixup'' and path ''%s'' cannot be used together',
+          [Args.All[0]]
+        );
+    end;
+  end;
+  var Id: TOid;
+  if not TryResolveCommit(Repo, Name, Id) then
+    raise EPit.CreateFmt('could not lookup commit ''%s''', [Name]);
+  Result.Target := Repo.Objects.ReadCommit(Id);
 end;
 
 function RunCommit(const Context: TContext): Integer;
@@ -251,10 +241,11 @@ begin
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   CheckOptions(Args);
-  if Length(Args.GetAll('verbose')) > 1 then
-    raise EPit.CreateError('commit -vv is not supported', 129);
-  if (Args.Has('fixup') or Args.Has('squash')) and Args.Get('fixup').Contains(':') then
-    raise EPit.CreateError('--fixup=amend: and --fixup=reword: are not supported', 129);
+  if Args.Has('patch') or Args.Has('interactive') then
+    Exit(CommitChosen(Context, Args));
+  var Melt := MeltingOf(Repo, Args);
+  // `amend` and `reword` bring a whole new message
+  var NewText := (Melt.Kind = 'amend') or (Melt.Kind = 'reword');
   var IsDry := Args.Has('dry-run') or Args.Has('short') or Args.Has('porcelain') or
       Args.Has('long') or Args.Has('null');
   var Head := Repo.HeadCommit;
@@ -278,7 +269,7 @@ begin
     Reused := Repo.Objects.ReadCommit(Id);
   end;
   var UsesEditor := not (Args.Has('message') or Args.Has('file') or Args.Has('reuse-message') or
-      Args.Has('fixup'));
+      (Melt.Kind = 'fixup'));
   if Args.Has('edit') then
     UsesEditor := True
   else if Args.Has('no-edit') then
@@ -434,6 +425,9 @@ begin
     var Details := Default(TCommitDetails);
     Details.Head := Head;
     Details.Tree := WriteTreeOf(Committed, Repo.Objects);
+    if Melt.Kind = 'reword' then
+      // Only the message is for the other commit
+      Details.Tree := Repo.HeadTree;
     Details.Author := Author;
     Details.Signing := SigningOf(Args);
     Details.SignKey := Args.Get('gpg-sign');
@@ -476,7 +470,8 @@ begin
       Exit(Ord(not Status.HasStaged and (Operation <> TOperation.Merging)));
     end;
 
-    if not Args.Has('allow-empty') and (Operation <> TOperation.Merging) and
+    if not Args.Has('allow-empty') and (Melt.Kind <> 'reword') and
+        (Operation <> TOperation.Merging) and
         // The first commit may not be empty either; an amended merge may
         (Details.Tree = ParentTree) and (Length(Details.Parents) < 2) then
     begin
@@ -511,20 +506,8 @@ begin
         Message := Message + NewLine;
     end;
     var AutoSquash := '';
-    if Args.Has('fixup') or Args.Has('squash') then
-    begin
-      var Prefix := 'fixup! ';
-      var Name := Args.Get('fixup');
-      if Args.Has('squash') then
-      begin
-        Prefix := 'squash! ';
-        Name := Args.Get('squash');
-      end;
-      var Id: TOid;
-      if not TryResolveCommit(Repo, Name, Id) then
-        raise EPit.CreateFmt('could not lookup commit ''%s''', [Name]);
-      AutoSquash := Prefix + Repo.Objects.ReadCommit(Id).Subject + NewLine;
-    end;
+    if (Melt.Kind = 'fixup') or (Melt.Kind = 'squash') then
+      AutoSquash := Melt.Kind + '! ' + Melt.Target.Subject + NewLine;
     if Args.Has('file') then
     begin
       Message := FileMessage;
@@ -536,6 +519,13 @@ begin
     begin
       Message := Reused.Message;
       Kind := ['commit', SourceName];
+    end
+    else if NewText then
+    begin
+      Message := Melt.Target.Message;
+      if not Melt.Target.Subject.StartsWith('amend! ') then
+        Message := 'amend! ' + Melt.Target.Subject + NewLine + NewLine + Message;
+      Kind := ['message'];
     end
     else if Args.Has('fixup') then
       Kind := ['message']
@@ -608,86 +598,50 @@ begin
       Message := ApplyTrailers(Message, Repo.Config, Options);
     end;
 
-    var Name: string;
-    var Email: string;
-    var Time: Int64;
-    var Zone: string;
-    SplitIdent(Details.Author, Name, Email, Time, Zone);
-    var IsVerbose := Args.Has('verbose') or
-        (Repo.Config.Get('commit.verbose', 'false').ToLower <> 'false') and
-        (Repo.Config.Get('commit.verbose') <> '0') and not Args.Has('no-verbose');
-    if UsesEditor and not Args.Has('no-status') and
-        (Args.Has('status') or Repo.Config.GetBool('commit.status', True)) then
+    var Request := Default(TMessageRequest);
+    Request.Message := Message;
+    Request.Kind := Kind;
+    Request.Mode := Mode;
+    Request.Comment := Comment;
+    Request.UsesEditor := UsesEditor;
+    // The option counts more than the setting, which can be a number
+    Request.Verbose := Length(Args.GetAll('verbose'));
+    if Request.Verbose = 0 then
     begin
-      var Hints := Default(THints);
-      Hints.Mode := Mode;
-      Hints.Comment := Comment;
-      Hints.Verbose := IsVerbose;
-      Hints.MayBeEmpty := Args.Has('allow-empty-message');
-      if Operation = TOperation.Merging then
-        Hints.Operation := 'MERGE_HEAD'
-      else if Operation = TOperation.CherryPicking then
-        Hints.Operation := 'CHERRY_PICK_HEAD';
-      Hints.Author := Details.Author;
-      Hints.Committer := Repo.CommitterIdent;
-      if HasDate then
-        Hints.Date := FormatDefaultDate(Time, Zone);
-      Hints.Changes := DetectRenames(
-        Repo.Objects,
-        DiffTrees(Repo.Objects, ParentTree, Details.Tree)
-      );
-      var Status := MakeStatus();
-      if Amend then
-        Status.Staged := Hints.Changes;
-      if (Message <> '') and not Message.EndsWith(NewLine) then
-        Message := Message + NewLine;
-      Message := Message + HintText(Repo, Hints, Status);
+      var Setting := Repo.Config.Get('commit.verbose', 'false');
+      if not TryStrToInt(Setting, Request.Verbose) then
+        Request.Verbose := Ord(Repo.Config.GetBool('commit.verbose', False));
     end;
-
-    // The hooks and the editor work on a file
-    var Path := Repo.GitPath(MessageFile);
-    var Shown := Path;
-    if Path.StartsWith(Repo.WorkTree + '/') then
-      Shown := Path.Substring(Length(Repo.WorkTree) + 1);
-    WriteText(Path, Message);
-    if not RunCommitHook(
-      Repo,
-      'prepare-commit-msg',
-      [Shown] + Kind,
-      UsesEditor,
-      UsedIndex
-    ) then
+    Request.MayBeEmpty := Args.Has('allow-empty-message');
+    Request.NoHints := Args.Has('no-status') or
+        not Args.Has('status') and not Repo.Config.GetBool('commit.status', True);
+    if Operation = TOperation.Merging then
+      Request.Operation := 'MERGE_HEAD'
+    else if Operation = TOperation.CherryPicking then
+      Request.Operation := 'CHERRY_PICK_HEAD';
+    Request.Template := Template;
+    Request.Author := Details.Author;
+    Request.HasDate := HasDate;
+    Request.IsAmend := Amend;
+    Request.OldTree := ParentTree;
+    Request.Tree := Details.Tree;
+    Request.Index := Committed;
+    Request.IndexPath := UsedIndex;
+    Request.WithCommitMessageHook := not Args.Has('no-verify');
+    if not FinishMessage(Repo, Request, Message) then
       Exit(1);
-    Message := ReadText(Path);
-    if UsesEditor then
-      try
-        Message := EditText(Repo, Path, Message);
-      except
-        on E: EPit do
-        begin
-          Note(E.Prefix + E.Message);
-          Note('Please supply the message using either -m or -F option.');
-          Exit(1);
-        end;
-      end;
-    if not Args.Has('no-verify') then
-      if not RunCommitHook(Repo, 'commit-msg', [Shown], UsesEditor, UsedIndex) then
+    if NewText then
+    begin
+      var Body := Message.Substring(Length(FirstLine(Message))).TrimLeft([#10]);
+      if (Body = '') and not Args.Has('allow-empty-message') then
+      begin
+        Note('Aborting commit due to empty commit message body.');
         Exit(1);
-    Message := ReadText(Path);
-    if IsVerbose and UsesEditor then
-      Message := CutAtScissors(Message, Comment);
-    Message := CleanUp(Message, Mode, Comment);
-    if (Template <> '') and not Args.Has('allow-empty-message') and
-        (CleanUp(Template, Mode, Comment).Trim <> '') and
-        (Message = CleanUp(Template, Mode, Comment)) then
-    begin
-      Note('Aborting commit; you did not edit the message.');
-      Exit(1);
-    end;
-    if IsEmptyMessage(Message) and not Args.Has('allow-empty-message') then
-    begin
-      Note('Aborting commit due to empty commit message.');
-      Exit(1);
+      end;
+      // The new subject may have to be found by others
+      Message := 'amend! ' +
+          ParseCommit(TOid.Zero, BuildCommit(EmptyTree, [], '', '', Body)).Subject + NewLine +
+          NewLine + Body;
     end;
     Details.Message := Message;
 
@@ -700,6 +654,9 @@ begin
       Details.Action := 'commit (merge)'
     else if Operation = TOperation.CherryPicking then
       Details.Action := 'commit (cherry-pick)';
+    if LogAction <> '' then
+      Details.Action := LogAction;
+    RememberConflicts(Repo, False);
     var Id := MakeCommit(Repo, Details);
     if ChangesIndex then
       Index.Save;
@@ -709,6 +666,8 @@ begin
       RunPostRewrite(Repo, 'amend', [Head], [Id]);
     if not Args.Has('quiet') then
       ShowCommitted(Repo, Id, HasDate, Head.IsZero);
+    if Operation = TOperation.Merging then
+      EndMergeAutoStash(Repo, True);
   finally
     if NextIndex <> '' then
       RemoveFile(NextIndex);

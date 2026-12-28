@@ -66,6 +66,7 @@ implementation
 uses
   Pit.Attributes,
   Pit.Config,
+  Pit.Convert,
   Pit.Files,
   Pit.Merge,
   Pit.Objects,
@@ -535,6 +536,18 @@ end;
 
 procedure AttachMergeDrivers(const Repo: TRepo);
 begin
+  StoreAgain :=
+      function(const Path: string; const Data: TBytes): TBytes
+      begin
+        var Converter := ConverterOf(Repo);
+        var WasOn := Converter.Renormalize;
+        Converter.Renormalize := True;
+        try
+          Result := Converter.ToStored(Path, Converter.ToWork(Path, Data, TOid.Zero));
+        finally
+          Converter.Renormalize := WasOn;
+        end;
+      end;
   MergeDriver :=
       function(
         const Path: string;

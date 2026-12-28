@@ -128,6 +128,8 @@ function RunApplyPatchMessage(const Repo: TRepo; const MessagePath: string): Boo
 function RunPreApplyPatch(const Repo: TRepo): Boolean;
 procedure RunPostApplyPatch(const Repo: TRepo);
 
+// Runs post-index-change for the index of the repository
+procedure AttachIndexHook(const Repo: TRepo);
 // Lets the references of a repository tell reference-transaction about changes
 procedure AttachReferenceHook(const Repo: TRepo);
 
@@ -138,6 +140,7 @@ implementation
 uses
   Pit.Command,
   Pit.Files,
+  Pit.Index,
   Pit.Output,
   Pit.Platform,
   System.Generics.Collections;
@@ -236,6 +239,17 @@ begin
   Result := TCommand.Create(Interpreter).Args(More + [Shown]);
 end;
 
+// Whether the program is there that `#!` names, and the file is not one the shell has to guess
+function HasInterpreter(const Path: string): Boolean;
+begin
+  var Data := ReadFile(Path);
+  var Start := TextOf(Data, 0, IndexOfByte(Data, 10, 0) + 1).Trim;
+  if not Start.StartsWith('#!') then
+    Exit(False);
+  var Words := Start.Substring(2).Trim.Split([' ']);
+  Result := FileExists(Words[0]);
+end;
+
 function RunHook(const Repo: TRepo; const Name: string; const Args: TArray<string>): Integer;
 begin
   Result := RunHook(Repo, Name, Args, Default(THookOptions));
@@ -258,7 +272,18 @@ begin
   // A path without a directory would be looked for in PATH
   if not Shown.Contains('/') then
     Shown := './' + Shown;
-  Command := ScriptCommand(Path, Shown).Args(Args).Dir(Folder);
+  // Everything goes to the error output: the standard output belongs to the command. The shell can
+  // join the two so that the order of the lines stays
+  var IsJoined := not IsWindows and (ShellProgram <> '') and not Assigned(Options.OnOutput) and
+      not Options.KeepsOutput and HasInterpreter(Path);
+  if IsJoined then
+  begin
+    var Line: TArray<string> := ['-c', 'exec "$0" "$@" >&2', Shown];
+    Command := TCommand.Create(ShellProgram).Args(Line + Args);
+  end
+  else
+    Command := ScriptCommand(Path, Shown).Args(Args);
+  Command.Dir(Folder);
   if Folder = Repo.GitDir then
     Command.Env('GIT_DIR', '.')
   else if (EnvVar('GIT_DIR') <> '') or (Repo.GitDir <> Repo.WorkTree + '/.git') then
@@ -304,7 +329,6 @@ begin
       end;
       Child.Stdin.Close;
     end;
-    // Everything goes to the error output: the standard output belongs to the command
     var Buffer: TBytes;
     SetLength(Buffer, 8192);
     while True do
@@ -574,6 +598,22 @@ begin
         var Options := Default(THookOptions);
         Options.Input := BytesOf(Lines);
         Result := RunHook(Owner, 'reference-transaction', [State], Options) = 0;
+      end;
+end;
+
+procedure AttachIndexHook(const Repo: TRepo);
+begin
+  if HookPath(Repo, 'post-index-change') = '' then
+    Exit;
+  IndexSaved :=
+      procedure(const Path: string; MovedFiles, OtherEntries: Boolean)
+      begin
+        if Path = Repo.IndexPath then
+          RunHook(
+            Repo,
+            'post-index-change',
+            [Ord(MovedFiles).ToString, Ord(OtherEntries).ToString]
+          );
       end;
 end;
 

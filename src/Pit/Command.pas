@@ -39,6 +39,12 @@ var
 procedure RegisterCommand(const Name, Summary: string; const Proc: TCommandProc);
 function FindCommand(const Name: string; out Proc: TCommandProc): Boolean;
 function CommandList: string;
+// Runs a command for another one, in the repository of the program
+function RunOther(const Name: string; const Arguments: TArray<string>): Integer;
+
+var
+  // What the program was started with
+  MainContext: TContext;
 
 implementation
 
@@ -109,6 +115,20 @@ begin
       Exit(True);
     end;
   Result := False;
+end;
+
+function RunOther(const Name: string; const Arguments: TArray<string>): Integer;
+begin
+  var Proc: TCommandProc;
+  if not FindCommand(Name, Proc) then
+    raise EPit.CreateFmt('BUG: no command %s', [Name]);
+  var Before := MainContext.Arguments;
+  MainContext.Arguments := Arguments;
+  try
+    Result := Proc(MainContext);
+  finally
+    MainContext.Arguments := Before;
+  end;
 end;
 
 function CommandList: string;

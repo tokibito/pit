@@ -17,7 +17,9 @@ uses
   Pit.Attributes,
   Pit.Base,
   Pit.Basic,
+  Pit.Bisect,
   Pit.Branches,
+  Pit.Clean,
   Pit.Command,
   Pit.CommitCommand,
   Pit.Convert,
@@ -29,9 +31,12 @@ uses
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.Rebase,
   Pit.Remotes,
   Pit.Repo,
+  Pit.Rerere,
   Pit.Signing,
+  Pit.Stash,
   Pit.Trailers,
   System.SysUtils;
 
@@ -49,6 +54,11 @@ begin
   RegisterTrailers;
   RegisterSigning;
   RegisterArchive;
+  RegisterRebase;
+  RegisterStash;
+  RegisterClean;
+  RegisterBisect;
+  RegisterRerere;
 end;
 
 function UsageText: string;
@@ -61,6 +71,7 @@ function RunCommand(const Arguments: TArray<string>): Integer;
 begin
   var Context := TContext.Create;
   Context.Directory := CurrentDirectory;
+  MainContext := Context;
   var I := 0;
   while (I < Length(Arguments)) and Arguments[I].StartsWith('-') do
   begin
@@ -139,6 +150,7 @@ begin
       begin
         AttachMergeDrivers(Repo);
         AttachReferenceHook(Repo);
+        AttachIndexHook(Repo);
       end;
   try
     try

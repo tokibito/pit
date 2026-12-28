@@ -22,6 +22,8 @@ type
     Raw: Boolean;
     Context: Integer;
     FullIndex: Boolean;
+    // Before the names of both sides
+    OldPrefix, NewPrefix: string;
     // Show nothing
     Quiet: Boolean;
     // Show the contents as they are and not what the programs of the attributes make of them
@@ -63,6 +65,8 @@ class function TShowOptions.Default: TShowOptions;
 begin
   Result := System.Default(TShowOptions);
   Result.Context := 3;
+  Result.OldPrefix := 'a/';
+  Result.NewPrefix := 'b/';
   Result.RenameScore := DefaultRenameScore;
 end;
 
@@ -170,7 +174,10 @@ begin
     if Change.NewMode <> 0 then
       New := ConvertToText(Repo, Contents.Driver, New, Change.NewId);
   end;
-  EmitLine('diff --git ' + QuotePath('a/' + Change.OldPath) + ' ' + QuotePath('b/' + Change.Path));
+  EmitLine(
+    'diff --git ' + QuotePath(Options.OldPrefix + Change.OldPath) + ' ' +
+        QuotePath(Options.NewPrefix + Change.Path)
+  );
   if Change.OldMode = 0 then
     EmitLine('new file mode ' + IntToOctal(Change.NewMode))
   else if Change.NewMode = 0 then
@@ -206,10 +213,10 @@ begin
   EmitLine(Line);
   var OldSide := '/dev/null';
   if Change.OldMode <> 0 then
-    OldSide := SideName('a/', Change.OldPath);
+    OldSide := SideName(Options.OldPrefix, Change.OldPath);
   var NewSide := '/dev/null';
   if Change.NewMode <> 0 then
-    NewSide := SideName('b/', Change.Path);
+    NewSide := SideName(Options.NewPrefix, Change.Path);
   if not IsConverted and (Contents.Driver.IsBinary(Old) or Contents.Driver.IsBinary(New)) then
   begin
     EmitLine('Binary files ' + OldSide.TrimRight + ' and ' + NewSide.TrimRight + ' differ');

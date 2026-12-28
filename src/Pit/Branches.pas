@@ -44,6 +44,7 @@ uses
   Pit.History,
   Pit.Hooks,
   Pit.Index,
+  Pit.Interactive,
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
@@ -628,10 +629,23 @@ function RunRestore(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'S|staged W|worktree s|source= ours theirs q|quiet ignore-unmerged overlay no-overlay'
+    'S|staged W|worktree s|source= ours theirs q|quiet ignore-unmerged overlay no-overlay p|patch'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
+  var SourceId: TOid;
+  if Args.Has('source') and not TryResolve(Repo, Args.Get('source'), SourceId) then
+    raise EPit.CreateFmt('could not resolve %s', [Args.Get('source')]);
+  if Args.Has('patch') then
+    Exit(
+      RunRestorePatch(
+        Repo,
+        Args.Get('source'),
+        Args.Has('staged'),
+        Args.Has('worktree') or not Args.Has('staged'),
+        Args.All
+      )
+    );
   if Length(Args.All) = 0 then
     raise EPit.Create('you must specify path(s) to restore');
   var Options := Default(TRestoreOptions);
@@ -644,12 +658,7 @@ begin
   else if Args.Has('theirs') then
     Options.Stage := 3;
   if Args.Has('source') then
-  begin
-    var Id: TOid;
-    if not TryResolve(Repo, Args.Get('source'), Id) then
-      raise EPit.CreateFmt('could not resolve %s', [Args.Get('source')]);
-    Options.Tree := Repo.Objects.Peel(Id, TObjectKind.Tree);
-  end
+    Options.Tree := Repo.Objects.Peel(SourceId, TObjectKind.Tree)
   else if Options.Staged then
   begin
     if Repo.HeadCommit.IsZero then
@@ -657,6 +666,7 @@ begin
     Options.Tree := Repo.HeadTree;
   end;
   RestorePaths(Repo, Args.All, Options);
+  CheckedOut := TCheckoutKind.Files;
   Result := 0;
 end;
 
@@ -665,7 +675,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'b= B= d|detach f|force q|quiet t|track no-track orphan= ours theirs guess no-guess ' +
-        'overlay no-overlay'
+        'overlay no-overlay p|patch'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -744,7 +754,9 @@ begin
       raise EPit.CreateFmt('invalid reference: %s', [Names[0]]);
     Paths := Names + Paths;
   end;
-  if (Length(Paths) = 0) and not Args.HasDashes then
+  if Args.Has('patch') then
+    Exit(RunCheckoutPatch(Repo, Source, Paths));
+  if (Length(Paths) = 0) and (not Args.HasDashes or (Source <> '')) then
   begin
     if Source = '' then
       if Args.Has('force') or Args.Has('detach') then
@@ -752,6 +764,7 @@ begin
       else
       begin
         // Only tells what has changed
+        CheckedOut := TCheckoutKind.Branch;
         ShowLocalChanges(
           Repo,
           TIndex.Create(Repo.IndexPath, Repo.WorkTree),
@@ -1103,6 +1116,11 @@ begin
   Result := WithHook(Context, RunSwitch);
 end;
 
+function RunRestoreHooked(const Context: TContext): Integer;
+begin
+  Result := WithHook(Context, RunRestore);
+end;
+
 function RunCheckoutHooked(const Context: TContext): Integer;
 begin
   Result := WithHook(Context, RunCheckout);
@@ -1334,7 +1352,7 @@ begin
   RegisterCommand('branch', 'List, make, rename and delete branches', RunBranch);
   RegisterCommand('switch', 'Switch to another branch', RunSwitchHooked);
   RegisterCommand('checkout', 'Switch to a commit, or restore files', RunCheckoutHooked);
-  RegisterCommand('restore', 'Restore files of the work tree or the index', RunRestore);
+  RegisterCommand('restore', 'Restore files of the work tree or the index', RunRestoreHooked);
   RegisterCommand('tag', 'List, make and delete tags', RunTag);
   RegisterCommand('reflog', 'Show where references have been', RunReflog);
 end;
