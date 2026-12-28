@@ -78,6 +78,7 @@ type
   protected
     FVersion: Integer;
     FCapabilities: TArray<string>;
+    FHasFetched: Boolean;
     // For a stream: what the other side says
     FReader: TPacketReader;
     // The first request of a service, which is answered with its capabilities or references
@@ -559,9 +560,16 @@ begin
     Request.Filter := '';
   end;
   if FVersion = 2 then
-    Result := FetchV2(Request)
-  else
-    Result := FetchV0(Request);
+    Exit(FetchV2(Request));
+  // The older protocol ends a connection after the pack
+  if FHasFetched and not IsStateless then
+  begin
+    Close;
+    FCapabilities := [];
+    ReadAdvertisement(Open(UploadPack));
+  end;
+  FHasFetched := True;
+  Result := FetchV0(Request);
 end;
 
 procedure TRemote.Push(var Request: TPushRequest);
@@ -1268,6 +1276,9 @@ begin
     on EInOutError do
       FIsWaiting := False;
   end;
+  // After an error it may still be writing, which would never end while nobody reads
+  if FSource <> nil then
+    FSource.Close;
   if FChild <> nil then
     FChild.Wait;
   FChild := nil;

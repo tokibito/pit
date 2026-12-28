@@ -255,7 +255,8 @@ type
     procedure AddHead(const Source: TRemoteRef; ForMerge: Boolean);
     procedure PlanGiven(const Specs: TArray<TRefSpec>);
     procedure PlanConfigured;
-    procedure PlanTags;
+    // The tags that come along: before the download those of commits that are here
+    function PlanTags: TArray<TRemoteRef>;
     procedure Load(const Wanted: TArray<TRemoteRef>; const Limit: TDepthLimit);
     procedure PruneRefs(const Specs: TArray<TRefSpec>);
     procedure Update(const Pair: TFetchPair);
@@ -478,9 +479,9 @@ begin
   FRefused := FRefused + Download.Refused;
 end;
 
-procedure TFetcher.PlanTags;
+function TFetcher.PlanTags: TArray<TRemoteRef>;
 begin
-  // Tags of commits that are here now come along
+  Result := [];
   if FTags = 'none' then
     Exit;
   if FTags = '' then
@@ -491,7 +492,6 @@ begin
     if not HasTracking then
       Exit;
   end;
-  var Wanted: TArray<TRemoteRef> := [];
   for var Item in FRefs do
   begin
     if not Item.Name.StartsWith('refs/tags/') then
@@ -506,12 +506,10 @@ begin
     end;
     if FTargets.ContainsKey(Item.Name) then
       Continue;
-    Wanted := Wanted + [Item];
+    Result := Result + [Item];
     AddPair(Item, Item.Name, False);
     AddHead(Item, False);
   end;
-  if FTags <> 'all' then
-    Load(Wanted, Default(TDepthLimit));
 end;
 
 procedure TFetcher.Store(const Name: string; const OldId, NewId: TOid; const Reason: string);
@@ -783,8 +781,7 @@ begin
     PlanGiven(Given)
   else
     PlanConfigured;
-  if FTags = 'all' then
-    PlanTags;
+  PlanTags;
   if not FRepo.Bare and not FOptions.UpdatesHead then
     for var Pair in FPairs.ToArray do
       if (Pair.Target <> '') and (Pair.Target = FRepo.Refs.HeadBranch) then
@@ -800,12 +797,35 @@ begin
       Pruned := FOptions.Settings.FetchSpecs;
     PruneRefs(Pruned);
   end;
-  var Wanted: TArray<TRemoteRef> := [];
-  for var Pair in FPairs.ToArray do
-    Wanted := Wanted + [Pair.Source];
-  Load(Wanted, FOptions.Limit);
+  // In the order of the other side, which matters to servers of git that look for a depth
+  var Wanted := TVec<TRemoteRef>.Create;
+  var Sources := THashSet<string>.Create;
+  try
+    // A new depth is only for what has changed, or for everything when nothing has
+    if FOptions.Limit.IsSet then
+      for var Pair in FPairs.ToArray do
+      begin
+        var Id: TOid;
+        if (Pair.Target = '') or not FRepo.Refs.TryRead(Pair.Target, Id) or
+            (Id <> Pair.Source.Id) then
+          Sources.Add(Pair.Source.Name);
+      end;
+    if Sources.Count = 0 then
+      for var Pair in FPairs.ToArray do
+        Sources.Add(Pair.Source.Name);
+    for var Item in FRefs do
+      if Sources.Remove(Item.Name) then
+        Wanted.Add(Item);
+    // Objects that were given by their names
+    for var Pair in FPairs.ToArray do
+      if Sources.Contains(Pair.Source.Name) then
+        Wanted.Add(Pair.Source);
+  finally
+    Sources.Free;
+  end;
+  Load(Wanted.ToArray, FOptions.Limit);
   if FTags = '' then
-    PlanTags;
+    Load(PlanTags, Default(TDepthLimit));
   FRemote.Close;
   for var Pair in FPairs.ToArray do
     Update(Pair);
