@@ -216,6 +216,9 @@ begin
               'the commit.'#10,
           Comment
         );
+  // As git gives it to the hook
+  if not Settings.Edit then
+    Text := Chomp(Text);
   WriteText(Path, Text);
   var Shown := Path;
   if Path.StartsWith(Repo.WorkTree + '/') then

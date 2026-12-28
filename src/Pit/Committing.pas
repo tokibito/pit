@@ -147,9 +147,9 @@ function MakeCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
 begin
   Result := StoreCommit(Repo, Details);
   var IsInitial := Details.Head.IsZero;
-  var Subject := Repo.Objects.ReadCommit(Result).Subject;
-  // Only the first line goes to the log
-  Repo.Refs.UpdateFrom('HEAD', Details.Head, Result, Details.Action + ': ' + FirstLine(Subject));
+  // Only the first line goes to the log, also when the subject has more of them
+  var Subject := FirstLine(Details.Message.TrimLeft([#10]));
+  Repo.Refs.UpdateFrom('HEAD', Details.Head, Result, Details.Action + ': ' + Subject);
   if Details.Verbose then
     ShowCommitted(Repo, Result, Details.ShowDate, IsInitial);
 end;

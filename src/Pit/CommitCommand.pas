@@ -161,6 +161,7 @@ type
     Mode: TCleanup;
     Comment: string;
     Verbose: Boolean;
+    MayBeEmpty: Boolean;
     // MERGE_HEAD or CHERRY_PICK_HEAD, or empty
     Operation: string;
     Author, Committer: string;
@@ -168,6 +169,12 @@ type
     Date: string;
     Changes: TArray<TChange>;
   end;
+
+function ScissorsText(const Comment: string): string;
+begin
+  Result := ScissorsLine(Comment).Substring(2) +
+      #10'Do not modify or remove the line above.'#10'Everything below it will be ignored.'#10;
+end;
 
 function HintText(const Repo: TRepo; const Hints: THints; const Status: TStatus): string;
 begin
@@ -186,32 +193,26 @@ begin
       C
     ) + NewLine + NewLine;
   end;
+  var Lines := '';
   case Hints.Mode of
     TCleanup.Strip:
-      Result := Result +
-          CommentLines(
-            'Please enter the commit message for your changes. Lines starting'#10'with ''' + C +
-                ''' will be ignored, and an empty message aborts the commit.'#10,
-            C
-          );
+    begin
+      Lines := 'Please enter the commit message for your changes. Lines starting'#10'with ''' + C +
+          ''' will be ignored';
+      if not Hints.MayBeEmpty then
+        Lines := Lines + ', and an empty message aborts the commit';
+      Lines := Lines + '.' + NewLine;
+    end;
     TCleanup.Scissors:
       if Hints.Operation = '' then
-        Result := Result +
-            CommentLines(
-              ScissorsLine(C).Substring(2) +
-                  #10'Do not modify or remove the line above.'#10 +
-                  'Everything below it will be ignored.'#10,
-              C
-            );
+        Lines := ScissorsText(C);
   else
-    Result := Result +
-        CommentLines(
-          'Please enter the commit message for your changes. Lines starting'#10'with ''' + C +
-              ''' will be kept; you may remove them yourself if you want to.'#10 +
-              'An empty message aborts the commit.'#10,
-          C
-        );
+    Lines := 'Please enter the commit message for your changes. Lines starting'#10'with ''' + C +
+        ''' will be kept; you may remove them yourself if you want to.'#10;
+    if not Hints.MayBeEmpty then
+      Lines := Lines + 'An empty message aborts the commit.'#10;
   end;
+  Result := Result + CommentLines(Lines, C);
   var Text: string := NewLine;
   if WhoOf(Hints.Author) <> WhoOf(Hints.Committer) then
     Text := Text + 'Author:    ' + WhoOf(Hints.Author) + NewLine;
@@ -222,12 +223,7 @@ begin
   Result := Result + CommentLines(Text + StatusText(Status), C);
   if not Hints.Verbose then
     Exit;
-  Result := Result +
-      CommentLines(
-        ScissorsLine(C).Substring(2) + #10'Do not modify or remove the line above.'#10 +
-            'Everything below it will be ignored.'#10,
-        C
-      );
+  Result := Result + CommentLines(ScissorsText(C), C);
   var Options := TShowOptions.Default;
   Options.Patch := True;
   Result := Result + TextOf(
@@ -627,6 +623,7 @@ begin
       Hints.Mode := Mode;
       Hints.Comment := Comment;
       Hints.Verbose := IsVerbose;
+      Hints.MayBeEmpty := Args.Has('allow-empty-message');
       if Operation = TOperation.Merging then
         Hints.Operation := 'MERGE_HEAD'
       else if Operation = TOperation.CherryPicking then
