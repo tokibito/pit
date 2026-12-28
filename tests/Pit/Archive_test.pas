@@ -6,6 +6,7 @@ implementation
 
 uses
   Pit.Harness,
+  Pit.Platform,
   Puy.Testing,
   System.SysUtils;
 
@@ -16,7 +17,8 @@ begin
   var Pair := TPair.Create;
   Pair.Write(Long + '/' + Long + '/f', 'x'#10);
   Pair.Write(StringOfChar('y', 60) + '/' + StringOfChar('z', 90), 'x'#10);
-  Pair.Link(Long, 'link');
+  if not IsWindows then
+    Pair.Link(Long, 'link');
   Pair.Script(
     '''
     write .gitattributes 'd/ign export-ignore\nd/e export-ignore\nsub/v export-subst\n*.txt text eol=crlf\n'

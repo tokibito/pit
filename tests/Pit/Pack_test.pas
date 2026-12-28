@@ -6,6 +6,7 @@ implementation
 
 uses
   Pit.Base,
+  Pit.Delta,
   Pit.Harness,
   Pit.Pack,
   Pit.PackWriter,

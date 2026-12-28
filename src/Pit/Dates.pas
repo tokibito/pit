@@ -6,6 +6,8 @@ interface
 
 // Reads the date formats of git (git-commit, "DATE FORMATS") and gives `seconds zone`
 function ParseDate(const Text: string): string;
+// The seconds since 1970 of a date, or of one like `2 weeks ago` or `yesterday`
+function SecondsAgo(const Text: string): Int64;
 // The current time, or the one of the environment variable when it is set
 // The time of now as it is stored in a commit
 function CurrentTime: string;
@@ -79,6 +81,39 @@ function IsZone(const Text: string): Boolean;
 begin
   Result := (Length(Text) = 5) and ((Text[1] = '+') or (Text[1] = '-')) and
       IsDigits(Text.Substring(1));
+end;
+
+function SecondsAgo(const Text: string): Int64;
+const
+  Minute = 60;
+  Day = 86400;
+begin
+  var Now := TInstant.Now.ToUnixSeconds;
+  var Words := Text.Trim.ToLower.Replace('.', ' ').Replace('_', ' ').Split([' ']);
+  if Words[0] = 'now' then
+    Exit(Now);
+  if Words[0] = 'yesterday' then
+    Exit(Now - Day);
+  var Count: Int64;
+  if (Length(Words) >= 2) and IsDigits(Words[0]) and Int64.TryParse(Words[0], Count) then
+  begin
+    var Name := Words[1];
+    if Name.EndsWith('s') then
+      Name := Name.Substring(0, Length(Name) - 1);
+    var Factor: Int64 := 0;
+    case Name of
+      'second': Factor := 1;
+      'minute': Factor := Minute;
+      'hour': Factor := 60 * Minute;
+      'day': Factor := Day;
+      'week': Factor := 7 * Day;
+      'month': Factor := 30 * Day;
+      'year': Factor := 365 * Day;
+    end;
+    if Factor > 0 then
+      Exit(Now - Count * Factor);
+  end;
+  Result := StrToInt64(ParseDate(Text).Split([' '])[0]);
 end;
 
 function ParseDate(const Text: string): string;

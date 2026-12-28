@@ -50,6 +50,7 @@ uses
   Pit.Todo,
   Pit.Trailers,
   Pit.WorkTree,
+  Pit.Worktrees,
   Puy.Process,
   System.Generics.Collections,
   System.SysUtils;
@@ -416,7 +417,7 @@ begin
   var Names: TArray<string> := ['message', 'author-script', 'stopped-sha', 'amend', 'patch'];
   for var Name in Names do
     Delete(Name);
-  RemoveFile(FRepo.GitPath('REBASE_HEAD'));
+  FRepo.Refs.RemoveRoot('REBASE_HEAD');
 end;
 
 procedure TRebase.ClearChain;
@@ -628,7 +629,10 @@ end;
 procedure TRebase.ClearProgress;
 begin
   if not FQuiet and not FVerbose then
-    ErrorBytes(BytesOf(#13#27'[K'));
+    if HasEnvVar('TERM') and (EnvVar('TERM') <> 'dumb') then
+      ErrorBytes(BytesOf(#13#27'[K'))
+    else
+      ErrorBytes(BytesOf(#13 + StringOfChar(' ', 80) + #13));
 end;
 
 // Every line as a comment
@@ -1378,7 +1382,7 @@ begin
     FRepo.Refs.UpdateDirect('HEAD', OldId, FAction + ' (abort): returning to ' + OldId.ToHex);
   ClearOperation(FRepo);
   ForgetConflicts(FRepo);
-  RemoveFile(FRepo.GitPath('REBASE_HEAD'));
+  FRepo.Refs.RemoveRoot('REBASE_HEAD');
   EndAutoStash(True);
   DropRewritten;
   RemoveTree(FRepo.GitPath(StateFolder));
@@ -1388,7 +1392,7 @@ procedure TRebase.Quit;
 begin
   EndAutoStash(False);
   DropRewritten;
-  RemoveFile(FRepo.GitPath('REBASE_HEAD'));
+  FRepo.Refs.RemoveRoot('REBASE_HEAD');
   RemoveTree(FRepo.GitPath(StateFolder));
 end;
 
@@ -1680,15 +1684,19 @@ end;
 
 procedure NeedNoRebase(const Repo: TRepo);
 begin
-  if IsDirectory(Repo.GitPath(StateFolder)) then
-    raise EPit.Create(
-      'It seems that there is already a rebase-merge directory, and'#10 +
-          'I wonder if you are in the middle of another rebase.  If that is the'#10 +
-          'case, please try'#10#9'git rebase (--continue | --abort | --skip)'#10 +
-          'If that is not the case, please'#10#9'rm -fr ".git/rebase-merge"'#10 +
-          'and run me again.  I am stopping in case you still have something'#10 +
-          'valuable there.'#10
-    );
+  var Folder := Repo.GitPath(StateFolder);
+  if not IsDirectory(Folder) then
+    Exit;
+  if Folder.StartsWith(Repo.WorkTree + '/') then
+    Folder := Folder.Substring(Length(Repo.WorkTree) + 1);
+  raise EPit.Create(
+    'It seems that there is already a rebase-merge directory, and'#10 +
+        'I wonder if you are in the middle of another rebase.  If that is the'#10 +
+        'case, please try'#10#9'git rebase (--continue | --abort | --skip)'#10 +
+        'If that is not the case, please'#10#9'rm -fr "' + Folder + '"'#10 +
+        'and run me again.  I am stopping in case you still have something'#10 +
+        'valuable there.'#10
+  );
 end;
 
 // Whether the commits are in a line on top of Onto already
@@ -2158,7 +2166,9 @@ begin
       raise EPit.CreateFmt('no such branch/commit ''%s''', [Names[0]]);
     Start.Branch := 'refs/heads/' + Names[0];
     if not Repo.Refs.Exists(Start.Branch) then
-      Start.Branch := '';
+      Start.Branch := ''
+    else
+      CheckUnused(Repo, Start.Branch);
   end;
   if Start.Head.IsZero then
     raise EPit.Create('Could not resolve HEAD to a commit');

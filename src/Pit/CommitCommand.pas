@@ -295,7 +295,7 @@ begin
     Author := Old.Author
   else if (Operation = TOperation.CherryPicking) and not Args.Has('reset-author') then
     Author := Repo.Objects.ReadCommit(
-      TOid.Parse(ReadText(Repo.GitPath('CHERRY_PICK_HEAD')).Trim)
+      Resolve(Repo, 'CHERRY_PICK_HEAD')
     ).Author;
   HasDate := Author <> '';
   if Author = '' then
@@ -357,7 +357,7 @@ begin
       Spec.Matches(Entry.Path);
     if not Args.Has('include') then
       Spec.CheckAllMatched;
-    UpdateTracked(Index, Tree, Spec, Silent);
+    UpdateTracked(Repo, Index, Tree, Spec, Silent);
     if Partial <> nil then
     begin
       for var Entry in Partial.Entries do
@@ -369,13 +369,16 @@ begin
     end;
   end
   else if Args.Has('all') then
-    UpdateTracked(Index, Tree, TPathSpec.Create(Repo, []), Silent);
+    UpdateTracked(Repo, Index, Tree, TPathSpec.Create(Repo, []), Silent);
   var Committed := Index;
   if Partial <> nil then
     Committed := Partial;
   // An index that stays as it is does not have to be locked while the hooks run and the user
   // writes the message. Others may change it from now on: it must not be saved again.
   var ChangesIndex := (Length(Names) > 0) or Args.Has('all');
+  // The index remembers the trees that this makes
+  if not Committed.HasConflicts then
+    WriteTreeOf(Committed, Repo.Objects);
   if not ChangesIndex and not IsDry and not Committed.HasConflicts then
     Index.Save;
 

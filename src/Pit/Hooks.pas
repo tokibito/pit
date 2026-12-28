@@ -25,6 +25,8 @@ type
     OnOutput: TProc<TBytes>;
     // The standard output of the hook is the one of the command, and not the error output
     KeepsOutput: Boolean;
+    // Run it in the repository and not in the work tree, as for a push
+    InRepository: Boolean;
   end;
 
   // What a push changes in one reference
@@ -131,7 +133,7 @@ procedure RunPostApplyPatch(const Repo: TRepo);
 // Runs post-index-change for the index of the repository
 procedure AttachIndexHook(const Repo: TRepo);
 // Lets the references of a repository tell reference-transaction about changes
-procedure AttachReferenceHook(const Repo: TRepo);
+procedure AttachReferenceHook(const Repo: TRepo; InRepository: Boolean = False);
 
 procedure RegisterHooks;
 
@@ -267,6 +269,8 @@ begin
     Exit(0);
   FlushOutput;
   var Folder := HookDirectory(Repo);
+  if Options.InRepository then
+    Folder := Repo.GitDir;
   var Shown := SeenFrom(Folder, Path);
   var Command: TCommand := nil;
   // A path without a directory would be looked for in PATH
@@ -586,7 +590,7 @@ end;
 
 { References }
 
-procedure AttachReferenceHook(const Repo: TRepo);
+procedure AttachReferenceHook(const Repo: TRepo; InRepository: Boolean);
 begin
   if HookPath(Repo, 'reference-transaction') = '' then
     Exit;
@@ -597,6 +601,7 @@ begin
       begin
         var Options := Default(THookOptions);
         Options.Input := BytesOf(Lines);
+        Options.InRepository := InRepository;
         Result := RunHook(Owner, 'reference-transaction', [State], Options) = 0;
       end;
 end;

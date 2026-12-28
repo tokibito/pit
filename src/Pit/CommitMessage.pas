@@ -7,6 +7,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.Changes,
   Pit.Index,
   Pit.Oid,
   Pit.Repo,
@@ -52,11 +53,17 @@ function FinishMessage(
 // `Name <email>` of an identity with a time
 function WhoOf(const Ident: string): string;
 function ScissorsText(const Comment: string): string;
+// The patches of `-v`, whose Level is how often it was given. Comment is empty for `status`
+function VerboseText(
+  const Repo: TRepo;
+  const Staged, Unstaged: TArray<TChange>;
+  Level: Integer;
+  const Comment: string
+): string;
 
 implementation
 
 uses
-  Pit.Changes,
   Pit.Committing,
   Pit.Dates,
   Pit.Files,
@@ -150,6 +157,37 @@ begin
   );
 end;
 
+function VerboseText(
+  const Repo: TRepo;
+  const Staged, Unstaged: TArray<TChange>;
+  Level: Integer;
+  const Comment: string
+): string;
+begin
+  Result := '';
+  if Level = 1 then
+    Result := PatchText(Repo, Staged, 'a/', 'b/');
+  if Level < 2 then
+    Exit;
+  var Lead: TFunc<string, string> :=
+      function(Text: string): string
+      begin
+        Result := Text;
+        if Comment <> '' then
+          Result := CommentLines(Text, Comment);
+      end;
+  if Length(Staged) > 0 then
+  begin
+    var Title: string := 'Changes to be committed:'#10;
+    if Comment <> '' then
+      Title := NewLine + Title;
+    Result := Lead(Title) + PatchText(Repo, Staged, 'c/', 'i/');
+  end;
+  if Length(Unstaged) > 0 then
+    Result := Result + Lead(StringOfChar('-', 50) + #10'Changes not staged for commit:'#10) +
+        PatchText(Repo, Unstaged, 'i/', 'w/', TWorkTree.Create(Repo));
+end;
+
 // What the user sees below the message
 function HintText(const Repo: TRepo; const Request: TMessageRequest; const C: string): string;
 begin
@@ -212,18 +250,9 @@ begin
     Status.IsFirst := Length(Repo.Objects.ReadCommit(Repo.HeadCommit).Parents) = 0;
   end;
   Result := Result + CommentLines(Text + StatusText(Status), C);
-  if Request.Verbose = 0 then
-    Exit;
-  Result := Result + CommentLines(ScissorsText(C), C);
-  if Request.Verbose = 1 then
-    Exit(Result + PatchText(Repo, Changes, 'a/', 'b/'));
-  if Length(Changes) > 0 then
-    Result := Result + CommentLines(NewLine + 'Changes to be committed:'#10, C) +
-        PatchText(Repo, Changes, 'c/', 'i/');
-  if Length(Status.Unstaged) > 0 then
-    Result := Result +
-        CommentLines(StringOfChar('-', 50) + #10'Changes not staged for commit:'#10, C) +
-        PatchText(Repo, Status.Unstaged, 'i/', 'w/', TWorkTree.Create(Repo));
+  if Request.Verbose > 0 then
+    Result := Result + CommentLines(ScissorsText(C), C) +
+        VerboseText(Repo, Changes, Status.Unstaged, Request.Verbose, C);
 end;
 
 function FinishMessage(

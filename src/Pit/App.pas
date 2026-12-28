@@ -19,25 +19,38 @@ uses
   Pit.Basic,
   Pit.Bisect,
   Pit.Branches,
+  Pit.Bundles,
   Pit.Clean,
   Pit.Command,
   Pit.CommitCommand,
   Pit.Convert,
+  Pit.Credentials,
   Pit.Drivers,
   Pit.Files,
+  Pit.GraphWriter,
   Pit.Hooks,
   Pit.Maintenance,
   Pit.Merging,
+  Pit.MultiPackWriter,
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.Promisors,
   Pit.Rebase,
+  Pit.RefCommands,
+  Pit.RemoteCommands,
   Pit.Remotes,
+  Pit.Repacking,
   Pit.Repo,
   Pit.Rerere,
+  Pit.Serving,
   Pit.Signing,
+  Pit.SparseCheckout,
   Pit.Stash,
+  Pit.SubmoduleCommands,
   Pit.Trailers,
+  Pit.WorktreeCommands,
+  Puy.OS,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -47,6 +60,11 @@ begin
   RegisterBranches;
   RegisterMerging;
   RegisterRemotes;
+  RegisterRemoteCommands;
+  RegisterPromisors;
+  RegisterCredentials;
+  RegisterServing;
+  RegisterBundles;
   RegisterMaintenance;
   RegisterPlumbing;
   RegisterAttributes;
@@ -59,6 +77,13 @@ begin
   RegisterClean;
   RegisterBisect;
   RegisterRerere;
+  RegisterGraph;
+  RegisterMultiPack;
+  RegisterRepacking;
+  RegisterSparse;
+  RegisterRefCommands;
+  RegisterWorktreeCommands;
+  RegisterSubmoduleCommands;
 end;
 
 function UsageText: string;
@@ -72,6 +97,7 @@ begin
   var Context := TContext.Create;
   Context.Directory := CurrentDirectory;
   MainContext := Context;
+  KnowSubmodules(Context);
   var I := 0;
   while (I < Length(Arguments)) and Arguments[I].StartsWith('-') do
   begin
@@ -108,6 +134,7 @@ begin
           SetAttributeSource(Arguments[I]);
       end;
       '--no-pager': ;
+      '--no-replace-objects': SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1');
       '--version', '-v':
       begin
         EmitLine('pit version ' + PitVersion);

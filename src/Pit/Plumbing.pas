@@ -29,7 +29,9 @@ uses
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Submodules,
   Pit.WorkTree,
+  Pit.Worktrees,
   Puy.Console,
   System.Classes,
   System.Generics.Collections,
@@ -60,7 +62,10 @@ end;
 
 function RunInit(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'bare q|quiet b|initial-branch= object-format=');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'bare q|quiet b|initial-branch= object-format= ref-format='
+  );
   var Directory := Context.Directory;
   if Length(Args.Free) > 0 then
     Directory := AbsolutePath(Context.FullPath(Args.Free[0]));
@@ -68,6 +73,12 @@ begin
   var GitDir := Directory;
   if not Args.Has('bare') then
     GitDir := JoinPath(Directory, '.git');
+  var Shown := GitDir;
+  if FileExists(GitDir) then
+  begin
+    Shown := ReadGitFile(GitDir);
+    GitDir := CommonDirOf(Shown);
+  end;
   var Config := TConfig.Create;
   Config.LoadAll('');
   var Branch := Args.Get('initial-branch', Config.Get('init.defaultbranch', 'master'));
@@ -76,12 +87,33 @@ begin
   var Format := Args.Get('object-format', EnvVar('GIT_DEFAULT_HASH'));
   if Format <> '' then
     UseObjectFormat(Format);
-  var IsNew := InitRepo(GitDir, Args.Has('bare'), Branch);
+  var IsNew := not FileExists(GitDir + '/HEAD', False);
+  if IsNew then
+    InitRepo(
+      GitDir,
+      Args.Has('bare'),
+      Branch,
+      ChooseRefFormat(Args.Get('ref-format'), Config)
+    )
+  else
+  begin
+    // The settings tell what is there
+    var Wanted := ObjectFormat;
+    var Known := TRepo.Create(CommonDirOf(GitDir), Directory, '', []);
+    if (Format <> '') and (Wanted <> ObjectFormat) then
+      raise EPit.Create('attempt to reinitialize repository with different hash');
+    if Args.Has('ref-format') and
+        (ChooseRefFormat(Args.Get('ref-format'), Config) <> Known.Refs.Format) then
+      raise EPit.Create(
+        'attempt to reinitialize repository with different reference storage format'
+      );
+    InitRepo(GitDir, Args.Has('bare'), Branch, Known.Refs.Format);
+  end;
   if not Args.Has('quiet') then
     if IsNew then
       EmitLine('Initialized empty Git repository in ' + GitDir + '/')
     else
-      EmitLine('Reinitialized existing Git repository in ' + GitDir + '/');
+      EmitLine('Reinitialized existing Git repository in ' + Shown + '/');
   Result := 0;
 end;
 
@@ -304,7 +336,10 @@ begin
   end;
   if Args.Has('e') then
   begin
-    if not Repo.Objects.Exists(Id) then
+    // In a partial clone this gets it
+    var Kind: TObjectKind;
+    var Size: Integer;
+    if not Repo.Objects.TryHead(Id, Kind, Size) then
       Exit(1);
     Exit;
   end;
@@ -324,12 +359,11 @@ end;
 
 function RunWriteTree(const Context: TContext): Integer;
 begin
-  EmitLine(
-    WriteTreeOf(
-      TIndex.Create(Context.Repo.IndexPath, Context.Repo.WorkTree),
-      Context.Repo.Objects
-    ).ToHex
-  );
+  var Index := TIndex.Create(Context.Repo.IndexPath, Context.Repo.WorkTree);
+  EmitLine(WriteTreeOf(Index, Context.Repo.Objects).ToHex);
+  // Keeps the names of the trees
+  if Index.HasNewTrees then
+    Index.SaveRefreshed;
   Result := 0;
 end;
 
@@ -449,14 +483,43 @@ begin
   Result := 0;
 end;
 
+// The entries of an index, and in place of submodules those of theirs
+procedure CollectEntries(const Repo: TRepo; const Prefix: string; const Found: TVec<TIndexEntry>);
+begin
+  var Modules := TSubmodules.Create(Repo);
+  for var Entry in TIndex.Create(Repo.IndexPath, Repo.WorkTree).Entries do
+  begin
+    var Module: TSubmodule;
+    if (Entry.Mode = ModeSubmodule) and Modules.TryFind(Entry.Path, Module) and
+        IsActive(Repo, Module) and IsPopulated(Repo, Entry.Path) then
+      CollectEntries(OpenSubmodule(Repo, Entry.Path), Prefix + Entry.Path + '/', Found)
+    else
+    begin
+      var Item := Entry;
+      Item.Path := Prefix + Entry.Path;
+      Found.Add(Item);
+    end;
+  end;
+end;
+
 function RunLsFiles(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
     's|stage c|cached o|others u|unmerged d|deleted m|modified i|ignored exclude-standard z ' +
-        'error-unmatch full-name eol'
+        'error-unmatch full-name eol t v resolve-undo recurse-submodules no-recurse-submodules'
   );
   var Repo := Context.Repo;
+  var Recurses := Args.Has('recurse-submodules') and not Args.Has('no-recurse-submodules');
+  if Recurses then
+  begin
+    var Unsupported: TArray<string> := ['others', 'deleted', 'modified', 'unmerged', 'ignored'];
+    for var Text in Unsupported do
+      if Args.Has(Text) then
+        raise EPit.Create('ls-files --recurse-submodules unsupported mode');
+    if Args.Has('error-unmatch') then
+      raise EPit.Create('ls-files --recurse-submodules does not support --error-unmatch');
+  end;
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   var Spec := TPathSpec.Create(Repo, Args.All);
   var Stop := NewLine;
@@ -507,12 +570,33 @@ begin
     TArray.Sort<string>(Found);
     for var Path in Found do
       if InScope(Path) then
+      begin
+        if Args.Has('t') or Args.Has('v') then
+          Emit('? ');
         Emit(Eol(Path, '') + Name(Path) + Stop);
+      end;
   end;
+  // H for cached, S for one that is not in the work tree, M for unmerged, and with -v in lowercase
+  // when changes are not looked for. A changed file has C, and a deleted one R.
+  var Tag: TFunc<TIndexEntry, string, string> :=
+      function(Entry: TIndexEntry; Letter: string): string
+      begin
+        if not (Args.Has('t') or Args.Has('v')) then
+          Exit('');
+        Result := Letter;
+        if (Letter = 'H') and Entry.SkipWorktree then
+          Result := 'S';
+        if (Entry.Stage > 0) and (Letter = 'H') then
+          Result := 'M';
+        if Args.Has('v') and Entry.AssumeValid then
+          Result := Result.ToLower;
+        Result := Result + ' ';
+      end;
   // An entry is listed once for each reason
   var ShowsStage := Args.Has('stage') or Args.Has('unmerged');
   var ShowsAll := Args.Has('cached') or ShowsStage or
-      not (Args.Has('others') or Args.Has('deleted') or Args.Has('modified'));
+      not (Args.Has('others') or Args.Has('deleted') or Args.Has('modified') or
+      Args.Has('resolve-undo'));
   var Changed := TDictionary<string, string>.Create;
   var Tree: TWorkTree := nil;
   try
@@ -523,7 +607,14 @@ begin
       for var Change in Tree.Changes(Index, nil, False) do
         Changed.AddOrSetValue(Change.Path, Change.Status);
     end;
-    for var Entry in Index.Entries do
+    var Entries := Index.Entries;
+    if Recurses then
+    begin
+      var Found := TVec<TIndexEntry>.Create;
+      CollectEntries(Repo, '', Found);
+      Entries := Found.ToArray;
+    end;
+    for var Entry in Entries do
     begin
       if Args.Has('unmerged') and (Entry.Stage = 0) or not InScope(Entry.Path) then
         Continue;
@@ -541,17 +632,22 @@ begin
             (HashObject(TObjectKind.Blob, Tree.ReadContents(Entry.Path, State)) <> Entry.Id) then
           Status := 'M';
       end;
-      var Times := 0;
+      var Letters := '';
       if ShowsAll then
-        Inc(Times);
+        Letters := 'H';
       // Where a directory has taken the place the file is not deleted but modified
       if Args.Has('deleted') and (Status = 'D') and
           not IsDirectory(Repo.FullPath(Entry.Path)) then
-        Inc(Times);
+        Letters := Letters + 'R'
+      else if Args.Has('deleted') and Entry.AssumeValid and not Entry.SkipWorktree and
+          not StateOf(Repo.FullPath(Entry.Path)).Exists then
+        // Also when changes are not looked for
+        Letters := Letters + 'R';
       if Args.Has('modified') and (Status <> '') then
-        Inc(Times);
-      for var I := 1 to Times do
+        Letters := Letters + 'C';
+      for var Letter in Letters do
       begin
+        Emit(Tag(Entry, Letter));
         if ShowsStage then
           Emit(
             IntToOctal(Entry.Mode) + ' ' + Entry.Id.ToHex + ' ' + Entry.Stage.ToString + #9
@@ -565,6 +661,15 @@ begin
   finally
     Changed.Free;
   end;
+  if Args.Has('resolve-undo') then
+    for var Undo in Index.UndoEntries do
+      if InScope(Undo.Path) then
+        for var I := 0 to 2 do
+          if Undo.Modes[I] <> 0 then
+            Emit(
+              IntToOctal(Undo.Modes[I]) + ' ' + Undo.Ids[I].ToHex + ' ' + (I + 1).ToString + #9 +
+                  Name(Undo.Path) + Stop
+            );
   if Args.Has('error-unmatch') then
     Spec.CheckAllMatched;
   Result := 0;
@@ -572,7 +677,12 @@ end;
 
 function RunUpdateIndex(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'add remove cacheinfo refresh force-remove q');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'add remove cacheinfo refresh force-remove q really-refresh index-version= ' +
+        'show-index-version skip-worktree no-skip-worktree assume-unchanged no-assume-unchanged ' +
+        'unresolve clear-resolve-undo'
+  );
   var Repo := Context.Repo;
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Names := Args.All;
@@ -599,12 +709,41 @@ begin
     Index.Save;
     Exit(0);
   end;
+  if Args.Has('index-version') then
+  begin
+    var Version := Args.GetInt('index-version', 0);
+    if (Version < 2) or (Version > 4) then
+      raise EPit.CreateFmt('index-version %d not in range: 2..4', [Version]);
+    Index.Version := Version;
+  end;
+  if Args.Has('show-index-version') then
+    EmitLine(Index.Version.ToString);
+  if Args.Has('clear-resolve-undo') then
+    Index.ClearUndo;
   Repo.NeedWorkTree;
   var Tree := TWorkTree.Create(Repo);
   Result := 0;
   for var Name in Names do
   begin
     var Path := RepoPath(Repo, Name);
+    if Args.Has('unresolve') then
+    begin
+      Index.Unresolve(Path);
+      Continue;
+    end;
+    if Args.Has('skip-worktree') or Args.Has('no-skip-worktree') or
+        Args.Has('assume-unchanged') or Args.Has('no-assume-unchanged') then
+    begin
+      var Entry: TIndexEntry;
+      if not Index.TryGet(Path, Entry) then
+        raise EPit.Create('Unable to mark file ' + Path);
+      if Args.Has('skip-worktree') or Args.Has('no-skip-worktree') then
+        Entry.SkipWorktree := Args.Has('skip-worktree');
+      if Args.Has('assume-unchanged') or Args.Has('no-assume-unchanged') then
+        Entry.AssumeValid := Args.Has('assume-unchanged');
+      Index.Put(Entry);
+      Continue;
+    end;
     if Args.Has('force-remove') then
     begin
       Index.Remove(Path);
@@ -622,7 +761,15 @@ begin
       raise EPit.CreateError(Path + ': cannot add to the index - missing --add option?', 128);
     Index.Put(Tree.StoreFile(Path));
   end;
-  if Args.Has('refresh') then
+  if Args.Has('really-refresh') then
+    for var Entry in Index.Entries do
+      if Entry.AssumeValid then
+      begin
+        var Looked := Entry;
+        Looked.AssumeValid := False;
+        Index.Put(Looked);
+      end;
+  if Args.Has('refresh') or Args.Has('really-refresh') then
     for var Change in Tree.Changes(Index, nil, False) do
     begin
       EmitLine(Change.Path + ': needs update');
@@ -636,15 +783,68 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'verify q|quiet short=? abbrev-ref symbolic-full-name git-dir show-toplevel ' +
-        'is-bare-repository is-inside-work-tree show-prefix absolute-git-dir all'
+        'is-bare-repository is-inside-work-tree show-prefix absolute-git-dir all ' +
+        'git-common-dir git-path= is-inside-git-dir show-cdup path-format= show-ref-format ' +
+        'show-superproject-working-tree is-shallow-repository'
   );
   var Repo := Context.Repo;
   Result := 0;
+  // A path as the user would write it from here, or as a whole
+  var Show: TProc<string, string> :=
+      procedure(Path, Short: string)
+      begin
+        if Args.Get('path-format') = 'absolute' then
+          EmitLine(Path)
+        else if Args.Get('path-format') = 'relative' then
+          EmitLine(RelativePath(Context.Directory, Path))
+        else
+          EmitLine(Short);
+      end;
+  // git moves to the top of the work tree first, and shows the directory from there
+  var IsNear := (Repo.WorkTree <> '') and (Repo.GitDir = Repo.WorkTree + '/.git') or
+      (Repo.GitDir = Context.Directory);
   if Args.Has('git-dir') then
-    if Repo.Prefix = '' then
-      EmitLine('.git')
+    if Repo.GitDir = Context.Directory then
+      Show(Repo.GitDir, '.')
+    else if IsNear and (Repo.Prefix = '') then
+      Show(Repo.GitDir, '.git')
     else
-      EmitLine(Repo.GitDir);
+      Show(Repo.GitDir, Repo.GitDir);
+  if Args.Has('git-common-dir') then
+    if Repo.IsLinked then
+      Show(Repo.CommonDir, Repo.CommonDir)
+    else if IsNear then
+      Show(Repo.CommonDir, RelativePath(Context.Directory, Repo.CommonDir))
+    else
+      Show(Repo.CommonDir, Repo.CommonDir);
+  for var Name in Args.GetAll('git-path') do
+  begin
+    var Path := Repo.GitPath(Name);
+    if IsNear and not HasEnvVar('GIT_OBJECT_DIRECTORY') then
+      Show(Path, RelativePath(Context.Directory, Path))
+    else
+      Show(Path, Path);
+  end;
+  if Args.Has('is-inside-git-dir') then
+    EmitLine(
+      LowerCase((Context.Directory + '/').StartsWith(Repo.GitDir + '/').ToString)
+    );
+  if Args.Has('show-cdup') then
+  begin
+    var Up := '';
+    for var Part in Repo.Prefix.Split(['/']) do
+      if Part <> '' then
+        Up := Up + '../';
+    EmitLine(Up);
+  end;
+  if Args.Has('show-ref-format') then
+    EmitLine(Repo.Refs.Format);
+  if Args.Has('show-superproject-working-tree') then
+  begin
+    var Outer := SuperprojectOf(Repo);
+    if Outer <> '' then
+      EmitLine(Outer);
+  end;
   if Args.Has('absolute-git-dir') then
     EmitLine(Repo.GitDir);
   if Args.Has('show-toplevel') then
@@ -656,8 +856,15 @@ begin
     EmitLine(Repo.Prefix);
   if Args.Has('is-bare-repository') then
     EmitLine(LowerCase(Repo.Bare.ToString));
+  if Args.Has('is-shallow-repository') then
+    EmitLine(LowerCase((Length(Repo.Objects.ShallowIds) > 0).ToString));
   if Args.Has('is-inside-work-tree') then
-    EmitLine(LowerCase((not Repo.Bare).ToString));
+    EmitLine(
+      LowerCase(
+        (not Repo.Bare and (Repo.WorkTree <> '') and
+            (Context.Directory + '/').StartsWith(Repo.WorkTree.TrimRight(['/']) + '/')).ToString
+      )
+    );
   if Args.Has('all') then
     for var Item in Repo.Refs.List do
       EmitLine(Item.Id.ToHex);
@@ -753,8 +960,9 @@ begin
   var Expected := TOid.Zero;
   if HasExpected then
   begin
-    if Names[OldAt].Trim(['0']) <> '' then
-      Expected := Resolve(Repo, Names[OldAt]);
+    if (Names[OldAt] <> '') and (Names[OldAt] <> TOid.Zero.ToHex) and
+        not TryResolve(Repo, Names[OldAt], Expected) then
+      raise EPit.CreateFmt('%s: not a valid old SHA1', [Names[OldAt]]);
     if Expected <> Current then
       raise EPit.CreateFmt(
         'update_ref failed for ref ''%s'': cannot lock ref ''%s'': is at %s but expected %s',
@@ -777,95 +985,6 @@ begin
   else
     Repo.Refs.Update(Name, Resolve(Repo, Names[1]), Args.Get('m'));
   Result := 0;
-end;
-
-function RunSymbolicRef(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(Context.Arguments, 'short q|quiet d|delete');
-  var Repo := Context.Repo;
-  var Names := Args.All;
-  Result := 0;
-  if Length(Names) = 2 then
-  begin
-    if (Names[0] = 'HEAD') and not Names[1].StartsWith('refs/') then
-      raise EPit.Create('Refusing to point HEAD outside of refs/');
-    Repo.Refs.SetSymbolic(Names[0], Names[1]);
-    Exit;
-  end;
-  var Target := Repo.Refs.SymbolicTarget(Names[0]);
-  if Target = '' then
-  begin
-    if Args.Has('quiet') then
-      Exit(1);
-    raise EPit.CreateFmt('ref %s is not a symbolic ref', [Names[0]]);
-  end;
-  if Args.Has('delete') then
-    Repo.Refs.Delete(Names[0])
-  else if Args.Has('short') then
-    EmitLine(ShortRefName(Target))
-  else
-    EmitLine(Target);
-end;
-
-function RunShowRef(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(
-    Context.Arguments,
-    'head heads|branches tags verify q|quiet s|hash d|dereference'
-  );
-  var Repo := Context.Repo;
-  // A closure cannot set Result
-  var Shown := False;
-  var Show: TProc<string, TOid> :=
-      procedure(Name: string; Id: TOid)
-      begin
-        Shown := True;
-        if Args.Has('quiet') then
-          Exit;
-        if Args.Has('hash') then
-          EmitLine(Id.ToHex)
-        else
-          EmitLine(Id.ToHex + ' ' + Name);
-        if Args.Has('dereference') then
-        begin
-          var Kind: TObjectKind;
-          var Size: Integer;
-          if Repo.Objects.TryHead(Id, Kind, Size) and (Kind = TObjectKind.Tag) then
-            EmitLine(Repo.Objects.Peel(Id, TObjectKind.Unknown).ToHex + ' ' + Name + '^{}');
-        end;
-      end;
-  if Args.Has('verify') then
-  begin
-    for var Name in Args.All do
-    begin
-      var Id: TOid;
-      if not (Name.StartsWith('refs/') or (Name = 'HEAD')) or not Repo.Refs.TryRead(Name, Id) then
-      begin
-        if Args.Has('quiet') then
-          Exit(1);
-        raise EPit.CreateFmt('''%s'' - not a valid ref', [Name]);
-      end;
-      Show(Name, Id);
-    end;
-    Exit(0);
-  end;
-  if Args.Has('head') and not Repo.HeadCommit.IsZero then
-    Show('HEAD', Repo.HeadCommit);
-  for var Item in Repo.Refs.List do
-  begin
-    if (Args.Has('branches') or Args.Has('tags')) and
-        not (Args.Has('branches') and Item.Name.StartsWith('refs/heads/')) and
-        not (Args.Has('tags') and Item.Name.StartsWith('refs/tags/')) then
-      Continue;
-    var Wanted := Length(Args.All) = 0;
-    for var Name in Args.All do
-      Wanted := Wanted or (Item.Name = Name) or Item.Name.EndsWith('/' + Name);
-    if Wanted then
-      Show(Item.Name, Item.Id);
-  end;
-  Result := 1;
-  if Shown then
-    Result := 0;
 end;
 
 function RunForEachRef(const Context: TContext): Integer;
@@ -942,6 +1061,18 @@ begin
     Exit(Context.FullPath(Args.Get('file')));
   if Args.Has('global') then
     Exit(GlobalConfigPath);
+  if Args.Has('worktree') then
+  begin
+    var Repo := Context.Repo;
+    if Repo.Config.GetBool('extensions.worktreeconfig', False) then
+      Exit(Repo.GitPath('config.worktree'));
+    if Length(ListWorktrees(Repo)) > 1 then
+      raise EPit.Create(
+        '--worktree cannot be used with multiple working trees unless the config'#10 +
+            'extension worktreeConfig is enabled. Please read "CONFIGURATION FILE"'#10 +
+            'section in "git help worktree" for details'
+      );
+  end;
   Result := Context.Repo.GitPath('config');
 end;
 
@@ -949,7 +1080,7 @@ function RunConfig(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'get get-all add unset l|list global local f|file= bool remove-section rename-section'
+    'get get-all add unset l|list global local worktree f|file= bool remove-section rename-section'
   );
   var Names := Args.All;
   Result := 0;
@@ -987,7 +1118,7 @@ begin
     Exit;
   end;
   var Config := TConfig.Create;
-  if Args.Has('global') or Args.Has('file') or Args.Has('local') then
+  if Args.Has('global') or Args.Has('file') or Args.Has('local') or Args.Has('worktree') then
     Config.LoadFile(ConfigFile(Context, Args))
   else
   begin
@@ -1067,8 +1198,6 @@ begin
   RegisterCommand('update-index', 'Change single entries of the index', RunUpdateIndex);
   RegisterCommand('rev-parse', 'Find the names of objects', RunRevParse);
   RegisterCommand('update-ref', 'Change a reference', RunUpdateRef);
-  RegisterCommand('symbolic-ref', 'Show and change symbolic references', RunSymbolicRef);
-  RegisterCommand('show-ref', 'List references', RunShowRef);
   RegisterCommand('for-each-ref', 'List references in a format', RunForEachRef);
   RegisterCommand('merge-base', 'Find common ancestors', RunMergeBase);
   RegisterCommand('check-ignore', 'Tell which paths are ignored', RunCheckIgnore);

@@ -7,15 +7,20 @@ interface
 uses
   Pit.Index,
   Pit.PathSpec,
+  Pit.Repo,
+  Pit.Sparse,
   Pit.WorkTree,
   System.SysUtils;
 
 // Brings the index up to date with the tracked files that match
 procedure UpdateTracked(
+  const Repo: TRepo;
   const Index: TIndex;
   const Tree: TWorkTree;
   const Spec: TPathSpec;
-  const Report: TProc<string>
+  const Report: TProc<string>;
+  // Leaves out what it does not allow
+  const Guard: TSparseGuard = nil
 );
 
 procedure RegisterBasic;
@@ -28,6 +33,8 @@ uses
   Pit.Checkout,
   Pit.Combined,
   Pit.Command,
+  Pit.CommitGraph,
+  Pit.CommitMessage,
   Pit.Committing,
   Pit.Convert,
   Pit.Dates,
@@ -42,11 +49,13 @@ uses
   Pit.Pack,
   Pit.Patch,
   Pit.Refs,
-  Pit.Repo,
   Pit.Rerere,
   Pit.Revisions,
   Pit.Stash,
   Pit.Status,
+  Pit.SubmoduleCommands,
+  Pit.Submodules,
+  Pit.TreeScan,
   Puy.Console,
   System.Classes,
   System.Generics.Collections;
@@ -54,10 +63,12 @@ uses
 { add, rm, mv }
 
 procedure UpdateTracked(
+  const Repo: TRepo;
   const Index: TIndex;
   const Tree: TWorkTree;
   const Spec: TPathSpec;
-  const Report: TProc<string>
+  const Report: TProc<string>;
+  const Guard: TSparseGuard
 );
 begin
   Tree.OnlyStates := True;
@@ -74,11 +85,15 @@ begin
   SortChanges(Changes);
   for var Change in Changes do
   begin
+    if (Guard <> nil) and not Guard.Allows(Change.Path) then
+      Continue;
     var IsGone := Change.Status = 'D';
     if Change.Status = 'U' then
     begin
       var State := StateOf(Tree.FullPath(Change.Path));
-      IsGone := not State.Exists or (State.Kind = TFileKind.fkDirectory);
+      IsGone := not State.Exists or
+          (State.Kind = TFileKind.fkDirectory) and
+          not IsPopulated(Repo, Change.Path);
     end;
     if IsGone then
     begin
@@ -94,11 +109,40 @@ begin
   end;
 end;
 
+// Adds another repository in the work tree, which is a submodule nobody else can get
+procedure AddEmbedded(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const Tree: TWorkTree;
+  const Name: string;
+  DryRun: Boolean;
+  var HasWarned: Boolean
+);
+begin
+  var Path := Name.TrimRight(['/']);
+  var Entry := Tree.StoreFile(Path);
+  Note('warning: adding embedded git repository: ' + Path);
+  if not HasWarned then
+    Note(
+      'hint: You''ve added another git repository inside your current repository.'#10 +
+          'hint: Clones of the outer repository will not contain the contents of'#10 +
+          'hint: the embedded repository and will not know how to obtain it.'#10 +
+          'hint: If you meant to add a submodule, use:'#10'hint: '#10 +
+          'hint: '#9'git submodule add <url> ' + Path + #10'hint: '#10 +
+          'hint: If you added this path by mistake, you can remove it from the'#10 +
+          'hint: index with:'#10'hint: '#10'hint: '#9'git rm --cached ' + Path + #10'hint: '#10 +
+          'hint: See "git help submodule" for more information.'
+    );
+  HasWarned := True;
+  if not DryRun then
+    Index.Put(Entry);
+end;
+
 function RunAdd(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add renormalize ' +
+    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add renormalize sparse ' +
         'p|patch i|interactive'
   );
   var Repo := Context.Repo;
@@ -169,9 +213,26 @@ begin
   end;
   for var Entry in Index.Entries do
     Spec.Matches(Entry.Path);
+  var Guard := TSparseGuard.Create(Repo, Index, Args.Has('sparse'));
+  Guard.CheckItems(Spec, Untracked);
+  var Allowed := TVec<string>.Create;
+  for var Path in Untracked do
+    if Guard.Allows(Path) then
+      Allowed.Add(Path)
+    else
+      Guard.Refuse(Path);
+  Untracked := Allowed.ToArray;
   var Refused: TArray<string> := [];
   for var Item in Spec.Items do
   begin
+    var Outer := Item.Path;
+    while Outer.Contains('/') do
+    begin
+      Outer := ParentOf(Outer);
+      var Module: TIndexEntry;
+      if Index.TryGet(Outer, Module) and (Module.Mode = ModeSubmodule) then
+        raise EPit.CreateFmt('Pathspec ''%s'' is in submodule ''%s''', [Item.Text, Outer]);
+    end;
     if Item.Excluded or (Item.Path = '') or Args.Has('update') then
       Continue;
     var State := StateOf(Repo.FullPath(Item.Path));
@@ -215,7 +276,7 @@ begin
   end;
 
   if not Args.Has('intent-to-add') then
-    UpdateTracked(Index, Tree, Spec, Report)
+    UpdateTracked(Repo, Index, Tree, Spec, Report, Guard)
   else
   begin
     // Contents are not stored, but files that are gone are taken out
@@ -231,11 +292,15 @@ begin
           Untracked := Untracked + [Path];
       end;
   end;
+  var HasWarned := not Repo.Config.GetBool('advice.addembeddedrepo', True);
   for var Path in Untracked do
   begin
     if Path.EndsWith('/') then
-      // A repository in the work tree
+    begin
+      AddEmbedded(Repo, Index, Tree, Path, Args.Has('dry-run'), HasWarned);
+      Report('add ''' + Path + '''');
       Continue;
+    end;
     if Args.Has('intent-to-add') then
     begin
       var Entry := MakeEntry(Path, ModeFile, Repo.Objects.Write(TObjectKind.Blob, []));
@@ -253,6 +318,8 @@ begin
   end;
   if not Args.Has('dry-run') then
     Index.Save;
+  if Guard.Report then
+    Result := 1;
   if Length(Refused) > 0 then
   begin
     Note(
@@ -265,18 +332,28 @@ end;
 
 function RunRm(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'cached f|force r q|quiet n|dry-run ignore-unmatch');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'cached f|force r q|quiet n|dry-run ignore-unmatch sparse'
+  );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   if Length(Args.All) = 0 then
     raise EPit.Create('No pathspec was given. Which files should I remove?');
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, not Args.Has('dry-run'));
   var Tree := TWorkTree.Create(Repo);
+  // Nothing in a submodule is to be lost
+  Tree.IgnoreInSubmodules := 'none';
   var Spec := TPathSpec.Create(Repo, Args.All);
   var Paths := TVec<string>.Create;
+  var Guard := TSparseGuard.Create(Repo, Index, Args.Has('sparse'));
+  Guard.CheckItems(Spec, []);
   for var Entry in Index.Entries do
-    if Spec.Matches(Entry.Path) and ((Paths.Count = 0) or (Paths.Last <> Entry.Path)) then
+    if Spec.Matches(Entry.Path) and ((Paths.Count = 0) or (Paths.Last <> Entry.Path)) and
+        Guard.Allows(Entry.Path) then
       Paths.Add(Entry.Path);
+  if Guard.Report and (Paths.Count = 0) then
+    Exit(1);
   for var Item in Spec.Items do
   begin
     if not Item.Used and not Args.Has('ignore-unmatch') then
@@ -359,9 +436,19 @@ begin
           EmitLine('rm ''' + Path + '''');
       if Args.Has('dry-run') then
         Continue;
+      var Old: TIndexEntry;
+      var IsModule := Index.TryGet(Path, Old) and (Old.Mode = ModeSubmodule);
       Index.Remove(Path);
-      if not Args.Has('cached') then
-        Tree.Remove(Path);
+      if Args.Has('cached') then
+        Continue;
+      if IsModule then
+      begin
+        if IsDirectory(Repo.FullPath(Path) + '/.git') then
+          AbsorbGitDir(Repo, Path);
+        RemoveTree(Repo.FullPath(Path));
+        RemoveModuleSection(Repo, Index, Path);
+      end;
+      Tree.Remove(Path);
     end;
   finally
     Versions.Free;
@@ -382,7 +469,7 @@ type
 
 function RunMv(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'f|force n|dry-run v|verbose k');
+  var Args := TArgs.Create(Context.Arguments, 'f|force n|dry-run v|verbose k sparse');
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
@@ -395,6 +482,7 @@ begin
   if not IntoDirectory and (Length(Names) > 2) then
     raise EPit.CreateFmt('destination ''%s'' is not a directory', [LastName]);
 
+  var Guard := TSparseGuard.Create(Repo, Index, Args.Has('sparse'));
   // Everything is checked first, so that a refusal leaves nothing half done
   var Steps := TVec<TMoveStep>.Create;
   for var I := 0 to High(Names) - 1 do
@@ -425,9 +513,18 @@ begin
         Problem := 'can not move directory into itself'
       else if State.Kind = TFileKind.fkDirectory then
       begin
-        if Index.Contains(Step.Source) then
+        var Module: TIndexEntry;
+        if Index.Contains(Step.Source) and
+            not (Index.TryGet(Step.Source, Module) and (Module.Mode = ModeSubmodule)) then
           raise EPit.CreateFmt('Directory %s is in index and no submodule?', [Step.Source]);
-        if not Index.HasBelow(Step.Source) then
+        if Index.Contains(Step.Source) then
+        begin
+          if Found.Exists then
+            Problem := 'destination already exists'
+          else if Seen.ContainsKey(Step.Target) then
+            Problem := 'multiple sources for the same target';
+        end
+        else if not Index.HasBelow(Step.Source) then
           Problem := 'source directory is empty'
         else if Found.Exists then
           Problem := 'destination already exists'
@@ -464,6 +561,18 @@ begin
       end
       else if Found.Exists and Args.Has('verbose') then
         Note('warning: overwriting ''' + Step.Target + '''');
+      if (Problem = '') and not Step.IsWhole then
+      begin
+        var IsAllowed := True;
+        for var Path in [Step.Source, Step.Target] do
+          if not Guard.Allows(Path) then
+          begin
+            Guard.Refuse(Path);
+            IsAllowed := False;
+          end;
+        if not IsAllowed then
+          Continue;
+      end;
       if Problem <> '' then
       begin
         if Args.Has('k') then
@@ -487,6 +596,8 @@ begin
             [Step.Source, Whole.Source]
           );
 
+  if Guard.Report then
+    Exit(1);
   Result := 0;
   var Failed: TArray<string> := [];
   for var Step in Accepted.ToArray do
@@ -504,6 +615,9 @@ begin
     begin
       // A link to a directory will do
       var Parent := ParentOf(Repo.FullPath(Step.Target));
+      // A place outside of a sparse checkout is not there
+      if Args.Has('sparse') and not Guard.InCheckout(Step.Target) then
+        MakeDirectories(Parent);
       if not IsDirectory(Parent) then
       begin
         if Args.Has('k') then
@@ -525,10 +639,23 @@ begin
       Index.Remove(Step.Source);
       Moved.Path := Step.Target;
       Index.Put(Moved);
+      if Moved.Mode = ModeSubmodule then
+        RenameModulePath(Repo, Index, Step.Source, Step.Target);
     end;
   end;
+  // What was moved out of a sparse checkout leaves the work tree
+  if Args.Has('sparse') and not Args.Has('dry-run') then
+    TCheckout.Create(Repo, Index).ApplySparse;
   if not Args.Has('dry-run') then
     Index.Save;
+end;
+
+// What --ignore-submodules says
+function IgnoreInSubmodules(const Args: TArgs): string;
+begin
+  Result := Args.Get('ignore-submodules');
+  if (Result = '') and Args.Has('ignore-submodules') then
+    Result := 'all';
 end;
 
 { status }
@@ -537,7 +664,8 @@ function RunStatus(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    's|short b|branch porcelain=? u|untracked-files=? ignored=? z long'
+    's|short b|branch porcelain=? u|untracked-files=? ignored=? z long v|verbose ' +
+        'ignore-submodules=?'
   );
   var Mode := TUntrackedMode.Normal;
   var ShowUntracked := True;
@@ -563,7 +691,9 @@ begin
     TPathSpec.Create(Context.Repo, Args.All),
     ShowUntracked,
     Mode,
-    Args.Has('ignored')
+    Args.Has('ignored'),
+    nil,
+    IgnoreInSubmodules(Args)
   );
   if Args.Has('short') or Args.Has('porcelain') or Args.Has('z') then
     Status.ShowShort(
@@ -572,7 +702,18 @@ begin
       Args.Has('z')
     )
   else
+  begin
     Status.ShowLong(False);
+    Emit(
+      VerboseText(
+        Context.Repo,
+        Status.Staged,
+        Status.Unstaged,
+        Length(Args.GetAll('verbose')),
+        ''
+      )
+    );
+  end;
   Result := 0;
 end;
 
@@ -598,7 +739,10 @@ end;
 
 function RunReset(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'soft mixed hard keep q|quiet p|patch');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'soft mixed hard keep q|quiet p|patch recurse-submodules=? no-recurse-submodules'
+  );
   var Repo := Context.Repo;
   var Names := Args.Free;
   var Target := 'HEAD';
@@ -675,6 +819,10 @@ begin
   else
   begin
     Repo.NeedWorkTree;
+    var Recursing := (Args.Has('hard') or Args.Has('keep')) and
+        WantsRecursion(Repo, RecursionOption(Args));
+    if Recursing then
+      PrepareSubmodules(Repo, NewTree, Args.Has('hard'));
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     var Checkout := TCheckout.Create(Repo, Index);
     var RefName := FullRefName(Repo, Target);
@@ -702,6 +850,8 @@ begin
       Checkout.ResetIndex(NewTree);
     Index.HasOtherEntries := not Index.HasMovedFiles;
     Index.Save;
+    if Recursing then
+      MoveSubmodules(Repo, Args.Has('hard'));
     if not Args.Has('hard') and not Args.Has('keep') and not Args.Has('quiet') then
       ShowUnstaged(Checkout.Tree, Index);
   end;
@@ -730,7 +880,7 @@ end;
 const
   ShowFlags = ' p|u|patch stat shortstat numstat summary name-only name-status raw U|unified= ' +
       'full-index M|find-renames=? no-renames s|no-patch minimal no-color ext-diff no-ext-diff ' +
-      'textconv no-textconv cc c ';
+      'textconv no-textconv cc c submodule=? ignore-submodules=? ';
 
 function ParseShowOptions(const Repo: TRepo; const Args: TArgs): TShowOptions;
 begin
@@ -747,6 +897,17 @@ begin
   Result.Context := Args.GetInt('unified', 3);
   Result.NoTextConv := Args.Has('no-textconv');
   Result.ExternalDiff := Args.Has('ext-diff');
+  Result.Submodule := Repo.Config.Get('diff.submodule', 'short');
+  if Args.Has('submodule') then
+    Result.Submodule := Args.Get('submodule');
+  if Result.Submodule = '' then
+    Result.Submodule := 'log';
+  if (Result.Submodule <> 'short') and (Result.Submodule <> 'log') and
+      (Result.Submodule <> 'diff') then
+    raise EPit.CreateError(
+      'failed to parse --submodule option parameter: ''' + Result.Submodule + '''',
+      129
+    );
   var Setting := Repo.Config.Get('diff.renames', 'true').ToLower;
   if (Setting = 'false') or (Setting = 'no') or (Setting = '0') then
     Result.RenameScore := 0;
@@ -922,6 +1083,20 @@ begin
     var Parent := Default(TParentFile);
     Parent.Mode := Entry.Mode;
     Parent.Id := Entry.Id;
+    if Entry.Mode = ModeSubmodule then
+    begin
+      // Without its commit there is nothing to compare
+      EmitLine('diff --cc ' + QuotePath(Path));
+      var Other: TIndexEntry;
+      Index.TryGetStage(Path, 3, Other);
+      EmitLine(
+        'index ' + Repo.Objects.Abbreviate(Entry.Id) + ',' + Repo.Objects.Abbreviate(Other.Id) +
+            '..' + Repo.Objects.Abbreviate(TOid.Zero)
+      );
+      EmitLine('--- ' + QuotePath('a/' + Path));
+      EmitLine('+++ ' + QuotePath('b/' + Path));
+      Exit(True);
+    end;
     Parent.Data := Repo.Objects.ReadBlob(Entry.Id);
     Parents := Parents + [Parent];
   end;
@@ -944,7 +1119,8 @@ function WithContents(const Changes: TArray<TChange>): TArray<TChange>;
 begin
   var Kept := TVec<TChange>.Create;
   for var Change in Changes do
-    if (Change.OldId <> Change.NewId) or (Change.OldMode <> Change.NewMode) then
+    if (Change.OldId <> Change.NewId) or (Change.OldMode <> Change.NewMode) or
+        (Change.Dirt <> 0) then
       Kept.Add(Change);
   Result := Kept.ToArray;
 end;
@@ -1029,9 +1205,14 @@ begin
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
     var Tree := TWorkTree.Create(Repo);
     Tree.StoreMode := TStoreMode.Warns;
+    Tree.IgnoreInSubmodules := IgnoreInSubmodules(Args);
     Reader :=
         function(const Change: TChange): TBytes
         begin
+          // One that is left out of the work tree counts as unchanged
+          var Entry: TIndexEntry;
+          if Index.TryGet(Change.Path, Entry) and Entry.SkipWorktree then
+            Exit(Repo.Objects.ReadBlob(Entry.Id));
           Result := Tree.ReadContents(Change.Path, StateOf(Repo.FullPath(Change.Path)));
         end;
     if Length(Trees) = 1 then
@@ -1164,11 +1345,62 @@ begin
   end;
 end;
 
+// Whether the path is the same in both trees
+function SameEntry(
+  const Objects: TObjectStore;
+  const OldTree, NewTree: TOid;
+  const Path: string
+): Boolean;
+begin
+  Result := False;
+  var OldTop := OldTree;
+  var NewTop := NewTree;
+  var Rest := Path;
+  while True do
+  begin
+    var Slash := Rest.IndexOf('/');
+    var Name := Rest;
+    if Slash >= 0 then
+      Name := Rest.Substring(0, Slash);
+    var Old: TTreeEntry;
+    var New: TTreeEntry;
+    var HasOld := Objects.FindInTree(OldTop, Name, Old);
+    var HasNew := Objects.FindInTree(NewTop, Name, New);
+    if not HasOld and not HasNew or (Old.Id = New.Id) and (Old.Mode = New.Mode) then
+      Exit(True);
+    if Slash < 0 then
+      Exit(False);
+    Rest := Rest.Substring(Slash + 1);
+    // A file has nothing below it
+    if not Old.IsTree or not New.IsTree then
+    begin
+      var Found: TTreeEntry;
+      Exit(
+        not (Old.IsTree and Objects.FindInTree(Old.Id, Rest, Found)) and
+            not (New.IsTree and Objects.FindInTree(New.Id, Rest, Found))
+      );
+    end;
+    OldTop := Old.Id;
+    NewTop := New.Id;
+  end;
+end;
+
 // Whether the files that match are the same in both trees
 function SameIn(const Repo: TRepo; const OldTree, NewTree: TOid; const Spec: TPathSpec): Boolean;
 begin
   if OldTree = NewTree then
     Exit(True);
+  // Plain paths are looked up in both trees
+  var IsPlain := not OldTree.IsZero;
+  for var Item in Spec.Items do
+    IsPlain := IsPlain and not Item.Wild and not Item.Excluded and (Item.Path <> '');
+  if IsPlain then
+  begin
+    for var Item in Spec.Items do
+      if not SameEntry(Repo.Objects, OldTree, NewTree, Item.Path) then
+        Exit(False);
+    Exit(True);
+  end;
   // Only the directories that lead to the paths are read
   var Filter: TPathFilter :=
       function(const Path: string; IsDirectory: Boolean): Boolean
@@ -1181,9 +1413,50 @@ begin
   Result := Length(FilterChanges(DiffTrees(Repo.Objects, OldTree, NewTree, Filter), Spec)) = 0;
 end;
 
+// Tells from the filters of the commit graph that a commit is like its first parent. Nil when the
+// paths are patterns, which the filters do not know.
+function FilterTest(const Repo: TRepo; const Spec: TPathSpec): TFunc<TCommit, Boolean>;
+begin
+  var Hashes: TArray<TPathHash> := [];
+  for var Item in Spec.Items do
+  begin
+    if Item.Wild or Item.Excluded or (Item.Path = '') then
+      Exit(nil);
+    Hashes := Hashes + [TPathHash.Create(Item.Path)];
+  end;
+  if (Length(Hashes) = 0) or (Repo.Objects.Graph = nil) or
+      not Repo.Config.GetBool('commitgraph.readchangedpaths', True) then
+    Exit(nil);
+  Result :=
+      function(Commit: TCommit): Boolean
+      begin
+        if Commit.Position < 0 then
+          Exit(False);
+        var Filter := Repo.Objects.Graph.FilterAt(Commit.Position);
+        for var Hash in Hashes do
+          if FilterMayHave(Filter, Hash) then
+            Exit(False);
+        Result := True;
+      end;
+end;
+
 function WalkOptions(const Repo: TRepo; const Args: TArgs; const Spec: TPathSpec): TWalkOptions;
 begin
   Result := Default(TWalkOptions);
+  var Unchanged := FilterTest(Repo, Spec);
+  // Whether the commit has the same files as one of its parents
+  var IsLike: TFunc<TCommit, Integer, Boolean> :=
+      function(Commit: TCommit; Number: Integer): Boolean
+      begin
+        if (Number = 0) and Assigned(Unchanged) and Unchanged(Commit) then
+          Exit(True);
+        Result := SameIn(
+          Repo,
+          Repo.Objects.ReadCommit(Commit.Parents[Number]).Tree,
+          Commit.Tree,
+          Spec
+        );
+      end;
   if Args.Has('topo-order') or Args.Has('date-order') then
     Result.Order := TWalkOrder.Topological;
   Result.Reversed := Args.Has('reverse');
@@ -1214,8 +1487,8 @@ begin
         // A commit that is like one of its parents is left out
         if Length(Commit.Parents) = 0 then
           Exit(not SameIn(Repo, TOid.Zero, Commit.Tree, Spec));
-        for var Parent in Commit.Parents do
-          if SameIn(Repo, Repo.Objects.ReadCommit(Parent).Tree, Commit.Tree, Spec) then
+        for var I := 0 to High(Commit.Parents) do
+          if IsLike(Commit, I) then
             Exit(False);
         Result := True;
       end;
@@ -1226,9 +1499,9 @@ begin
           Result := Commit.Parents;
           // The history of a merge that took over one side is the history of that side
           if Length(Commit.Parents) > 1 then
-            for var Parent in Commit.Parents do
-              if SameIn(Repo, Repo.Objects.ReadCommit(Parent).Tree, Commit.Tree, Spec) then
-                Exit([Parent]);
+            for var I := 0 to High(Commit.Parents) do
+              if IsLike(Commit, I) then
+                Exit([Commit.Parents[I]]);
         end;
 end;
 
@@ -1369,6 +1642,8 @@ begin
   var Seen := THashSet<TOid>.Create;
   try
     var AddTree: TProc<TOid, string, Boolean> := nil;
+    var HasSpec := not Spec.IsEmpty;
+    var Scan := TTreeScan.Create;
     AddTree :=
         procedure(Id: TOid; Path: string; IsShown: Boolean)
         begin
@@ -1376,18 +1651,29 @@ begin
             Exit;
           if IsShown then
             Lines.Add(Id.ToHex + ' ' + Path);
-          for var Entry in Repo.Objects.ReadTree(Id) do
+          var Prefix := Path;
+          if Path <> '' then
+            Prefix := Path + '/';
+          // Most entries were seen before: only the names of the others are read
+          var Data := Repo.Objects.ReadKind(Id, TObjectKind.Tree);
+          var Cursor := TTreeCursor.Create(Data);
+          for var Start in Scan.NewEntries(Path, Data) do
           begin
-            var Below := JoinPath(Path, Entry.Name);
-            if Entry.IsTree then
+            Cursor.MoveTo(Start);
+            if Cursor.IsSubmodule then
+              Continue;
+            var Entry := Cursor.Id;
+            if Seen.Contains(Entry) then
+              Continue;
+            var Below := Prefix + Cursor.Name;
+            if Cursor.IsTree then
             begin
-              if not IsShown or Spec.IsEmpty or Spec.CanMatchBelow(Below) then
-                AddTree(Entry.Id, Below, IsShown);
+              if not IsShown or not HasSpec or Spec.CanMatchBelow(Below) then
+                AddTree(Entry, Below, IsShown);
             end
-            else if (Entry.Mode <> ModeSubmodule) and
-                (not IsShown or Spec.IsEmpty or Spec.Matches(Below)) and Seen.Add(Entry.Id) and
+            else if (not IsShown or not HasSpec or Spec.Matches(Below)) and Seen.Add(Entry) and
                 IsShown then
-              Lines.Add(Entry.Id.ToHex + ' ' + Below);
+              Lines.Add(Entry.ToHex + ' ' + Below);
           end;
         end;
     for var Name in Names do

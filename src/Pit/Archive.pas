@@ -22,10 +22,16 @@ uses
   Pit.Oid,
   Pit.Output,
   Pit.Pack,
+  Pit.Packets,
   Pit.PathSpec,
   Pit.Platform,
+  Pit.RefSpecs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Serving,
+  Pit.Transport,
+  Pit.Urls,
+  Puy.Console,
   Puy.OS,
   Puy.Process,
   System.Classes,
@@ -584,6 +590,64 @@ begin
   end;
 end;
 
+// `archive --remote` for another computer. Returns the exit code
+function FetchArchive(const Context: TContext; const Args: TArgs; const Url: string): Integer;
+begin
+  var Given: TArray<string> := [];
+  var Skips := False;
+  for var Text in Context.Arguments do
+  begin
+    // These are for this side
+    if Skips then
+    begin
+      Skips := False;
+      Continue;
+    end;
+    if (Text = '--remote') or (Text = '--exec') or (Text = '--output') or (Text = '-o') then
+    begin
+      Skips := True;
+      Continue;
+    end;
+    if Text.StartsWith('--remote=') or Text.StartsWith('--exec=') or
+        Text.StartsWith('--output=') or Text.StartsWith('-o') then
+      Continue;
+    Given := Given + [Text];
+  end;
+  var Output := Args.Get('output');
+  if not Args.Has('format') then
+    for var Name in ['tar.gz', 'tgz', 'zip'] do
+      if Output.EndsWith('.' + Name) then
+      begin
+        Given := ['--format=' + Name] + Given;
+        Break;
+      end;
+  var Options := Default(TRemoteOptions);
+  Options.Program_ := Args.Get('exec');
+  var Data: TBytes := [];
+  try
+    Data := RequestArchive(Url, Context.Directory, Context.Repo.Config, Options, Given);
+  except
+    on E: EPit do
+    begin
+      if not E.Message.StartsWith('remote error: git upload-archive') then
+        raise;
+      Note('remote: ' + E.Message.Substring(Length('remote error: ')));
+      Exit(1);
+    end;
+  end;
+  if Length(Data) = 0 then
+    Exit(1);
+  if (Output <> '') and (Output <> '-') then
+    WriteFile(Context.FullPath(Output), Data)
+  else
+    EmitBytes(Data);
+  Result := 0;
+end;
+
+var
+  // The repository that a client asks for an archive of. nil otherwise
+  Served: TRepo;
+
 function RunArchive(const Context: TContext): Integer;
 const
   Usage = 'usage: pit archive [<options>] <tree-ish> [<path>...]'#10'   or: pit archive --list';
@@ -594,11 +658,20 @@ begin
         'mtime= # l|list remote= exec='
   );
   Result := 0;
+  if (Served <> nil) and (Args.Has('output') or Args.Has('remote') or Args.Has('exec')) then
+    raise EPit.Create('a client may not use --output, --remote or --exec');
+  if Args.Has('remote') then
+  begin
+    var Url := RemoteSettings(Context.Repo.Config, Args.Get('remote')).Url;
+    if (LocationOf(Url).Kind <> TTransportKind.Local) or Args.Has('exec') then
+      Exit(FetchArchive(Context, Args, Url));
+  end;
   if Args.Has('list') then
   begin
-    var Repo: TRepo := nil;
+    var Repo: TRepo := Served;
     try
-      Repo := Context.Repo;
+      if Repo = nil then
+        Repo := Context.Repo;
     except
       on EPit do
         Repo := nil;
@@ -609,24 +682,29 @@ begin
   end;
   var Prefix: string;
   var Extras: TArray<TExtraFile>;
+  if Served <> nil then
+    for var Text in Context.Arguments do
+      if Text.StartsWith('--add-file') then
+        raise EPit.Create('a client may not add files of the server');
   ReadExtras(Context, Prefix, Extras);
   var Names := Args.All;
   if Length(Names) = 0 then
     raise EPit.CreateError(Usage, 129);
-  var Repo := Context.Repo;
+  var IsRemote := Args.Has('remote') or (Served <> nil);
+  var Repo := Served;
   if Args.Has('remote') then
-  begin
-    // Only a repository of this computer, where the names of references are enough
-    var Path := Context.FullPath(Args.Get('remote'));
-    if not IsDirectory(Path) then
-      raise EPit.CreateFmt(
-        'archive --remote is only supported for a path: ''%s'' is none',
-        [Args.Get('remote')]
-      );
-    Repo := FindRepo(AbsolutePath(Path), []);
-    if FullRefName(Repo, Names[0].Split([':'])[0]) = '' then
-      raise EPit.CreateFmt('no such ref: %s', [Names[0]]);
-  end;
+    Repo := OpenServed(
+      Context.FullPath(
+        LocationOf(RemoteSettings(Context.Repo.Config, Args.Get('remote')).Url).Path
+      ),
+      False
+    )
+  else if Repo = nil then
+    Repo := Context.Repo;
+  // Others may only have what the references name
+  if IsRemote and (FullRefName(Repo, Names[0].Split([':'])[0]) = '') and
+      not Repo.Config.GetBool('uploadarchive.allowunreachable', False) then
+    raise EPit.CreateFmt('no such ref: %s', [Names[0].Split([':'])[0]]);
 
   // The format, the name of the file tells it too
   var Output := Args.Get('output');
@@ -640,6 +718,13 @@ begin
   var IsKnown := False;
   for var Name in FormatsOf(Repo) do
     IsKnown := IsKnown or (Name = Format);
+  // Programs of the server only run when it wants that
+  if IsRemote and (Repo.Config.Get('tar.' + Format + '.command') <> '') and
+      not Repo.Config.GetBool(
+        'tar.' + Format + '.remote',
+        (Format = 'tgz') or (Format = 'tar.gz')
+      ) then
+    IsKnown := False;
   if not IsKnown then
     raise EPit.CreateFmt('Unknown archive format ''%s''', [Format]);
   var Level := Args.GetInt('#', -1);
@@ -671,7 +756,7 @@ begin
   var Whole := Tree;
   // From a subdirectory only what is below it
   var Below := Repo.Prefix;
-  if Args.Has('remote') then
+  if IsRemote then
     Below := '';
   for var Part in Below.Split(['/']) do
   begin
@@ -823,8 +908,53 @@ begin
     EmitBytes(Data);
 end;
 
+// The other side of `archive --remote`
+function RunUploadArchive(const Context: TContext): Integer;
+begin
+  if Length(Context.Arguments) <> 1 then
+    raise EPit.CreateError('usage: pit upload-archive <repository>', 129);
+  var Source := TPacketReader.Create(TConsole.Input);
+  var Arguments: TArray<string> := [];
+  var Line: string;
+  while Source.NextLine(Line) do
+  begin
+    if not Line.StartsWith('argument ') then
+      raise EPit.Create('''argument'' token or flush expected');
+    if Length(Arguments) >= 63 then
+      raise EPit.Create('Too many options (>63)');
+    Arguments := Arguments + [Line.Substring(9)];
+  end;
+  var Target := TPacketWriter.Create;
+  Target.Line('ACK');
+  Target.Flush;
+  Result := 0;
+  try
+    Served := OpenServed(Context.FullPath(Context.Arguments[0]), False);
+    Context.Arguments := Arguments;
+    Target.Band(
+      1,
+      CaptureOutput(
+        procedure
+        begin
+          RunArchive(Context);
+        end
+      )
+    );
+  except
+    on E: EPit do
+    begin
+      Target.Band(2, BytesOf(E.Prefix + E.Message + NewLine));
+      Target.Band(3, BytesOf('git upload-archive: archiver died with error'));
+      Result := 128;
+    end;
+  end;
+  Target.Flush;
+  EmitBytes(Target.ToBytes);
+end;
+
 procedure RegisterArchive;
 begin
+  RegisterCommand('upload-archive', 'Send an archive to a client', RunUploadArchive);
   RegisterCommand('archive', 'Make an archive of the files of a commit', RunArchive);
 end;
 

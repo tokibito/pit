@@ -22,8 +22,6 @@ type
     Raw: Boolean;
     Context: Integer;
     FullIndex: Boolean;
-    // Before the names of both sides
-    OldPrefix, NewPrefix: string;
     // Show nothing
     Quiet: Boolean;
     // Show the contents as they are and not what the programs of the attributes make of them
@@ -32,6 +30,10 @@ type
     ExternalDiff: Boolean;
     // Percent; 0 looks for no renames
     RenameScore: Integer;
+    // How submodules are shown: short, log or diff
+    Submodule: string;
+    // Before the paths in patches
+    OldPrefix, NewPrefix: string;
     class function Default: TShowOptions; static;
     function HasAny: Boolean;
   end;
@@ -44,6 +46,17 @@ procedure ShowChanges(
   // Shows the patch of an unmerged path
   const Combined: TProc<TChange> = nil
 );
+
+type
+  TSubmoduleViewer = procedure(
+    const Repo: TRepo;
+    const Change: TChange;
+    const Options: TShowOptions
+  );
+
+var
+  // Shows a submodule as log or diff. Set by the unit that knows submodules
+  ShowSubmodule: TSubmoduleViewer;
 
 // `create mode`, `rename` and so on, as commit and merge show them
 procedure ShowSummary(const Changes: TArray<TChange>);
@@ -65,9 +78,10 @@ class function TShowOptions.Default: TShowOptions;
 begin
   Result := System.Default(TShowOptions);
   Result.Context := 3;
+  Result.RenameScore := DefaultRenameScore;
+  Result.Submodule := 'short';
   Result.OldPrefix := 'a/';
   Result.NewPrefix := 'b/';
-  Result.RenameScore := DefaultRenameScore;
 end;
 
 function TShowOptions.HasAny: Boolean;
@@ -85,11 +99,14 @@ type
     IsFile: Boolean;
   end;
 
-function SubmoduleText(const Id: TOid): TBytes;
+function SubmoduleText(const Id: TOid; IsDirty: Boolean = False): TBytes;
 begin
   if Id.IsZero then
     Exit([]);
-  Result := BytesOf('Subproject commit ' + Id.ToHex + NewLine);
+  var Text := 'Subproject commit ' + Id.ToHex;
+  if IsDirty then
+    Text := Text + '-dirty';
+  Result := BytesOf(Text + NewLine);
 end;
 
 function LoadContents(
@@ -105,7 +122,7 @@ begin
   else if (Change.OldMode <> 0) and not Change.OldId.IsZero then
     Result.Old := Repo.Objects.ReadBlob(Change.OldId);
   if Change.NewMode = ModeSubmodule then
-    Result.New := SubmoduleText(Change.NewId)
+    Result.New := SubmoduleText(Change.NewId, (Change.Dirt and not DirtCommits) <> 0)
   else if Change.NewMode <> 0 then
     if Assigned(ReadNew) then
     begin
@@ -193,7 +210,8 @@ begin
     EmitLine('rename from ' + QuotePath(Change.OldPath));
     EmitLine('rename to ' + QuotePath(Change.Path));
   end;
-  if Change.OldId = Change.NewId then
+  var IsDirtyOnly := Change.OldId = Change.NewId;
+  if IsDirtyOnly and ((Change.Dirt = 0) or (Change.NewMode <> ModeSubmodule)) then
     Exit;
   var OldName := '';
   var NewName := '';
@@ -210,7 +228,8 @@ begin
   var Line := 'index ' + OldName + '..' + NewName;
   if Change.OldMode = Change.NewMode then
     Line := Line + ' ' + IntToOctal(Change.NewMode);
-  EmitLine(Line);
+  if not IsDirtyOnly then
+    EmitLine(Line);
   var OldSide := '/dev/null';
   if Change.OldMode <> 0 then
     OldSide := SideName(Options.OldPrefix, Change.OldPath);
@@ -240,6 +259,13 @@ procedure ShowPatch(
   const Options: TShowOptions
 );
 begin
+  if (Options.Submodule <> 'short') and (Change.Status <> 'U') and
+      ((Change.OldMode = ModeSubmodule) or (Change.NewMode = ModeSubmodule)) and
+      Assigned(ShowSubmodule) then
+  begin
+    ShowSubmodule(Repo, Change, Options);
+    Exit;
+  end;
   if Change.Status <> 'T' then
   begin
     ShowOnePatch(Repo, Change, Contents, Options);
@@ -496,6 +522,7 @@ begin
   if Options.Patch or Options.Stat or Options.ShortStat or Options.NumStat then
   begin
     SetLength(Loaded, Length(Changes));
+    PrefetchChanges(Repo.Objects, Changes, not Assigned(ReadNew));
     for var I := 0 to High(Changes) do
       if Changes[I].Status <> 'U' then
       begin

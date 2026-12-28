@@ -25,6 +25,21 @@ type
     All
   );
 
+  // How the repository of a submodule stands
+  TSubmoduleState = record
+    // Otherwise there is none, or it is to be left alone
+    IsKnown: Boolean;
+    Head: TOid;
+    IsModified, HasUntracked: Boolean;
+  end;
+
+  // Given and Default_ are none, untracked, dirty or all: what does not count as a change. What the
+  // settings say comes between the two.
+  TSubmoduleProbe = function(
+    const Repo: TRepo;
+    const Path, Given, Default_: string
+  ): TSubmoduleState;
+
   TWorkTree = class(TRefObject)
   private
     FRepo: TRepo;
@@ -33,6 +48,8 @@ type
     FConverter: TConverter;
     // Files that a filter has put off
     FPending: TVec<TIndexEntry>;
+    // Of the submodule that was checked last, as in TChange
+    FDirt: Integer;
     // The last directory whose parents were seen to be no links
     FSafeParent: string;
     procedure CheckParents(const Path: string);
@@ -51,6 +68,10 @@ type
     StoreMode: TStoreMode;
     // Nobody looks at the new names of changed files: they are not always given
     OnlyStates: Boolean;
+    // Which changes in submodules do not count, when the user or the command says so
+    IgnoreInSubmodules: string;
+    // The same for when nobody does
+    DefaultIgnore: string;
     constructor Create(const ARepo: TRepo);
     function FullPath(const Path: string): string;
     // The mode git gives the file. KnownMode is used where the file system has no executable bit
@@ -104,6 +125,10 @@ type
     function FilesBelow(const Directory: string): TArray<string>;
   end;
 
+var
+  // Set by the unit that knows submodules
+  ProbeSubmodule: TSubmoduleProbe;
+
 // Whether a file of a repository may be written to the work tree
 function IsSafePath(const Path: string): Boolean;
 
@@ -153,6 +178,7 @@ begin
   FLinks := ARepo.Config.GetBool('core.symlinks', not IsWindows);
   FConverter := ConverterOf(ARepo);
   FPending := TVec<TIndexEntry>.Create;
+  DefaultIgnore := 'untracked';
   // The index only knows how files are stored when it is told
   if IsKnownTop(ARepo.WorkTree) then
     Exit;
@@ -215,17 +241,41 @@ begin
   NewMode := 0;
   NewId := TOid.Zero;
   Refreshed := False;
+  FDirt := 0;
+  if Entry.SkipWorktree or Entry.AssumeValid then
+  begin
+    NewMode := Entry.Mode;
+    NewId := Entry.Id;
+    Exit(TWorkState.Same);
+  end;
   var State := StateOf(FRepo.FullPath(Entry.Path));
   if Entry.Mode = ModeSubmodule then
   begin
-    // Submodules are not looked into
-    if State.Exists and (State.Kind = TFileKind.fkDirectory) then
+    if not State.Exists or (State.Kind = TFileKind.fkOther) then
+      Exit(TWorkState.Deleted);
+    if State.Kind <> TFileKind.fkDirectory then
     begin
-      NewMode := Entry.Mode;
-      NewId := Entry.Id;
-      Exit(TWorkState.Same);
+      NewMode := ModeOf(State);
+      NewId := HashObject(TObjectKind.Blob, ReadContents(Entry.Path, State));
+      Exit(TWorkState.TypeChanged);
     end;
-    Exit(TWorkState.Deleted);
+    NewMode := Entry.Mode;
+    NewId := Entry.Id;
+    if not Assigned(ProbeSubmodule) then
+      Exit(TWorkState.Same);
+    var Inner := ProbeSubmodule(FRepo, Entry.Path, IgnoreInSubmodules, DefaultIgnore);
+    if not Inner.IsKnown then
+      Exit(TWorkState.Same);
+    NewId := Inner.Head;
+    if NewId <> Entry.Id then
+      Inc(FDirt, DirtCommits);
+    if Inner.IsModified then
+      Inc(FDirt, DirtModified);
+    if Inner.HasUntracked then
+      Inc(FDirt, DirtUntracked);
+    if FDirt = 0 then
+      Exit(TWorkState.Same);
+    Exit(TWorkState.Modified);
   end;
   if not State.Exists or (State.Kind = TFileKind.fkDirectory) or
       (State.Kind = TFileKind.fkOther) then
@@ -251,7 +301,10 @@ begin
     Exit(TWorkState.Modified);
   if (Entry.Size <> 0) and (Entry.Size <> State.Size) then
     Exit(TWorkState.Modified);
-  if not Entry.HasState(State) then
+  // Written once more, an index that is newer than the file saves the comparison
+  if not Entry.HasState(State) or
+      Index.IsRacy(Entry) and (State.Modified div 1000000000 < TInstant.Now.ToUnixSeconds) and
+      (State.Changed div 1000000000 < TInstant.Now.ToUnixSeconds) then
   begin
     Entry.SetState(State);
     Refreshed := True;
@@ -281,6 +334,7 @@ begin
     Change.OldPath := Entry.Path;
     Change.OldMode := Entry.Mode;
     Change.OldId := Entry.Id;
+    Change.Dirt := FDirt;
     if Entry.IntentToAdd then
     begin
       if State = TWorkState.Deleted then
@@ -348,7 +402,9 @@ begin
       if Index.Contains(Path) and not Index.HasBelow(Path) then
       begin
         var Known: TIndexEntry;
-        if Index.TryGet(Path, Known) and (Known.Mode = ModeSubmodule) then
+        if Index.TryGet(Path, Known) and (Known.Mode = ModeSubmodule) or
+            Index.TryGetStage(Path, 2, Known) and (Known.Mode = ModeSubmodule) or
+            Index.TryGetStage(Path, 3, Known) and (Known.Mode = ModeSubmodule) then
           Continue;
         // A directory where the index has a file is only looked into when all files are wanted
         if (Mode <> TUntrackedMode.All) and not Ignore.IsIgnoredHere(Path, True) then
@@ -369,7 +425,7 @@ begin
             Ignored.Add(Path + '/');
         Continue;
       end;
-      if DirectoryExists(FRepo.FullPath(Path + '/.git')) then
+      if StateOf(FRepo.FullPath(Path + '/.git')).Exists then
         Found.Add(Path + '/')
       else if (Mode = TUntrackedMode.All) or
           (Spec <> nil) and not Spec.IsEmpty and not Spec.Matches(Path + '/') then
@@ -417,6 +473,17 @@ function TWorkTree.StoreFile(const Path: string; KnownMode: Integer): TIndexEntr
 begin
   var State := StateOf(FRepo.FullPath(Path));
   Result := MakeEntry(Path, ModeOf(State, KnownMode), TOid.Zero);
+  if State.Kind = TFileKind.fkDirectory then
+  begin
+    if Assigned(ProbeSubmodule) then
+      Result.Id := ProbeSubmodule(FRepo, Path, 'dirty', '').Head;
+    if Result.Id.IsZero then
+    begin
+      Note('error: ''' + Path + '/'' does not have a commit checked out');
+      raise EPit.Create('adding files failed');
+    end;
+    Exit;
+  end;
   Result.Id := FRepo.Objects.Write(TObjectKind.Blob, ReadContents(Path, State, TStoreMode.Checked));
   Result.SetState(State);
   if NameOf(Path) = '.gitattributes' then
@@ -545,9 +612,17 @@ end;
 procedure TWorkTree.Remove(const Path: string);
 begin
   var Full := FRepo.FullPath(Path);
-  if not IsDirectory(Full) or not FileExists(Full + '/.git') then
-    RemoveFile(Full);
+  if not DirectoryExists(Full, False) then
+    RemoveFile(Full)
+  else if not RemoveDir(Full) and StateOf(Full + '/.git').Exists then
+  begin
+    // The files of a submodule are not ours to delete
+    Note('warning: unable to rmdir ''' + Path + ''': Directory not empty');
+    Exit;
+  end;
   RemoveEmptyDirectories(ParentOf(Full), FRepo.WorkTree);
+  if NameOf(Path) = '.gitattributes' then
+    ResetAttributes(FRepo);
 end;
 
 procedure TWorkTree.ClearWay(const Path: string);
@@ -567,7 +642,9 @@ begin
     Slash := Path.IndexOf('/', Slash + 1);
   end;
   var State := StateOf(FRepo.FullPath(Path));
-  if State.Exists and (State.Kind = TFileKind.fkDirectory) then
+  // Never another repository
+  if State.Exists and (State.Kind = TFileKind.fkDirectory) and
+      not StateOf(FRepo.FullPath(Path + '/.git')).Exists then
     RemoveTree(FRepo.FullPath(Path));
 end;
 

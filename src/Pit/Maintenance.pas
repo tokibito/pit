@@ -1,9 +1,22 @@
 unit Pit.Maintenance;
 
-// The commands for packs and for the health of a repository: gc, repack, prune, fsck and the
-// plumbing around packs.
+// The commands for the health of a repository: fsck, pack-refs, count-objects and the plumbing for
+// packs that are there. What makes new packs is in Pit.Repacking.
 
 interface
+
+uses
+  Pit.Oid,
+  Pit.Repo,
+  System.SysUtils;
+
+// Every name from which objects have to be kept: references, their logs, the index, and what an
+// operation in progress refers to
+function RootsOf(const Repo: TRepo; WithLogs: Boolean): TArray<TOid>;
+procedure PackRefs(const Repo: TRepo);
+// Drops old entries of the logs: after 90 days, or after 30 days when the branch no longer has
+// the commit (gc.reflogExpire and gc.reflogExpireUnreachable)
+procedure ExpireLogs(const Repo: TRepo);
 
 procedure RegisterMaintenance;
 
@@ -15,28 +28,26 @@ uses
   Pit.Config,
   Pit.Files,
   Pit.History,
-  Pit.Hooks,
   Pit.Index,
   Pit.Objects,
-  Pit.Oid,
   Pit.Output,
   Pit.Pack,
   Pit.PackWriter,
+  Pit.Platform,
+  Pit.Promisors,
   Pit.Refs,
-  Pit.Repo,
   Pit.Revisions,
+  Pit.Submodules,
+  Pit.Worktrees,
   Puy.Console,
   System.Classes,
   System.Generics.Collections,
-  System.SysUtils,
   System.ZLib;
 
 const
   RebaseFiles: array[0..3] of string = ('git-rebase-todo', 'done', 'orig-head', 'onto');
   PackExtensions: array[0..1] of string = ('.idx', '.pack');
 
-// Every name from which objects have to be kept: references, their logs, the index, and what an
-// operation in progress refers to
 function RootsOf(const Repo: TRepo; WithLogs: Boolean): TArray<TOid>;
 begin
   var Roots := TVec<TOid>.Create;
@@ -48,220 +59,101 @@ begin
           if not Id.IsZero and Seen.Add(Id) and Repo.Objects.Exists(Id) then
             Roots.Add(Id);
         end;
-    var Names: TArray<string> := ['HEAD'];
     for var Item in Repo.Refs.List do
-    begin
       Add(Item.Id);
-      Names := Names + [Item.Name];
-    end;
-    Add(Repo.HeadCommit);
-    var Special: TArray<string> := [
-      'ORIG_HEAD',
-      'MERGE_HEAD',
-      'CHERRY_PICK_HEAD',
-      'REVERT_HEAD',
-      'REBASE_HEAD',
-      'FETCH_HEAD'
-    ];
-    for var Name in Special do
-      if IsFile(Repo.GitPath(Name)) then
-        for var Line in ReadText(Repo.GitPath(Name)).Split([NewLine]) do
-        begin
-          var Id: TOid;
-          if TOid.TryParse(Copy(Line, 1, HexSize), Id) then
-            Add(Id);
-        end;
-    if IsFile(Repo.GitPath('rebase-merge/git-rebase-todo')) then
-      for var Name in RebaseFiles do
-        for var Word in ReadText(Repo.GitPath('rebase-merge/' + Name))
-            .Replace(NewLine, ' ')
-            .Split([' ']) do
-        begin
-          var Id: TOid;
-          if TOid.TryParse(Word, Id) then
-            Add(Id);
-        end;
     if WithLogs then
-      for var Name in Names do
+      for var Name in Repo.Refs.LogNames do
         for var Entry in Repo.Refs.ReadLog(Name) do
         begin
           Add(Entry.OldId);
           Add(Entry.NewId);
         end;
-    if IsFile(Repo.IndexPath) then
-      for var Entry in TIndex.Create(Repo.IndexPath, Repo.WorkTree).Entries do
-        if Entry.Mode <> ModeSubmodule then
-          Add(Entry.Id);
+    var Special: TArray<string> := [
+      'HEAD',
+      'ORIG_HEAD',
+      'CHERRY_PICK_HEAD',
+      'REVERT_HEAD',
+      'REBASE_HEAD',
+      'BISECT_HEAD',
+      'AUTO_MERGE'
+    ];
+    var Lists: TArray<string> := ['MERGE_HEAD', 'FETCH_HEAD', 'MERGE_AUTOSTASH'];
+    for var Info in ListWorktrees(Repo) do
+    begin
+      var Refs := Repo.Refs;
+      if not Info.IsCurrent then
+      begin
+        Refs := Repo.OpenRefs(Info.GitDir);
+        for var Name in Refs.ListNames do
+        begin
+          var Id: TOid;
+          if IsPerWorktree(Name) and Refs.TryRead(Name, Id) then
+            Add(Id);
+        end;
+        if WithLogs then
+          for var Name in Refs.LogNames do
+            if IsPerWorktree(Name) then
+              for var Entry in Refs.ReadLog(Name) do
+              begin
+                Add(Entry.OldId);
+                Add(Entry.NewId);
+              end;
+      end;
+      for var Name in Special do
+      begin
+        var Id: TOid;
+        if Refs.TryRead(Name, Id) then
+          Add(Id);
+      end;
+      for var Name in Lists do
+        if IsFile(Info.GitDir + '/' + Name) then
+          for var Line in ReadText(Info.GitDir + '/' + Name).Split([NewLine]) do
+          begin
+            var Id: TOid;
+            if TOid.TryParse(Copy(Line, 1, HexSize), Id) then
+              Add(Id);
+          end;
+      for var Name in RebaseFiles do
+        if IsFile(Info.GitDir + '/rebase-merge/' + Name) then
+          for var Word in ReadText(Info.GitDir + '/rebase-merge/' + Name)
+              .Replace(NewLine, ' ')
+              .Split([' ']) do
+          begin
+            var Id: TOid;
+            if TOid.TryParse(Word, Id) then
+              Add(Id);
+          end;
+      var IndexPath := Repo.IndexPathOf(Info.GitDir);
+      if Info.IsCurrent then
+        IndexPath := Repo.IndexPath;
+      if IsFile(IndexPath) then
+        for var Entry in TIndex.Create(IndexPath, '').Entries do
+          if Entry.Mode <> ModeSubmodule then
+            Add(Entry.Id);
+    end;
   finally
     Seen.Free;
   end;
   Result := Roots.ToArray;
 end;
 
-procedure DeletePack(const Path: string);
-const
-  Extensions: array[0..5] of string = ('.idx', '.pack', '.rev', '.bitmap', '.mtimes', '.keep');
-begin
-  for var Extension in Extensions do
-    RemoveFile(Path + Extension);
-end;
-
-procedure DeleteLoose(const Repo: TRepo; const Id: TOid);
-begin
-  var Path := Repo.Objects.PathOfLoose(Id);
-  RemoveFile(Path);
-  RemoveDir(ParentOf(Path));
-end;
-
-function IsPacked(const Repo: TRepo; const Id: TOid): Boolean;
-begin
-  for var Pack in Repo.Objects.Packs do
-    if Pack.Find(Id) >= 0 then
-      Exit(True);
-  Result := False;
-end;
-
-function PrunePacked(const Repo: TRepo): Integer;
-begin
-  Result := 0;
-  if Length(Repo.Objects.Packs) = 0 then
-    Exit;
-  for var Id in Repo.Objects.LooseIds do
-    if IsPacked(Repo, Id) then
-    begin
-      DeleteLoose(Repo, Id);
-      Inc(Result);
-    end;
-end;
-
-// Files of git that name objects or packs which go away now. git makes them again.
-procedure DropCaches(const Repo: TRepo);
-begin
-  RemoveFile(Repo.GitPath('objects/info/commit-graph'));
-  RemoveTree(Repo.GitPath('objects/info/commit-graphs'));
-  RemoveFile(Repo.GitPath('objects/pack/multi-pack-index'));
-end;
-
-// Deletes loose objects that nothing refers to and that are older than the limit
-procedure PruneLoose(const Repo: TRepo; const Before: Int64; Show, DryRun: Boolean);
-begin
-  var HasDeleted := False;
-  var Kept := THashSet<TOid>.Create;
-  try
-    for var Item in CollectObjects(Repo.Objects, RootsOf(Repo, True), []) do
-      Kept.Add(Item.Id);
-    for var Id in Repo.Objects.LooseIds do
-    begin
-      if Kept.Contains(Id) or
-          (StateOf(Repo.Objects.PathOfLoose(Id)).Modified div 1000000000 > Before) then
-        Continue;
-      if Show then
-      begin
-        var Kind: TObjectKind;
-        var Size: Integer;
-        Repo.Objects.TryHead(Id, Kind, Size);
-        EmitLine(Id.ToHex + ' ' + KindNames[Kind]);
-      end;
-      if not DryRun then
-      begin
-        DeleteLoose(Repo, Id);
-        HasDeleted := True;
-      end;
-    end;
-  finally
-    Kept.Free;
-  end;
-  if HasDeleted then
-    DropCaches(Repo);
-end;
-
-// Puts all reachable objects into one pack and removes the old ones. Unreachable objects of old
-// packs become loose, so that they are pruned when they are old enough.
-procedure Repack(const Repo: TRepo; const Settings: TPackSettings; KeepUnreachable: Boolean);
-begin
-  var Items := CollectObjects(Repo.Objects, RootsOf(Repo, True), []);
-  if Length(Items) = 0 then
-    Exit;
-  var Old := Repo.Objects.Packs;
-  var Pack := WritePack(Repo.Objects, Items, Settings);
-  if KeepUnreachable then
-  begin
-    var Kept := THashSet<TOid>.Create;
-    try
-      for var Item in Items do
-        Kept.Add(Item.Id);
-      for var Source in Old do
-        for var I := 0 to Source.Count - 1 do
-        begin
-          var Id := Source.IdAt(I);
-          if not Kept.Contains(Id) then
-          begin
-            var Item := Repo.Objects.Read(Id);
-            Repo.Objects.WriteLoose(Item.Kind, Item.Data);
-          end;
-        end;
-    finally
-      Kept.Free;
-    end;
-  end;
-  var Path := SavePack(Repo.Objects, Pack);
-  DropCaches(Repo);
-  for var Source in Old do
-    if (Source.Path <> Path) and not IsFile(Source.Path + '.keep') then
-      DeletePack(Source.Path);
-  Repo.Objects.Reload;
-  PrunePacked(Repo);
-end;
-
-function PackSettings(const Args: TArgs): TPackSettings;
-begin
-  Result := TPackSettings.Default;
-  Result.Window := Args.GetInt('window', Result.Window);
-  Result.Depth := Args.GetInt('depth', Result.Depth);
-  Result.Reuse := not (Args.Has('f') or Args.Has('F'));
-end;
-
 procedure PackRefs(const Repo: TRepo);
 begin
-  Repo.Refs.PackAll(
-    function(Id: TOid): TOid
-    begin
-      Result := TOid.Zero;
-      var Kind: TObjectKind;
-      var Size: Integer;
-      if Repo.Objects.TryHead(Id, Kind, Size) and (Kind = TObjectKind.Tag) then
-        Result := Repo.Objects.Peel(Id, TObjectKind.Unknown);
-    end
-  );
-end;
-
-function PruneLimit(const Text: string): Int64;
-begin
-  var Now := TInstant.Now.ToUnixSeconds;
-  if (Text = 'now') or (Text = 'all') then
-    Exit(High(Int64));
-  if Text = 'never' then
-    Exit(-1);
-  if Text = '' then
-    Exit(Now - 14 * 86400);
-  raise EPit.CreateFmt('the time ''%s'' is not supported: use now or never', [Text]);
+  Repo.Refs.Pack(TPackChoice.Everything);
 end;
 
 // Drops old entries of the logs: after 90 days, or after 30 days when the branch no longer has
 // the commit (gc.reflogExpire and gc.reflogExpireUnreachable)
-procedure ExpireLogs(const Repo: TRepo);
+procedure ExpireLogsOf(const Repo: TRepo; const Refs: TRefStore; const Names: TArray<string>);
 const
   Day = 86400;
 begin
   var Now := TInstant.Now.ToUnixSeconds;
-  var Names: TArray<string> := ['HEAD'];
-  for var Item in Repo.Refs.List do
-    Names := Names + [Item.Name];
   for var Name in Names do
   begin
-    if not Repo.Refs.HasLog(Name) then
+    if not Refs.HasLog(Name) then
       Continue;
-    var Entries := Repo.Refs.ReadLog(Name);
+    var Entries := Refs.ReadLog(Name);
     var Reached: THashSet<TOid> := nil;
     var Kept := TVec<TReflogEntry>.Create;
     try
@@ -278,7 +170,7 @@ begin
         begin
           var Tip: TOid;
           if Reached = nil then
-            if Repo.Refs.TryRead(Name, Tip) and
+            if Refs.TryRead(Name, Tip) and
                 Repo.Objects.TryPeel(Tip, TObjectKind.Commit, Tip) then
               Reached := Reachable(Repo.Objects, [Tip])
             else
@@ -293,99 +185,27 @@ begin
         Reached.Free;
     end;
     if Kept.Count < Length(Entries) then
-      Repo.Refs.RewriteLog(Name, Entries, Kept.ToArray);
+      Refs.RewriteLog(Name, Entries, Kept.ToArray);
   end;
 end;
 
-function RunGc(const Context: TContext): Integer;
+procedure ExpireLogs(const Repo: TRepo);
 begin
-  var Args := TArgs.Create(
-    Context.Arguments,
-    'prune=? no-prune q|quiet aggressive auto force window= depth= f'
-  );
-  var Repo := Context.Repo;
-  Result := 0;
-  if Args.Has('auto') then
+  var Names: TArray<string> := ['HEAD'];
+  for var Item in Repo.Refs.List do
+    Names := Names + [Item.Name];
+  ExpireLogsOf(Repo, Repo.Refs, Names);
+  for var Info in ListWorktrees(Repo) do
   begin
-    var Limit := Repo.Config.GetInt('gc.auto', 6700);
-    if (Limit <= 0) or
-        (Length(Repo.Objects.LooseIds) < Limit) and
-        (Length(Repo.Objects.Packs) < 50) then
-      Exit;
-    if not RunPreAutoGc(Repo) then
-      Exit;
+    if Info.IsCurrent then
+      Continue;
+    var Refs := Repo.OpenRefs(Info.GitDir);
+    Names := ['HEAD'];
+    for var Name in Refs.ListNames do
+      if IsPerWorktree(Name) then
+        Names := Names + [Name];
+    ExpireLogsOf(Repo, Refs, Names);
   end;
-  ExpireLogs(Repo);
-  PackRefs(Repo);
-  var Settings := PackSettings(Args);
-  if Args.Has('aggressive') then
-  begin
-    Settings.Reuse := False;
-    Settings.Window := 50;
-  end;
-  Repack(Repo, Settings, True);
-  if not Args.Has('no-prune') then
-    PruneLoose(Repo, PruneLimit(Args.Get('prune')), False, False);
-end;
-
-function RunRepack(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(Context.Arguments, 'a A d f F q|quiet l window= depth= n');
-  var Repo := Context.Repo;
-  Result := 0;
-  if Args.Has('a') or Args.Has('A') then
-  begin
-    if Args.Has('d') then
-      Repack(Repo, PackSettings(Args), Args.Has('A'))
-    else
-      SavePack(
-        Repo.Objects,
-        WritePack(
-          Repo.Objects,
-          CollectObjects(Repo.Objects, RootsOf(Repo, True), []),
-          PackSettings(Args)
-        )
-      );
-    Exit;
-  end;
-  // Only what is not in a pack yet
-  var Items: TArray<TPackItem> := [];
-  var Found := TVec<TPackItem>.Create;
-  for var Item in CollectObjects(Repo.Objects, RootsOf(Repo, True), []) do
-    if not IsPacked(Repo, Item.Id) then
-      Found.Add(Item);
-  Items := Found.ToArray;
-  if Length(Items) = 0 then
-  begin
-    if not Args.Has('quiet') then
-      EmitLine('Nothing new to pack.');
-    Exit;
-  end;
-  SavePack(Repo.Objects, WritePack(Repo.Objects, Items, PackSettings(Args)));
-  if Args.Has('d') then
-    PrunePacked(Repo);
-end;
-
-function RunPrune(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(Context.Arguments, 'n|dry-run v|verbose expire=');
-  var Limit := High(Int64);
-  if Args.Has('expire') then
-    Limit := PruneLimit(Args.Get('expire'));
-  PruneLoose(Context.Repo, Limit, Args.Has('dry-run') or Args.Has('verbose'), Args.Has('dry-run'));
-  Result := 0;
-end;
-
-function RunPrunePacked(const Context: TContext): Integer;
-begin
-  PrunePacked(Context.Repo);
-  Result := 0;
-end;
-
-function RunPackRefs(const Context: TContext): Integer;
-begin
-  PackRefs(Context.Repo);
-  Result := 0;
 end;
 
 function RunCountObjects(const Context: TContext): Integer;
@@ -394,9 +214,13 @@ begin
   var Repo := Context.Repo;
   var Loose := Repo.Objects.LooseIds;
   var Size: Int64 := 0;
-  // Of disk blocks
+  // Of disk blocks, which Windows does not tell
+  var Unit_ := 4096;
+  if IsWindows then
+    Unit_ := 1;
   for var Id in Loose do
-    Inc(Size, (StateOf(Repo.Objects.PathOfLoose(Id)).Size + 4095) div 4096 * 4);
+    Inc(Size, (StateOf(Repo.Objects.PathOfLoose(Id)).Size + Unit_ - 1) div Unit_ * Unit_);
+  Size := Size div 1024;
   Result := 0;
   if not Args.Has('verbose') then
   begin
@@ -412,8 +236,11 @@ begin
   end;
   var Both := 0;
   for var Id in Loose do
-    if IsPacked(Repo, Id) then
+  begin
+    var Pack: TPack;
+    if Repo.Objects.FindPacked(Id, Pack) >= 0 then
       Inc(Both);
+  end;
   EmitLine('count: ' + Length(Loose).ToString);
   EmitLine('size: ' + Size.ToString);
   EmitLine('in-pack: ' + Packed_.ToString);
@@ -422,83 +249,11 @@ begin
   EmitLine('prune-packable: ' + Both.ToString);
   EmitLine('garbage: 0');
   EmitLine('size-garbage: 0');
+  for var Store in Repo.Objects.Alternates do
+    EmitLine('alternate: ' + Store.Directory);
 end;
 
 { Plumbing for packs }
-
-function ReadInput: TBytes;
-begin
-  var Data := TMemoryStream.Create;
-  var Buffer: TBytes;
-  SetLength(Buffer, 65536);
-  while True do
-  begin
-    var Count := TConsole.Input.Read(Buffer, Length(Buffer));
-    if Count <= 0 then
-      Break;
-    Data.WriteBuffer(Buffer, Count);
-  end;
-  Result := Data.ToBytes;
-end;
-
-function RunPackObjects(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(
-    Context.Arguments,
-    'stdout revs all q|quiet window= depth= f delta-base-offset thin'
-  );
-  var Repo := Context.Repo;
-  var Items: TArray<TPackItem> := [];
-  var Input := TextOf(ReadInput).Split([NewLine]);
-  if Args.Has('revs') or Args.Has('all') then
-  begin
-    var Tips: TArray<TOid> := [];
-    var Hidden: TArray<TOid> := [];
-    if Args.Has('all') then
-      Tips := RootsOf(Repo, False);
-    var IsHidden := False;
-    for var Line in Input do
-      if Line = '--not' then
-        IsHidden := not IsHidden
-      else if Line.StartsWith('^') then
-        Hidden := Hidden + [Resolve(Repo, Line.Substring(1))]
-      else if Line <> '' then
-        if IsHidden then
-          Hidden := Hidden + [Resolve(Repo, Line)]
-        else
-          Tips := Tips + [Resolve(Repo, Line)];
-    Items := CollectObjects(Repo.Objects, Tips, Hidden);
-  end
-  else
-  begin
-    var Found := TVec<TPackItem>.Create;
-    for var Line in Input do
-      if Line <> '' then
-      begin
-        var Item := Default(TPackItem);
-        Item.Id := TOid.Parse(Copy(Line, 1, HexSize));
-        Item.Name := Copy(Line, HexSize + 2, Length(Line));
-        Found.Add(Item);
-      end;
-    Items := Found.ToArray;
-  end;
-  var Pack := WritePack(Repo.Objects, Items, PackSettings(Args));
-  if Args.Has('stdout') then
-  begin
-    EmitBytes(Pack.Pack);
-    Exit(0);
-  end;
-  if Length(Args.All) <> 1 then
-    raise EPit.CreateError(
-      'usage: pit pack-objects [--revs] [--all] (--stdout | <base-name>)',
-      129
-    );
-  var Path := Context.FullPath(Args.All[0]) + '-' + Pack.Name;
-  WriteFile(Path + '.pack', Pack.Pack);
-  WriteFile(Path + '.idx', Pack.Index);
-  EmitLine(Pack.Name);
-  Result := 0;
-end;
 
 function RunIndexPack(const Context: TContext): Integer;
 begin
@@ -514,7 +269,7 @@ begin
   if Length(Args.All) <> 1 then
     raise EPit.CreateError('usage: pit index-pack [-o <index-file>] (<pack-file> | --stdin)', 129);
   var Path := Context.FullPath(Args.All[0]);
-  var Pack := IndexPack(nil, ReadFile(Path));
+  var Pack := IndexPackFile(Path);
   var Target := Args.Get('o');
   if Target = '' then
   begin
@@ -524,6 +279,19 @@ begin
   end
   else
     Target := Context.FullPath(Target);
+  var WantsReverse := False;
+  if Target.EndsWith('.idx') then
+  begin
+    try
+      WantsReverse := Context.Repo.Config.GetBool('pack.writereverseindex', True);
+    except
+      // Without a repository nothing says that it is not wanted
+      on EPit do
+        WantsReverse := True;
+    end;
+  end;
+  if WantsReverse then
+    WriteFile(Target.Substring(0, Length(Target) - 4) + '.rev', Pack.Reverse);
   WriteFile(Target, Pack.Index);
   EmitLine(Pack.Name);
   Result := 0;
@@ -548,6 +316,7 @@ begin
       var Item := Source.ReadAt(Source.OffsetAt(I));
       Repo.Objects.Write(Item.Kind, Item.Data);
     end;
+    Source.Close;
   finally
     RemoveFile(Folder + '.idx');
     RemoveFile(Folder + '.pack');
@@ -566,19 +335,18 @@ begin
       if Path.EndsWith(Extension) then
         Path := Path.Substring(0, Length(Path) - Length(Extension));
     try
-      var Rebuilt := IndexPack(nil, ReadFile(Path + '.pack'));
-      if not SameBytes(Rebuilt.Index, ReadFile(Path + '.idx')) then
+      var Rebuilt := IndexPackFile(Path + '.pack');
+      if not TPack.Create(Path, nil).HasIndex(Rebuilt.Index) then
         raise EPit.CreateError('index does not match the pack');
       if not Args.Has('verbose') then
         Continue;
       var Pack := TPack.Create(Path, nil);
-      var Order: TArray<Integer>;
+      var Order: TArray<Int64>;
       SetLength(Order, Pack.Count + 1);
       for var I := 0 to Pack.Count - 1 do
-        Order[I] := Pack.OffsetAt(I);
-      Order[Pack.Count] := Length(Pack.Bytes) - OidSize;
-      TArray.Sort<Integer>(Order);
-      var Depths := TDictionary<Integer, Integer>.Create;
+        Order[I] := Pack.OffsetAt(Pack.Order[I]);
+      Order[Pack.Count] := Pack.Size - OidSize;
+      var Depths := TDictionary<Int64, Integer>.Create;
       try
         var Chains: TArray<Integer> := [0];
         for var I := 0 to Pack.Count - 1 do
@@ -641,12 +409,17 @@ type
     // What each object refers to
     FLinks: TDictionary<TOid, TArray<TOid>>;
     FKinds: TDictionary<TOid, TObjectKind>;
+    // The versions of .gitmodules
+    FModules: TVec<TOid>;
     procedure Report(const Severity, Id, Text: string);
     procedure CheckTree(const Id: TOid; const Data: TBytes);
     procedure CheckCommit(const Id: TOid; const Data: TBytes);
     procedure CheckTag(const Id: TOid; const Data: TBytes);
     procedure CheckIdent(const Id: TOid; const Kind, Line, Prefix: string);
     procedure CheckObject(const Id: TOid; const Item: TRawObject; IsHashed: Boolean);
+    procedure CheckStore(const Store: TObjectStore);
+    procedure CheckLink(const Id: TOid; const Entry: TTreeEntry);
+    procedure CheckModules;
   public
     Strict: Boolean;
     constructor Create(const ARepo: TRepo);
@@ -660,6 +433,7 @@ begin
   FRepo := ARepo;
   FLinks := TDictionary<TOid, TArray<TOid>>.Create;
   FKinds := TDictionary<TOid, TObjectKind>.Create;
+  FModules := TVec<TOid>.Create;
 end;
 
 destructor TChecker.Destroy;
@@ -669,60 +443,120 @@ begin
   inherited Destroy;
 end;
 
-// Severity is error or warning, which --strict makes an error
+// Severity is error, warning, which --strict makes an error, or info, which is never one
 procedure TChecker.Report(const Severity, Id, Text: string);
 begin
   var Level := Severity;
-  if Strict then
+  if Level = 'info' then
+    Level := 'warning'
+  else if Strict then
     Level := 'error';
   Note(Level + ' in ' + Id + ': ' + Text);
   if Level = 'error' then
     FErrors := FErrors or 1;
 end;
 
+// The files that git itself reads
+procedure TChecker.CheckLink(const Id: TOid; const Entry: TTreeEntry);
+begin
+  var Name := 'tree ' + Id.ToHex;
+  var IsLink := Entry.Mode = ModeLink;
+  // Also as Windows takes it
+  case Entry.Name.ToLower.TrimRight(['.', ' ']) of
+    '.gitmodules', 'gitmod~1', 'gitmod~2', 'gitmod~3', 'gitmod~4':
+      if IsLink then
+        Report('error', Name, 'gitmodulesSymlink: .gitmodules is a symbolic link')
+      else if not TArray.Contains<TOid>(FModules.ToArray, Entry.Id) then
+        FModules.Add(Entry.Id);
+    '.gitattributes':
+      if IsLink then
+        Report('info', Name, 'gitattributesSymlink: .gitattributes is a symlink');
+    '.gitignore':
+      if IsLink then
+        Report('info', Name, 'gitignoreSymlink: .gitignore is a symlink');
+    '.mailmap':
+      if IsLink then
+        Report('info', Name, 'mailmapSymlink: .mailmap is a symlink');
+  end;
+end;
+
+procedure TChecker.CheckModules;
+begin
+  for var Id in FModules.ToArray do
+  begin
+    var Item: TRawObject;
+    if not FKinds.ContainsKey(Id) or not FRepo.Objects.TryRead(Id, Item) then
+      Continue;
+    if Item.Kind <> TObjectKind.Blob then
+    begin
+      Report(
+        'error',
+        KindNames[Item.Kind] + ' ' + Id.ToHex,
+        'gitmodulesBlob: non-blob found at .gitmodules'
+      );
+      Continue;
+    end;
+    for var Problem in ProblemsOfModules(TextOf(Item.Data)) do
+      Report(
+        IfThen(Problem.StartsWith('gitmodulesParse'), 'info', 'error'),
+        'blob ' + Id.ToHex,
+        Problem
+      );
+  end;
+end;
+
 procedure TChecker.CheckTree(const Id: TOid; const Data: TBytes);
 begin
   var Links := TVec<TOid>.Create;
-  var Seen := THashSet<string>.Create;
   var Name := 'tree ' + Id.ToHex;
-  try
-    var Last := '';
-    var At := 0;
-    for var Entry in ParseTree(Data) do
-    begin
-      if Data[At] = 48 then
-        Report('warning', Name, 'zeroPaddedFilemode: contains zero-padded file modes');
-      At := IndexOfByte(Data, 0, At) + 1 + OidSize;
-      case Entry.Mode of
-        ModeFile, ModeExecutable, ModeLink, ModeTree, ModeSubmodule, $81B4: ;
-      else
-        Report('warning', Name, 'badFilemode: contains bad file modes');
-      end;
-      if Entry.Name = '' then
-        Report('warning', Name, 'emptyName: contains empty pathname')
-      else if Entry.Name.Contains('/') then
-        Report('warning', Name, 'fullPathname: contains full pathnames')
-      else if Entry.Name = '.' then
-        Report('warning', Name, 'hasDot: contains ''.''')
-      else if Entry.Name = '..' then
-        Report('warning', Name, 'hasDotdot: contains ''..''')
-      else if Entry.Name.ToLower = '.git' then
-        Report('warning', Name, 'hasDotgit: contains ''.git''');
-      if Entry.Id.IsZero then
-        Report('warning', Name, 'nullSha1: contains entries pointing to null sha1');
-      if not Seen.Add(Entry.Name) then
-        Report('error', Name, 'duplicateEntries: contains duplicate file entries');
-      var Key := Entry.Name;
-      if Entry.IsTree then
-        Key := Key + '/';
-      if Key < Last then
-        Report('error', Name, 'treeNotSorted: not properly sorted');
-      Last := Key;
-      if Entry.Mode <> ModeSubmodule then
-        Links.Add(Entry.Id);
+  var Last := '';
+  var At := 0;
+  var Entries := ParseTree(Data);
+  for var Number := 0 to High(Entries) do
+  begin
+    var Entry := Entries[Number];
+    if Data[At] = 48 then
+      Report('warning', Name, 'zeroPaddedFilemode: contains zero-padded file modes');
+    At := IndexOfByte(Data, 0, At) + 1 + OidSize;
+    case Entry.Mode of
+      ModeFile, ModeExecutable, ModeLink, ModeTree, ModeSubmodule, $81B4: ;
+    else
+      Report('warning', Name, 'badFilemode: contains bad file modes');
     end;
-  finally
-    Seen.Free;
+    if Entry.Name = '' then
+      Report('warning', Name, 'emptyName: contains empty pathname')
+    else if Entry.Name.Contains('/') then
+      Report('warning', Name, 'fullPathname: contains full pathnames')
+    else if Entry.Name = '.' then
+      Report('warning', Name, 'hasDot: contains ''.''')
+    else if Entry.Name = '..' then
+      Report('warning', Name, 'hasDotdot: contains ''..''')
+    else if (Entry.Name[1] = '.') and (Entry.Name.ToLower = '.git') then
+      Report('warning', Name, 'hasDotgit: contains ''.git''');
+    // The names that matter have a dot or `~`
+    if (Entry.Name <> '') and ((Entry.Name[1] = '.') or Entry.Name.Contains('~')) then
+      CheckLink(Id, Entry);
+    if Entry.Id.IsZero then
+      Report('warning', Name, 'nullSha1: contains entries pointing to null sha1');
+    // What is between a file and a directory of the same name starts with it too
+    var Other := Number - 1;
+    while (Other >= 0) and Entries[Other].Name.StartsWith(Entry.Name) do
+    begin
+      if Length(Entries[Other].Name) = Length(Entry.Name) then
+      begin
+        Report('error', Name, 'duplicateEntries: contains duplicate file entries');
+        Break;
+      end;
+      Dec(Other);
+    end;
+    var Key := Entry.Name;
+    if Entry.IsTree then
+      Key := Key + '/';
+    if Key < Last then
+      Report('error', Name, 'treeNotSorted: not properly sorted');
+    Last := Key;
+    if Entry.Mode <> ModeSubmodule then
+      Links.Add(Entry.Id);
   end;
   FLinks.Add(Id, Links.ToArray);
 end;
@@ -768,10 +602,15 @@ begin
   end
   else
     Report('error', Name, 'missingTree: invalid format - expected ''tree'' line');
+  // The parents of the boundary of a shallow history are not here
+  var IsBoundary := FRepo.Objects.IsShallow(Id);
   while (At < Length(Lines)) and Lines[At].StartsWith('parent ') do
   begin
     if TOid.TryParse(Lines[At].Substring(7), Target) then
-      Links := Links + [Target]
+    begin
+      if not IsBoundary then
+        Links := Links + [Target];
+    end
     else
       Report('error', Name, 'badParentSha1: invalid ''parent'' line format - bad sha1');
     Inc(At);
@@ -842,11 +681,11 @@ begin
   end;
 end;
 
-function TChecker.Run(ShowDangling, ShowUnreachable, WithLogs: Boolean): Integer;
+procedure TChecker.CheckStore(const Store: TObjectStore);
 begin
-  for var Id in FRepo.Objects.LooseIds do
+  for var Id in Store.LooseIds do
     try
-      CheckObject(Id, FRepo.Objects.ReadLoose(Id), False);
+      CheckObject(Id, Store.ReadLoose(Id), False);
     except
       on E: EPit do
       begin
@@ -854,18 +693,17 @@ begin
         FErrors := FErrors or 1;
       end;
     end;
-  for var Pack in FRepo.Objects.Packs do
+  for var Pack in Store.Packs do
     try
       // One pass over the pack, in which every object is made once
-      var Rebuilt := IndexPack(
-        nil,
-        Pack.Bytes,
+      var Rebuilt := IndexPackFile(
+        Pack.FileName,
         procedure(const Id: TOid; const Item: TRawObject)
         begin
           CheckObject(Id, Item, True);
         end
       );
-      if not SameBytes(Rebuilt.Index, Pack.IndexBytes) then
+      if not Pack.HasIndex(Rebuilt.Index) then
         raise EPit.Create('the index does not match');
     except
       on E: EPit do
@@ -874,6 +712,17 @@ begin
         FErrors := FErrors or 1;
       end;
     end;
+end;
+
+function TChecker.Run(ShowDangling, ShowUnreachable, WithLogs: Boolean): Integer;
+begin
+  CheckStore(FRepo.Objects);
+  for var Store in FRepo.Objects.Alternates do
+    CheckStore(Store);
+  CheckModules;
+  var Promised: THashSet<TOid> := nil;
+  if IsPartial(FRepo) then
+    Promised := PromisedObjects(FRepo, True);
 
   if FRepo.HeadCommit.IsZero then
     if FRepo.Refs.HeadBranch <> '' then
@@ -885,12 +734,18 @@ begin
   var Missing := THashSet<TOid>.Create;
   var Referred := THashSet<TOid>.Create;
   try
+    // Whether a promisor has the object that is not here
+    var IsPromised: TFunc<TOid, Boolean> :=
+        function(Id: TOid): Boolean
+        begin
+          Result := (Promised <> nil) and Promised.Contains(Id);
+        end;
     var AddRoot: TProc<TOid, string> :=
         procedure(Id: TOid; Name: string)
         begin
           if FKinds.ContainsKey(Id) then
             Pending.Add(Id)
-          else
+          else if not IsPromised(Id) then
           begin
             Note('error: ' + Name + ': invalid sha1 pointer ' + Id.ToHex);
             FErrors := FErrors or 2;
@@ -904,6 +759,10 @@ begin
     end;
     if not FRepo.HeadCommit.IsZero then
       AddRoot(FRepo.HeadCommit, 'HEAD');
+    // References that stand for nothing
+    for var Name in FRepo.Refs.ListNames do
+      if not FRepo.Refs.Exists(Name) then
+        AddRoot(TOid.Zero, Name);
     if WithLogs then
       for var Name in Names do
         for var Entry in FRepo.Refs.ReadLog(Name) do
@@ -913,13 +772,38 @@ begin
           if not Entry.NewId.IsZero then
             AddRoot(Entry.NewId, Name);
         end;
-    if IsFile(FRepo.IndexPath) then
-      for var Entry in TIndex.Create(FRepo.IndexPath, FRepo.WorkTree).Entries do
-        if (Entry.Mode <> ModeSubmodule) and not Entry.IntentToAdd then
-          if FKinds.ContainsKey(Entry.Id) then
-            Pending.Add(Entry.Id)
-          else
-            Missing.Add(Entry.Id);
+    for var Info in ListWorktrees(FRepo) do
+    begin
+      var IndexPath := FRepo.IndexPathOf(Info.GitDir);
+      if Info.IsCurrent then
+        IndexPath := FRepo.IndexPath
+      else
+      begin
+        if not Info.Head.IsZero then
+          AddRoot(Info.Head, Info.RefName('HEAD'));
+        var Refs := FRepo.OpenRefs(Info.GitDir);
+        for var Name in Refs.ListNames do
+        begin
+          var Id: TOid;
+          if IsPerWorktree(Name) and Refs.TryRead(Name, Id) then
+            AddRoot(Id, Info.RefName(Name));
+        end;
+        if WithLogs then
+          for var Name in Refs.LogNames do
+            if IsPerWorktree(Name) then
+              for var Entry in Refs.ReadLog(Name) do
+                for var Id in [Entry.OldId, Entry.NewId] do
+                  if not Id.IsZero then
+                    AddRoot(Id, Info.RefName(Name));
+      end;
+      if IsFile(IndexPath) then
+        for var Entry in TIndex.Create(IndexPath, '').Entries do
+          if (Entry.Mode <> ModeSubmodule) and not Entry.IntentToAdd then
+            if FKinds.ContainsKey(Entry.Id) then
+              Pending.Add(Entry.Id)
+            else if not IsPromised(Entry.Id) then
+              Missing.Add(Entry.Id);
+    end;
     while Pending.Count > 0 do
     begin
       var Id := Pending.Pop;
@@ -931,7 +815,7 @@ begin
       for var Link in Links do
         if FKinds.ContainsKey(Link) then
           Pending.Add(Link)
-        else if (Link <> EmptyTree) and Missing.Add(Link) then
+        else if (Link <> EmptyTree) and not IsPromised(Link) and Missing.Add(Link) then
         begin
           EmitLine('broken link from ' + KindNames[FKinds[Id]].PadLeft(7) + ' ' + Id.ToHex);
           EmitLine('              to unknown ' + Link.ToHex);
@@ -958,6 +842,8 @@ begin
     Reached.Free;
     Missing.Free;
     Referred.Free;
+    if Promised <> nil then
+      Promised.Free;
   end;
   Result := FErrors;
 end;
@@ -968,6 +854,7 @@ begin
     Context.Arguments,
     'strict full dangling unreachable reflogs progress v|verbose'
   );
+  Context.Repo.Objects.IgnoresReplacements := True;
   var Checker := TChecker.Create(Context.Repo);
   Checker.Strict := Args.Has('strict');
   var NoDangling := False;
@@ -982,14 +869,8 @@ end;
 
 procedure RegisterMaintenance;
 begin
-  RegisterCommand('gc', 'Pack everything and remove what is not needed', RunGc);
   RegisterCommand('fsck', 'Check the objects and what they refer to', RunFsck);
-  RegisterCommand('repack', 'Put objects into one pack', RunRepack);
-  RegisterCommand('prune', 'Remove objects nothing refers to', RunPrune);
-  RegisterCommand('prune-packed', 'Remove loose objects that are in packs', RunPrunePacked);
-  RegisterCommand('pack-refs', 'Put references into one file', RunPackRefs);
   RegisterCommand('count-objects', 'Count the loose and packed objects', RunCountObjects);
-  RegisterCommand('pack-objects', 'Make a pack of some objects', RunPackObjects);
   RegisterCommand('index-pack', 'Make the index of a pack', RunIndexPack);
   RegisterCommand('unpack-objects', 'Store the objects of a pack one by one', RunUnpackObjects);
   RegisterCommand('verify-pack', 'Check a pack and its index', RunVerifyPack);

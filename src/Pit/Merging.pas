@@ -97,10 +97,12 @@ uses
   Pit.Rerere,
   Pit.Revisions,
   Pit.Signing,
+  Pit.Sparse,
   Pit.Stash,
   Pit.Status,
   Pit.Trailers,
   Pit.WorkTree,
+  Pit.Worktrees,
   Puy.Console,
   System.Generics.Collections,
   System.SysUtils;
@@ -115,7 +117,7 @@ begin
   for var Path in Paths do
   begin
     var Entry: TIndexEntry;
-    if Index.TryGet(Path, Entry) and (Entry.Mode <> ModeLink) then
+    if Index.TryGet(Path, Entry) and (Entry.Mode <> ModeLink) and not Entry.SkipWorktree then
     begin
       var Data := Repo.Objects.ReadBlob(Entry.Id);
       if not SameBytes(Data, ReadFile(Repo.FullPath(Path))) then
@@ -128,6 +130,7 @@ function ApplyMerge(const Repo: TRepo; const Merged: TTreeMerge; Quiet: Boolean)
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Checkout := TCheckout.Create(Repo, Index);
+  Checkout.Conflicts := Merged.Conflicted;
   Checkout.Move(Repo.HeadTree, Merged.Tree, TCheckoutReason.ByMerge);
   WriteAsStored(Repo, Index, Merged.AsStored);
   for var Path in Merged.Conflicted do
@@ -151,8 +154,10 @@ end;
 function HasUnstagedChanges(const Repo: TRepo): Boolean;
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
-  Result := Index.HasConflicts or
-      (Length(TWorkTree.Create(Repo).Changes(Index, nil, True)) > 0);
+  var Tree := TWorkTree.Create(Repo);
+  // Submodules do not count, like for git
+  Tree.IgnoreInSubmodules := 'all';
+  Result := Index.HasConflicts or (Length(Tree.Changes(Index, nil, True)) > 0);
 end;
 
 // As `git reset --merge`: takes back what a merge has done and keeps other local changes
@@ -160,6 +165,7 @@ procedure ResetMerge(const Repo: TRepo; const Target: TOid);
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Tree := TWorkTree.Create(Repo);
+  var Sparse := LoadSparse(Repo);
   var Wanted := TDictionary<string, TFileEntry>.Create;
   try
     for var Item in FlattenTree(Repo.Objects, Repo.Objects.ReadCommit(Target).Tree) do
@@ -180,6 +186,21 @@ begin
       var Entry: TIndexEntry;
       if Index.TryGet(Item.Path, Entry) and (Entry.Id = Item.Id) and (Entry.Mode = Item.Mode) then
         Continue;
+      if Entry.SkipWorktree then
+      begin
+        Entry.Id := Item.Id;
+        Entry.Mode := Item.Mode;
+        Index.Put(Entry);
+        Continue;
+      end;
+      if (Sparse <> nil) and not Sparse.Includes(Item.Path) and not Index.Contains(Item.Path) then
+      begin
+        // The merge has removed it, but it was not in the work tree before either
+        Entry := MakeEntry(Item.Path, Item.Mode, Item.Id);
+        Entry.SkipWorktree := True;
+        Index.Put(Entry);
+        Continue;
+      end;
       Tree.ClearWay(Item.Path);
       Index.Put(Tree.WriteEntry(Item.Path, Item.Mode, Item.Id));
     end;
@@ -503,6 +524,7 @@ begin
           Index.Save;
         end;
     try
+      Checkout.Conflicts := Merged.Conflicted;
       Checkout.Move(Current, Merged.Tree, TCheckoutReason.ByReset);
     except
       on E: EPit do
@@ -1005,7 +1027,9 @@ begin
   if not Merged.IsTrivial then
     EmitLine('Simple merge failed, trying Automatic merge.');
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-  TCheckout.Create(Repo, Index).Move(OldTree, Merged.Tree, TCheckoutReason.ByMerge);
+  var Checkout := TCheckout.Create(Repo, Index);
+  Checkout.Conflicts := Merged.Conflicted;
+  Checkout.Move(OldTree, Merged.Tree, TCheckoutReason.ByMerge);
   WriteAsStored(Repo, Index, Merged.Texts);
   for var Path in Merged.Conflicted do
     Index.Remove(Path);
@@ -1236,7 +1260,7 @@ begin
           'Please, commit your changes before you %s.',
       [Doing]
     );
-  if IsFile(Repo.GitPath('CHERRY_PICK_HEAD')) then
+  if Repo.Refs.Exists('CHERRY_PICK_HEAD') then
     raise EPit.CreateFmt(
       'You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).'#10 +
           'Please, commit your changes before you %s.',
@@ -1598,7 +1622,9 @@ begin
   );
   if Options.NoCommit then
   begin
-    TCheckout.Create(Repo, Index).Move(OldTree, Merged.Tree, TCheckoutReason.ByMerge);
+    var Checkout := TCheckout.Create(Repo, Index);
+    Checkout.Conflicts := Merged.Conflicted;
+    Checkout.Move(OldTree, Merged.Tree, TCheckoutReason.ByMerge);
     WriteAsStored(Repo, Index, Merged.AsStored);
     for var Path in Merged.Conflicted do
       Index.Remove(Path);
@@ -1618,7 +1644,7 @@ begin
   begin
     WriteText(Repo.GitPath('MERGE_MSG'), Message + ConflictList(Merged.Conflicted));
     if not Options.NoCommit then
-      WriteText(Repo.GitPath(HeadName), Id.ToHex + NewLine);
+      Repo.Refs.SetDirect(HeadName, Id);
     Exit(TPickResult.Conflict);
   end;
   if Options.NoCommit then
@@ -1634,7 +1660,7 @@ begin
       if Options.Action = TPickAction.Pick then
       begin
         WriteText(Repo.GitPath('MERGE_MSG'), Message);
-        WriteText(Repo.GitPath(HeadName), Id.ToHex + NewLine);
+        Repo.Refs.SetDirect(HeadName, Id);
       end;
       Exit(TPickResult.Empty);
     end;
@@ -1775,10 +1801,10 @@ begin
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
-  var HeadPath := Repo.GitPath('CHERRY_PICK_HEAD');
+  var HeadName := 'CHERRY_PICK_HEAD';
   if Action = TPickAction.Undo then
-    HeadPath := Repo.GitPath('REVERT_HEAD');
-  var InProgress := IsFile(HeadPath) or IsDirectory(Repo.GitPath(Sequencer));
+    HeadName := 'REVERT_HEAD';
+  var InProgress := Repo.Refs.Exists(HeadName) or IsDirectory(Repo.GitPath(Sequencer));
   var Options := Default(TPickOptions);
   Options.Action := Action;
   Options.Mainline := Args.GetInt('mainline', 0);
@@ -1834,7 +1860,7 @@ begin
       ClearOperation(Repo);
       ForgetConflicts(Repo);
     end
-    else if IsFile(HeadPath) then
+    else if Repo.Refs.Exists(HeadName) then
     begin
       // Without a terminal nobody could edit the message
       var Arguments: TArray<string> := [];

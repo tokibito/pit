@@ -71,12 +71,15 @@ var
 
 procedure FlushOutput;
 begin
-  if IsCaptured or (Pending = nil) or (Pending.Size = 0) then
+  if IsCaptured then
     Exit;
-  var Bytes := Pending.ToBytes;
-  Pending.Clear;
-  TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes));
-  // The stream keeps it otherwise, and a program that is started now would write before it
+  if (Pending <> nil) and (Pending.Size > 0) then
+  begin
+    var Bytes := Pending.ToBytes;
+    Pending.Clear;
+    TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes));
+  end;
+  // Another program may write to it next
   Flush(Output);
 end;
 

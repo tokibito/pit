@@ -28,10 +28,15 @@ type
     OldId, NewId: TOid;
     // Percent of a rename
     Score: Integer;
+    // Of a submodule in the work tree: a sum of the constants below
+    Dirt: Integer;
   end;
 
 const
   DefaultRenameScore = 50;
+  DirtCommits = 1;
+  DirtModified = 2;
+  DirtUntracked = 4;
 
 // The files of a tree in the order of the index
 function FlattenTree(const Objects: TObjectStore; const Tree: TOid): TArray<TFileEntry>;
@@ -60,15 +65,23 @@ type
 
 // Joins deleted and added files that are alike to renames. Empty files count only when
 // RenameEmpty is set. Only the sources Relevant accepts are compared by contents; files that are
-// exactly the same are always found.
+// exactly the same are always found. Submodules are only joined when they have the same commit.
 function DetectRenames(
   const Objects: TObjectStore;
   const Changes: TArray<TChange>;
   MinScore: Integer = DefaultRenameScore;
   RenameEmpty: Boolean = True;
   const Relevant: TSourceFilter = nil;
-  const ReadNew: TContentReader = nil
+  const ReadNew: TContentReader = nil;
+  WithSubmodules: Boolean = True
 ): TArray<TChange>;
+
+// In a partial clone, gets the contents of all the files in one go
+procedure PrefetchChanges(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  WithNew: Boolean
+);
 
 // M, or T when a file became a link or the other way round
 function StatusOf(OldMode, NewMode: Integer): Char;
@@ -150,6 +163,25 @@ begin
   Result.NewId := NewId;
 end;
 
+procedure PrefetchChanges(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  WithNew: Boolean
+);
+begin
+  if Objects.Promisor = nil then
+    Exit;
+  var Ids := TVec<TOid>.Create;
+  for var Change in Changes do
+  begin
+    if (Change.OldMode <> 0) and (Change.OldMode <> ModeSubmodule) then
+      Ids.Add(Change.OldId);
+    if WithNew and (Change.NewMode <> 0) and (Change.NewMode <> ModeSubmodule) then
+      Ids.Add(Change.NewId);
+  end;
+  Objects.Prefetch(Ids.ToArray);
+end;
+
 function StatusOf(OldMode, NewMode: Integer): Char;
 begin
   Result := 'M';
@@ -198,6 +230,13 @@ begin
   while (I < Length(Old)) or (J < Length(New)) do
   begin
     var Order := 0;
+    if (I < Length(Old)) and (J < Length(New)) and (Old[I].Id = New[J].Id) and
+        (Old[I].Mode = New[J].Mode) and (Old[I].Name = New[J].Name) then
+    begin
+      Inc(I);
+      Inc(J);
+      Continue;
+    end;
     if I = Length(Old) then
       Order := 1
     else if J = Length(New) then
@@ -214,12 +253,6 @@ begin
         Order := -1
       else if X > Y then
         Order := 1;
-    end;
-    if (Order = 0) and (Old[I].Id = New[J].Id) and (Old[I].Mode = New[J].Mode) then
-    begin
-      Inc(I);
-      Inc(J);
-      Continue;
     end;
     if Assigned(Filter) then
     begin
@@ -348,9 +381,70 @@ function DiffTreeIndex(const Objects: TObjectStore; const Tree: TOid; const Inde
   TChange
 >;
 begin
+  // Only what is not known to be the same: directories whose cached tree is the one of Tree are
+  // left out on both sides
+  var Items := Index.Entries;
+  var At := 0;
+  var Old := TVec<TFileEntry>.Create;
+  var New := TVec<TFileEntry>.Create;
+  var AddNew: TProc :=
+      procedure
+      begin
+        var Item := Items[At];
+        Inc(At);
+        if (Item.Stage > 0) or Item.IntentToAdd then
+          Exit;
+        var Entry := Default(TFileEntry);
+        Entry.Path := Item.Path;
+        Entry.Mode := Item.Mode;
+        Entry.Id := Item.Id;
+        New.Add(Entry);
+      end;
+  var Compare: TProc<TCachedTree, TOid, string> := nil;
+  Compare :=
+      procedure(Node: TCachedTree; Id: TOid; Prefix: string)
+      begin
+        if (Node <> nil) and (Node.Count >= 0) and (Node.Id = Id) then
+        begin
+          Inc(At, Node.Count);
+          Exit;
+        end;
+        for var Entry in Objects.ReadTree(Id) do
+        begin
+          var Path := Prefix + Entry.Name;
+          if Entry.IsTree then
+            Path := Path + '/';
+          while (At < Length(Items)) and (Items[At].Path < Path) do
+            AddNew();
+          if Entry.IsTree then
+          begin
+            var Child: TCachedTree := nil;
+            if Node <> nil then
+              Child := Node.Find(Entry.Name);
+            Compare(Child, Entry.Id, Path);
+            Continue;
+          end;
+          if (At < Length(Items)) and (Items[At].Path = Path) and (Items[At].Stage = 0) and
+              (Items[At].Id = Entry.Id) and (Items[At].Mode = Entry.Mode) and
+              not Items[At].IntentToAdd then
+          begin
+            Inc(At);
+            Continue;
+          end;
+          var Item := Default(TFileEntry);
+          Item.Path := Path;
+          Item.Mode := Entry.Mode;
+          Item.Id := Entry.Id;
+          Old.Add(Item);
+        end;
+      end;
+  Compare(Index.Trees, Tree, '');
+  Compare := nil;
+  while At < Length(Items) do
+    AddNew();
   // Unmerged paths are not in the result: the caller shows them in its own way
   var Changes := TVec<TChange>.Create;
-  for var Change in DiffFiles(FlattenTree(Objects, Tree), IndexFiles(Index)) do
+  for var Change in DiffFiles(Old.ToArray, New.ToArray) do
     if not Index.IsUnmerged(Change.Path) then
       Changes.Add(Change);
   Result := Changes.ToArray;
@@ -449,7 +543,8 @@ function DetectRenames(
   MinScore: Integer;
   RenameEmpty: Boolean;
   const Relevant: TSourceFilter;
-  const ReadNew: TContentReader
+  const ReadNew: TContentReader;
+  WithSubmodules: Boolean
 ): TArray<TChange>;
 begin
   var Sources := TVec<Integer>.Create;
@@ -457,10 +552,10 @@ begin
   var EmptyBlob := HashObject(TObjectKind.Blob, []);
   for var I := 0 to High(Changes) do
   begin
-    if (Changes[I].Status = 'D') and (Changes[I].OldMode <> ModeSubmodule) and
+    if (Changes[I].Status = 'D') and (WithSubmodules or (Changes[I].OldMode <> ModeSubmodule)) and
         (RenameEmpty or (Changes[I].OldId <> EmptyBlob)) then
       Sources.Add(I);
-    if (Changes[I].Status = 'A') and (Changes[I].NewMode <> ModeSubmodule) and
+    if (Changes[I].Status = 'A') and (WithSubmodules or (Changes[I].NewMode <> ModeSubmodule)) and
         (RenameEmpty or (Changes[I].NewId <> EmptyBlob)) then
       Targets.Add(I);
   end;
@@ -524,6 +619,18 @@ begin
 
   if MinScore < 100 then
   begin
+    var Doubtful: TArray<TChange> := [];
+    if Objects.Promisor <> nil then
+    begin
+      for var Source in Sources.ToArray do
+        if not Used[Source] then
+          Doubtful := Doubtful + [Changes[Source]];
+      if Length(Doubtful) > 0 then
+        for var Target in Targets.ToArray do
+          if SourceOf[Target] < 0 then
+            Doubtful := Doubtful + [Changes[Target]];
+    end;
+    PrefetchChanges(Objects, Doubtful, not Assigned(ReadNew));
     if Assigned(Relevant) then
     begin
       var Wanted := TVec<Integer>.Create;
@@ -547,6 +654,9 @@ begin
       var ScoreOf: TFunc<Integer, Integer, Integer> :=
           function(Source, Target: Integer): Integer
           begin
+            // These have no contents here
+            if Changes[Source].OldMode = ModeSubmodule then
+              Exit(0);
             var A := ChunksOf(Changes[Source].OldId);
             var B: TChunks;
             if Assigned(ReadNew) and not Cache.TryGetValue(Changes[Target].NewId, B) then

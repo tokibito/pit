@@ -23,16 +23,16 @@ type
 
   // The header of an entry of a pack
   TPackEntry = record
-    Offset: Integer;
+    Offset: Int64;
     EntryKind: TPackEntryKind;
     // Of a whole object
     Kind: TObjectKind;
     // The size of the contents: of the delta when it is one
     Size: Integer;
-    BaseOffset: Integer;
+    BaseOffset: Int64;
     BaseId: TOid;
     // Where the zlib stream starts
-    DataOffset: Integer;
+    DataOffset: Int64;
   end;
 
   // Finds a base that is not in the pack
@@ -41,53 +41,98 @@ type
     function ReadBase(const Id: TOid): TRawObject; virtual; abstract;
   end;
 
+  // The pack is read in pieces, so that it can be larger than the memory
   TPack = class(TRefObject)
   private
     FPath: string;
+    FFileName: string;
+    // Read when it is needed: a multi-pack-index may do instead
     FIndex: TBytes;
     FCount: Integer;
+    // An index of version 1 has no checksums of the entries
+    FHasCrcs: Boolean;
+    FNames: TOidTable;
+    // All of a pack that has no file
     FBytes: TBytes;
-    FStop: Integer;
-    FCache: TDictionary<Integer, TRawObject>;
+    FFile: TFileStream;
+    FSize: Int64;
+    // Pieces of the file by their number
+    FPieces: TDictionary<Integer, TBytes>;
+    FStop: Int64;
+    FCache: TDictionary<Int64, TRawObject>;
     FCacheSize: Integer;
-    FByOffset: TDictionary<Integer, Integer>;
+    // Of deltas, by the offset
+    FKinds: TDictionary<Int64, TObjectKind>;
+    // Where the entries start and their positions in the index, by the offset. The last offset is
+    // the end.
+    FOffsets: TArray<Int64>;
+    FOrder: TArray<Integer>;
     // The source has the pack, not the other way round
     [weak]
     FSource: TBaseSource;
+    procedure Init(const ASource: TBaseSource);
     procedure LoadIndex;
-    procedure Remember(Offset: Integer; const Item: TRawObject);
+    procedure Open;
+    procedure Remember(const Offset: Int64; const Item: TRawObject);
+    procedure LoadOrder;
+    function ReadOrder: Boolean;
+    function GetCount: Integer;
+    function GetIndex: TBytes;
+    function GetSize: Int64;
+    function PlaceOf(const Offset: Int64): Integer;
   public
     // Path without `.pack`
     constructor Create(const APath: string; const ASource: TBaseSource);
     // A pack without an index
     constructor CreateFromBytes(const Contents: TBytes; const ASource: TBaseSource);
+    constructor CreateFromFile(const AFileName: string; const ASource: TBaseSource);
     destructor Destroy; override;
+    // Lets go of the file, so that it can be deleted. It is opened again when it is needed.
+    procedure Close;
     function IdAt(Position: Integer): TOid;
-    function OffsetAt(Position: Integer): Integer;
+    function OffsetAt(Position: Integer): Int64;
     // The name of the object that starts at the offset
-    function IdAtOffset(Offset: Integer): TOid;
+    function IdAtOffset(const Offset: Int64): TOid;
+    // Where the entry at the offset ends
+    function EndOf(const Offset: Int64): Int64;
+    // Positions in the index by the place in the pack
+    function Order: TArray<Integer>;
+    // Whether the index is the same as one that was made from the pack
+    function HasIndex(const Rebuilt: TBytes): Boolean;
     function CrcAt(Position: Integer): Int64;
     // The position in the index, or -1
     function Find(const Id: TOid): Integer;
     // The first position whose name is not below Id
     function LowerBound(const Id: TOid): Integer;
-    function ReadEntry(Offset: Integer): TPackEntry;
+    // Whether a name next to the position, which is where Id is or would be, has the same first
+    // seven digits
+    function HasAlike(Position: Integer; const Id: TOid): Boolean;
+    // An array that has at least Count bytes of the pack from the offset on, or all up to the end
+    // of the pack, and where they start in it
+    function Range(const Offset: Int64; Count: Integer; out Start: Integer): TBytes;
+    function ReadPart(const Offset: Int64; Count: Integer): TBytes;
+    function ReadEntry(const Offset: Int64): TPackEntry;
     // The contents of the entry as stored; Stop is after it then
     function ReadStored(const Entry: TPackEntry): TBytes;
     // The same when the end does not matter, which is faster
     function ReadContents(const Entry: TPackEntry): TBytes;
-    function ReadAt(Offset: Integer): TRawObject;
+    function ReadAt(const Offset: Int64): TRawObject;
     // The kind, which is the one of the first base
-    function KindAt(Offset: Integer): TObjectKind;
+    function KindAt(const Offset: Int64): TObjectKind;
     // The kind and size without building the contents
-    function HeadAt(Offset: Integer; out Size: Integer): TObjectKind;
-    function SizeAt(Offset: Integer): Integer;
-    // The contents of the pack file
+    function HeadAt(const Offset: Int64; out Size: Integer): TObjectKind;
+    function SizeAt(const Offset: Int64): Integer;
+    // All of the pack file, which must be smaller than 2 GiB
     function Bytes: TBytes;
-    property Stop: Integer read FStop;
+    // The checksum at the end, which the index has too
+    function Checksum: TBytes;
+    property Size: Int64 read GetSize;
+    property Stop: Int64 read FStop;
     property Path: string read FPath;
-    property Count: Integer read FCount;
-    property IndexBytes: TBytes read FIndex;
+    // Of the pack itself; empty when it is only in the memory
+    property FileName: string read FFileName;
+    property Count: Integer read GetCount;
+    property IndexBytes: TBytes read GetIndex;
   end;
 
 const
@@ -104,7 +149,8 @@ implementation
 
 uses
   Pit.Files,
-  Pit.Zlib;
+  Pit.Zlib,
+  Puy.Bytes;
 
 const
   MaxCacheSize = 48 * 1024 * 1024;
@@ -220,124 +266,346 @@ end;
 
 { TPack }
 
+const
+  PieceBits = 16;
+  // Entries that start in a piece mostly end in it with this much more
+  Overlap = 4096;
+  MaxPieces = 2048;
+
 constructor TPack.Create(const APath: string; const ASource: TBaseSource);
 begin
   inherited Create;
   FPath := APath;
-  FSource := ASource;
-  FCache := TDictionary<Integer, TRawObject>.Create;
-  LoadIndex;
+  FFileName := APath + '.pack';
+  Init(ASource);
 end;
 
 constructor TPack.CreateFromBytes(const Contents: TBytes; const ASource: TBaseSource);
 begin
   inherited Create;
-  FSource := ASource;
-  FCache := TDictionary<Integer, TRawObject>.Create;
+  Init(ASource);
   FBytes := Contents;
+  FSize := Length(Contents);
+end;
+
+constructor TPack.CreateFromFile(const AFileName: string; const ASource: TBaseSource);
+begin
+  inherited Create;
+  Init(ASource);
+  FFileName := AFileName;
+end;
+
+procedure TPack.Init(const ASource: TBaseSource);
+begin
+  FSource := ASource;
+  FCache := TDictionary<Int64, TRawObject>.Create;
+  FPieces := TDictionary<Integer, TBytes>.Create;
+  FKinds := TDictionary<Int64, TObjectKind>.Create;
 end;
 
 destructor TPack.Destroy;
 begin
-  if FByOffset <> nil then
-    FByOffset.Free;
+  Close;
+  FPieces.Free;
+  FKinds.Free;
   FCache.Free;
   inherited Destroy;
 end;
 
+procedure TPack.Close;
+begin
+  if FFile <> nil then
+    FFile.Close;
+  FFile := nil;
+end;
+
+procedure TPack.Open;
+begin
+  FFile := TFileStream.Create(FFileName, fmOpenRead);
+  FSize := FFile.Size;
+  if FSize < 12 + OidSize then
+    raise EPit.CreateFmt('pack %s is too short', [FFileName]);
+end;
+
+function TPack.GetSize: Int64;
+begin
+  if (FBytes = nil) and (FFile = nil) then
+    Open;
+  Result := FSize;
+end;
+
+// The same in the form of version 2, without checksums
+function FromVersion1(const Data: TBytes; const Path: string): TBytes;
+begin
+  var Count := Integer(BE32(Data, 255 * 4));
+  if Length(Data) <> 1024 + Count * (OidSize + 4) + 2 * OidSize then
+    raise EPit.CreateFmt('index file %s.idx is corrupt', [Path]);
+  var Target := TByteBuilder.Create;
+  Target.AddBE32($FF744F63);
+  Target.AddBE32(2);
+  Target.Add(Data, 0, 1024);
+  for var I := 0 to Count - 1 do
+    Target.Add(Data, 1024 + I * (OidSize + 4) + 4, OidSize);
+  var Zeros: TBytes;
+  SetLength(Zeros, 4 * Count);
+  Target.Add(Zeros);
+  for var I := 0 to Count - 1 do
+  begin
+    // The offsets have all 32 bits, while version 2 uses the highest one for larger numbers
+    if Data[1024 + I * (OidSize + 4)] >= $80 then
+      raise EPit.CreateFmt('index file %s.idx of version 1 is for a pack above 2 GiB', [Path]);
+    Target.Add(Data, 1024 + I * (OidSize + 4), 4);
+  end;
+  Target.Add(Data, Length(Data) - 2 * OidSize, 2 * OidSize);
+  Result := Target.ToBytes;
+end;
+
 procedure TPack.LoadIndex;
 begin
+  if (FIndex <> nil) or (FPath = '') then
+    Exit;
   FIndex := ReadFile(FPath + '.idx');
+  FHasCrcs := True;
+  if (Length(FIndex) >= 1024 + 2 * OidSize) and (BE32(FIndex, 0) <> $FF744F63) then
+  begin
+    FIndex := FromVersion1(FIndex, FPath);
+    FHasCrcs := False;
+  end;
   if (Length(FIndex) < 1032 + 2 * OidSize) or (BE32(FIndex, 0) <> $FF744F63) or
       (BE32(FIndex, 4) <> 2) then
     raise EPit.CreateFmt('index file %s.idx is not version 2', [FPath]);
   FCount := Integer(BE32(FIndex, 8 + 255 * 4));
   if Length(FIndex) < 1032 + 2 * OidSize + FCount * (OidSize + 8) then
     raise EPit.CreateFmt('index file %s.idx is too small', [FPath]);
+  FNames := TOidTable.Create(FIndex, 1032, FCount);
+end;
+
+function TPack.GetCount: Integer;
+begin
+  LoadIndex;
+  Result := FCount;
+end;
+
+function TPack.GetIndex: TBytes;
+begin
+  LoadIndex;
+  Result := FIndex;
+end;
+
+function TPack.Range(const Offset: Int64; Count: Integer; out Start: Integer): TBytes;
+begin
+  if FBytes <> nil then
+  begin
+    Start := Integer(Offset);
+    Exit(FBytes);
+  end;
+  var Number := Integer(Offset shr PieceBits);
+  Start := Integer(Offset and (1 shl PieceBits - 1));
+  if Start + Count > 1 shl PieceBits + Overlap then
+  begin
+    Start := 0;
+    Exit(ReadPart(Offset, Count));
+  end;
+  if FPieces.TryGetValue(Number, Result) then
+    Exit;
+  Result := ReadPart(Int64(Number) shl PieceBits, 1 shl PieceBits + Overlap);
+  if FPieces.Count >= MaxPieces then
+    FPieces.Clear;
+  FPieces.Add(Number, Result);
+end;
+
+function TPack.ReadPart(const Offset: Int64; Count: Integer): TBytes;
+begin
+  var Rest := GetSize - Offset;
+  if Rest < 0 then
+    Rest := 0;
+  if Rest < Count then
+    Count := Integer(Rest);
+  if FBytes <> nil then
+    Exit(Copy(FBytes, Integer(Offset), Count));
+  SetLength(Result, Count);
+  FFile.Position := Offset;
+  var Got := 0;
+  while Got < Count do
+  begin
+    var More := FFile.Read(Result, Got, Count - Got);
+    if More <= 0 then
+      raise EPit.CreateFmt('unable to read %s', [FFileName]);
+    Inc(Got, More);
+  end;
 end;
 
 function TPack.Bytes: TBytes;
 begin
-  if FBytes = nil then
-  begin
-    FBytes := ReadFile(FPath + '.pack');
-    if Length(FBytes) < 12 + OidSize then
-      raise EPit.CreateFmt('pack %s.pack is too short', [FPath]);
-  end;
-  Result := FBytes;
+  if FBytes <> nil then
+    Exit(FBytes);
+  if GetSize > MaxInt then
+    raise EPit.CreateFmt('pack %s is larger than 2 GiB, which is not supported here', [FFileName]);
+  Result := ReadPart(0, Integer(FSize));
+end;
+
+function TPack.Checksum: TBytes;
+begin
+  Result := ReadPart(GetSize - OidSize, OidSize);
 end;
 
 function TPack.IdAt(Position: Integer): TOid;
 begin
-  Result := TOid.FromBytes(FIndex, 1032 + Position * OidSize);
+  LoadIndex;
+  Result := FNames.At(Position);
+end;
+
+function TPack.HasIndex(const Rebuilt: TBytes): Boolean;
+begin
+  LoadIndex;
+  if FHasCrcs then
+    Exit(SameBytes(Rebuilt, FIndex));
+  // All but the checksums of the entries and of the index
+  var Names := 1032 + FCount * OidSize;
+  var Offsets := Names + 4 * FCount;
+  Result := (Length(Rebuilt) = Length(FIndex)) and BytesEqual(Rebuilt, 0, FIndex, 0, Names) and
+      BytesEqual(Rebuilt, Offsets, FIndex, Offsets, 4 * FCount + OidSize);
 end;
 
 function TPack.CrcAt(Position: Integer): Int64;
 begin
+  LoadIndex;
   Result := BE32(FIndex, 1032 + FCount * OidSize + Position * 4);
 end;
 
-function TPack.OffsetAt(Position: Integer): Integer;
+function TPack.OffsetAt(Position: Integer): Int64;
 begin
-  var Value := BE32(FIndex, 1032 + FCount * (OidSize + 4) + Position * 4);
-  if Value >= $80000000 then
+  LoadIndex;
+  Result := BE32(FIndex, 1032 + FCount * (OidSize + 4) + Position * 4);
+  if Result >= $80000000 then
   begin
-    var Large := BE64(FIndex, 1032 + FCount * (OidSize + 8) + Integer(Value and $7FFFFFFF) * 8);
-    if Large > UInt64(MaxInt) then
-      raise EPit.CreateFmt('pack %s is larger than 2 GiB, which is not supported', [FPath]);
-    Exit(Integer(Large));
+    var At := 1032 + FCount * (OidSize + 8) + Integer(Result and $7FFFFFFF) * 8;
+    if At + 8 > Length(FIndex) - 2 * OidSize then
+      raise EPit.CreateFmt('index file %s.idx has a bad offset', [FPath]);
+    Result := Int64(BE64(FIndex, At));
   end;
-  Result := Integer(Value);
 end;
 
-function TPack.IdAtOffset(Offset: Integer): TOid;
+// Takes the order from the reverse index (gitformat-pack). Returns False when there is none that
+// fits.
+function TPack.ReadOrder: Boolean;
 begin
-  if FByOffset = nil then
+  Result := False;
+  if not FileExists(FPath + '.rev') then
+    Exit;
+  var Data := ReadFile(FPath + '.rev');
+  if (Length(Data) <> 12 + 4 * FCount + 2 * OidSize) or (BE32(Data, 0) <> $52494458) or
+      (BE32(Data, 4) <> 1) then
+    Exit;
+  FOrder := BytesToIntegers(Data, 12, FCount, TByteOrder.BigEndian);
+  var Last: Int64 := 0;
+  for var I := 0 to FCount - 1 do
   begin
-    FByOffset := TDictionary<Integer, Integer>.Create(FCount);
-    for var I := 0 to FCount - 1 do
-      FByOffset.Add(OffsetAt(I), I);
+    var Position := FOrder[I];
+    if (Position < 0) or (Position >= FCount) then
+      Exit;
+    FOffsets[I] := OffsetAt(Position);
+    if FOffsets[I] <= Last then
+      Exit;
+    Last := FOffsets[I];
   end;
-  var Position: Integer;
-  if not FByOffset.TryGetValue(Offset, Position) then
-    raise EPit.CreateFmt('there is no object at offset %d', [Offset]);
-  Result := IdAt(Position);
+  Result := True;
 end;
 
-function TPack.LowerBound(const Id: TOid): Integer;
+procedure TPack.LoadOrder;
 begin
-  var First := Integer(Id.A shr 56);
+  if FOffsets <> nil then
+    Exit;
+  LoadIndex;
+  SetLength(FOffsets, FCount + 1);
+  FOffsets[FCount] := GetSize - OidSize;
+  if ReadOrder then
+    Exit;
+  var Sorted: TArray<Int64>;
+  SetLength(Sorted, FCount);
+  for var I := 0 to FCount - 1 do
+    Sorted[I] := OffsetAt(I);
+  TArray.Sort<Int64>(Sorted);
+  for var I := 0 to FCount - 1 do
+    FOffsets[I] := Sorted[I];
+  FOffsets[FCount] := FSize - OidSize;
+  SetLength(FOrder, FCount);
+  for var I := 0 to FCount - 1 do
+    FOrder[PlaceOf(OffsetAt(I))] := I;
+end;
+
+function TPack.PlaceOf(const Offset: Int64): Integer;
+begin
   var Low := 0;
-  if First > 0 then
-    Low := Integer(BE32(FIndex, 8 + (First - 1) * 4));
-  var High := Integer(BE32(FIndex, 8 + First * 4));
+  var High := FCount;
   while Low < High do
   begin
-    var Middle := (Low + High) div 2;
-    var Head := BE64(FIndex, 1032 + Middle * OidSize);
-    if (Head < Id.A) or ((Head = Id.A) and (IdAt(Middle) < Id)) then
+    var Middle := (Low + High) shr 1;
+    if FOffsets[Middle] < Offset then
       Low := Middle + 1
     else
       High := Middle;
   end;
+  if (Low >= FCount) or (FOffsets[Low] <> Offset) then
+    raise EPit.CreateFmt('there is no object at offset %d', [Offset]);
   Result := Low;
+end;
+
+function TPack.Order: TArray<Integer>;
+begin
+  LoadOrder;
+  Result := FOrder;
+end;
+
+function TPack.IdAtOffset(const Offset: Int64): TOid;
+begin
+  LoadOrder;
+  Result := IdAt(FOrder[PlaceOf(Offset)]);
+end;
+
+function TPack.EndOf(const Offset: Int64): Int64;
+begin
+  LoadOrder;
+  Result := FOffsets[PlaceOf(Offset) + 1];
+end;
+
+function TPack.LowerBound(const Id: TOid): Integer;
+begin
+  LoadIndex;
+  var First := Integer(Id.A shr 56);
+  var Low := 0;
+  if First > 0 then
+    Low := Integer(BE32(FIndex, 8 + (First - 1) * 4));
+  Result := FNames.LowerBound(Id, Low, Integer(BE32(FIndex, 8 + First * 4)));
+end;
+
+function TPack.HasAlike(Position: Integer; const Id: TOid): Boolean;
+begin
+  var Head := Cardinal(Id.A shr 36);
+  if (Position > 0) and (FNames.HeadAt(Position - 1) shr 4 = Head) then
+    Exit(True);
+  if (Position < FCount) and (FNames.At(Position) = Id) then
+    Inc(Position);
+  Result := (Position < FCount) and (FNames.HeadAt(Position) shr 4 = Head);
 end;
 
 function TPack.Find(const Id: TOid): Integer;
 begin
   Result := LowerBound(Id);
-  if (Result >= FCount) or (IdAt(Result) <> Id) then
+  if (Result >= FCount) or (FNames.At(Result) <> Id) then
     Result := -1;
 end;
 
-function TPack.ReadEntry(Offset: Integer): TPackEntry;
+function TPack.ReadEntry(const Offset: Int64): TPackEntry;
 begin
   Result := Default(TPackEntry);
   Result.Offset := Offset;
-  var Source := Bytes;
-  if (Offset < 12) or (Offset + 2 + OidSize > Length(Source)) then
+  if (Offset < 12) or (Offset + 2 + OidSize > GetSize) then
     raise EPit.Create('pack is too short');
-  var At := Offset;
+  // The longest header has two numbers of up to ten bytes, or a number and a name
+  var Start: Integer;
+  var Source := Range(Offset, 20 + OidSize, Start);
+  var At := Start;
   var B := Integer(Source[At]);
   Inc(At);
   var Code := (B shr 4) and 7;
@@ -369,7 +637,7 @@ begin
       end;
       if (Distance <= 0) or (Distance >= Offset) then
         raise EPit.CreateFmt('delta base offset is out of bound at offset %d', [Offset]);
-      Result.BaseOffset := Offset - Integer(Distance);
+      Result.BaseOffset := Offset - Distance;
     end;
     7:
     begin
@@ -380,21 +648,62 @@ begin
   else
     raise EPit.CreateFmt('unknown object type %d at offset %d in pack', [Code, Offset]);
   end;
-  Result.DataOffset := At;
+  Result.DataOffset := Offset + At - Start;
+end;
+
+// How much room compressed data of the size takes at most, unless it is stored in a strange way
+function PartFor(Size: Integer): Integer;
+begin
+  Result := Size;
+  if Size < MaxInt - MaxInt div 500 then
+    Result := Size + Size div 1000 + 128;
 end;
 
 function TPack.ReadStored(const Entry: TPackEntry): TBytes;
 begin
-  FStop := Entry.DataOffset;
-  Result := InflateAt(Bytes, FStop, Length(FBytes) - OidSize, Entry.Size);
+  Result := nil;
+  var Limit := GetSize - OidSize - Entry.DataOffset;
+  var Part: Int64 := PartFor(Entry.Size);
+  while True do
+  begin
+    if Part > Limit then
+      Part := Limit;
+    if Part > MaxInt then
+      Part := MaxInt;
+    var Start: Integer;
+    var Source := Range(Entry.DataOffset, Integer(Part), Start);
+    var At := Start;
+    try
+      Result := InflateAt(Source, At, Start + Integer(Part), Entry.Size);
+      FStop := Entry.DataOffset + At - Start;
+      Exit;
+    except
+      on EPit do
+        if (Part = Limit) or (Part = MaxInt) then
+          raise;
+    end;
+    Part := 4 * Part;
+  end;
 end;
 
 function TPack.ReadContents(const Entry: TPackEntry): TBytes;
 begin
-  Result := InflateFrom(Bytes, Entry.DataOffset, Length(FBytes) - OidSize, Entry.Size);
+  var Part := PartFor(Entry.Size);
+  var Limit := GetSize - OidSize - Entry.DataOffset;
+  if Limit < Part then
+    Part := Integer(Limit);
+  var Start: Integer;
+  var Source := Range(Entry.DataOffset, Part, Start);
+  try
+    Result := InflateFrom(Source, Start, Start + Part, Entry.Size);
+  except
+    // The part may have been too short
+    on EPit do
+      Result := ReadStored(Entry);
+  end;
 end;
 
-procedure TPack.Remember(Offset: Integer; const Item: TRawObject);
+procedure TPack.Remember(const Offset: Int64; const Item: TRawObject);
 begin
   if Length(Item.Data) > MaxCacheSize div 8 then
     Exit;
@@ -407,13 +716,13 @@ begin
     Inc(FCacheSize, Length(Item.Data) + 64);
 end;
 
-function TPack.ReadAt(Offset: Integer): TRawObject;
+function TPack.ReadAt(const Offset: Int64): TRawObject;
 begin
   if FCache.TryGetValue(Offset, Result) then
     Exit;
   // The deltas from the wanted object down to its base
   var Deltas := TVec<TBytes>.Create;
-  var Offsets := TVec<Integer>.Create;
+  var Offsets := TVec<Int64>.Create;
   var At := Offset;
   var IsOutside := False;
   Result := Default(TRawObject);
@@ -434,7 +743,7 @@ begin
     else
     begin
       var Position := -1;
-      if FCount > 0 then
+      if Count > 0 then
         Position := Find(Entry.BaseId);
       if Position < 0 then
       begin
@@ -457,28 +766,40 @@ begin
   end;
 end;
 
-function TPack.KindAt(Offset: Integer): TObjectKind;
+function TPack.KindAt(const Offset: Int64): TObjectKind;
 begin
   Result := TObjectKind.Unknown;
+  var Seen := TVec<Int64>.Create;
   var At := Offset;
-  while True do
+  while Result = TObjectKind.Unknown do
   begin
+    if FKinds.TryGetValue(At, Result) then
+      Break;
     var Entry := ReadEntry(At);
-    case Entry.EntryKind of
-      TPackEntryKind.Whole: Exit(Entry.Kind);
-      TPackEntryKind.OffsetDelta: At := Entry.BaseOffset;
-    else
-      var Position := -1;
-      if FCount > 0 then
-        Position := Find(Entry.BaseId);
-      if Position < 0 then
-        Exit(FSource.ReadBase(Entry.BaseId).Kind);
-      At := OffsetAt(Position);
+    if Entry.EntryKind = TPackEntryKind.Whole then
+    begin
+      Result := Entry.Kind;
+      Break;
     end;
+    Seen.Add(At);
+    if Entry.EntryKind = TPackEntryKind.OffsetDelta then
+    begin
+      At := Entry.BaseOffset;
+      Continue;
+    end;
+    var Position := -1;
+    if Count > 0 then
+      Position := Find(Entry.BaseId);
+    if Position < 0 then
+      Result := FSource.ReadBase(Entry.BaseId).Kind
+    else
+      At := OffsetAt(Position);
   end;
+  for var I := 0 to Seen.Count - 1 do
+    FKinds.TryAdd(Seen[I], Result);
 end;
 
-function TPack.SizeAt(Offset: Integer): Integer;
+function TPack.SizeAt(const Offset: Int64): Integer;
 begin
   var Entry := ReadEntry(Offset);
   if Entry.EntryKind = TPackEntryKind.Whole then
@@ -490,7 +811,7 @@ begin
   Result := ReadDeltaSize(Delta, At);
 end;
 
-function TPack.HeadAt(Offset: Integer; out Size: Integer): TObjectKind;
+function TPack.HeadAt(const Offset: Int64; out Size: Integer): TObjectKind;
 begin
   Size := SizeAt(Offset);
   Result := KindAt(Offset);

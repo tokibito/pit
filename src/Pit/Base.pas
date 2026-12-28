@@ -95,6 +95,8 @@ function OctalToInt(const Text: string): Integer;
 function IntToOctal(Value: Integer): string;
 function EnvVar(const Name: string): string;
 function HasEnvVar(const Name: string): Boolean;
+// While they are hidden, GIT_DIR and the like are as if they were not set: for another repository
+procedure HideRepoVariables(Hide: Boolean);
 
 // A path as git shows it: in quotes with C escapes when it has special characters
 function QuotePath(const Path: string; AlsoSpaces: Boolean = False): string;
@@ -418,6 +420,12 @@ end;
 
 function IntToOctal(Value: Integer): string;
 begin
+  // The modes of files, of which there are many
+  case Value of
+    $81A4: Exit('100644');
+    $81ED: Exit('100755');
+    $4000: Exit('40000');
+  end;
   Result := '';
   repeat
     Result := Chr(Ord('0') + Value and 7) + Result;
@@ -425,14 +433,42 @@ begin
   until Value = 0;
 end;
 
+const
+  RepoVariables: array[0..11] of string = (
+    'GIT_DIR',
+    'GIT_WORK_TREE',
+    'GIT_COMMON_DIR',
+    'GIT_INDEX_FILE',
+    'GIT_PREFIX',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_NO_REPLACE_OBJECTS',
+    'GIT_REPLACE_REF_BASE',
+    'GIT_SHALLOW_FILE',
+    'GIT_GRAFT_FILE',
+    'GIT_NAMESPACE'
+  );
+
+var
+  AreHidden: Boolean = False;
+
+procedure HideRepoVariables(Hide: Boolean);
+begin
+  AreHidden := Hide;
+end;
+
 function EnvVar(const Name: string): string;
 begin
+  if AreHidden then
+    for var Item in RepoVariables do
+      if Item = Name then
+        Exit('');
   Result := GetEnvironmentVariable(Name);
 end;
 
 function HasEnvVar(const Name: string): Boolean;
 begin
-  Result := GetEnvironmentVariable(Name) <> '';
+  Result := EnvVar(Name) <> '';
 end;
 
 function QuotePath(const Path: string; AlsoSpaces: Boolean): string;

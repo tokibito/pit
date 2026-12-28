@@ -148,6 +148,9 @@ begin
         else
           FNames.Add(Id, Text);
       end;
+  // The boundary of a shallow history
+  for var Id in FRepo.Objects.ShallowIds do
+    Add(Id, 'grafted');
   if not Head.IsZero then
     if Branch <> '' then
       Add(Head, 'HEAD -> ' + ShortRefName(Branch))

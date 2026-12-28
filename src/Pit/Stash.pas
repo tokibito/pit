@@ -182,6 +182,8 @@ begin
     raise EPit.CreateSilent(1);
   var Spec := TPathSpec.Create(Repo, Options.Paths);
   var Files := TWorkTree.Create(Repo);
+  // What has changed in submodules is not saved
+  Files.IgnoreInSubmodules := 'all';
   for var Entry in Index.Entries do
     Spec.Matches(Entry.Path);
   if Options.Untracked or Options.All then
@@ -281,9 +283,8 @@ end;
 // Adds a commit to the list
 procedure StoreStash(const Repo: TRepo; const Id: TOid; const Message: string);
 begin
-  if not Repo.Refs.HasLog(StashRef) then
-    // References outside of the branches only have a log when there is one
-    WriteText(Repo.GitPath('logs/' + StashRef), '');
+  // Its log is made whatever the configuration says
+  Repo.Refs.LoggedToo := StashRef;
   Repo.Refs.Update(StashRef, Id, Message);
 end;
 
@@ -419,8 +420,16 @@ begin
     for var Item in Wanted.Values do
     begin
       var Entry: TIndexEntry;
-      var IsKnown := Index.TryGet(Item.Path, Entry) and (Entry.Id = Item.Id) and
-          (Entry.Mode = Item.Mode);
+      var IsThere := Index.TryGet(Item.Path, Entry);
+      var IsKnown := IsThere and (Entry.Id = Item.Id) and (Entry.Mode = Item.Mode);
+      if IsThere and Entry.SkipWorktree then
+      begin
+        // Outside of a sparse checkout
+        Entry.Id := Item.Id;
+        Entry.Mode := Item.Mode;
+        Index.Put(Entry);
+        Continue;
+      end;
       if WithFiles then
       begin
         var NewMode: Integer;
@@ -600,8 +609,10 @@ begin
   var Current := WriteTreeOf(Index, Repo.Objects);
   var Options := Default(TMergeOptions);
   Options.Labels := Labels;
-  if Repo.Config.Get('merge.conflictstyle') = 'diff3' then
-    Options.Style := TConflictStyle.Diff3;
+  case Repo.Config.Get('merge.conflictstyle') of
+    'diff3': Options.Style := TConflictStyle.Diff3;
+    'zdiff3': Options.Style := TConflictStyle.ZDiff3;
+  end;
   var NewIndex := Current;
   if WithIndex and (IndexTree <> BaseTree) and (IndexTree <> Current) then
   begin
@@ -619,7 +630,9 @@ begin
   else
   begin
     var Merged := MergeTrees(Repo.Objects, BaseTree, Current, StashTree, Options);
-    TCheckout.Create(Repo, Index).Move(Current, Merged.Tree, TCheckoutReason.ByMerge);
+    var Checkout := TCheckout.Create(Repo, Index);
+    Checkout.Conflicts := Merged.Conflicted;
+    Checkout.Move(Current, Merged.Tree, TCheckoutReason.ByMerge);
     if not Quiet then
       for var Text in Merged.Messages do
         Emit(Text);
@@ -639,7 +652,12 @@ begin
       // What is staged stays so, and new files are added
       for var Change in DiffTrees(Repo.Objects, Current, Merged.Tree) do
         if Change.Status <> 'A' then
-          Index.Put(MakeEntry(Change.Path, Change.OldMode, Change.OldId));
+        begin
+          var Old := MakeEntry(Change.Path, Change.OldMode, Change.OldId);
+          var Entry: TIndexEntry;
+          Old.SkipWorktree := Index.TryGet(Change.Path, Entry) and Entry.SkipWorktree;
+          Index.Put(Old);
+        end;
   end;
   if WithIndex then
     TCheckout.Create(Repo, Index).ResetIndex(NewIndex);

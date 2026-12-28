@@ -17,6 +17,8 @@ type
     A, B, C, D: UInt64;
     class function Zero: TOid; static;
     class function FromBytes(const Bytes: TBytes; Offset: Integer): TOid; static;
+    // From a file read as numbers
+    class function FromWords(const Words: TArray<Cardinal>; Offset: Integer): TOid; static;
     class function TryParse(const Hex: string; out Value: TOid): Boolean; static;
     class function Parse(const Hex: string): TOid; static;
     // The digits at the offset of a text in bytes
@@ -25,11 +27,35 @@ type
     function ToHex: string;
     function Short(Digits: Integer = 7): string;
     procedure AppendTo(const Target: TByteBuilder);
+    // Puts the numbers of FromWords there
+    procedure ToWords(var Words: TArray<Cardinal>; Offset: Integer);
     function CompareTo(const Other: TOid): Integer;
     function GetHashCode: Int64;
     class operator Equal(const X, Y: TOid): Boolean;
     class operator NotEqual(const X, Y: TOid): Boolean;
     class operator LessThan(const X, Y: TOid): Boolean;
+  end;
+
+  // Sorted names in a file. They are made into numbers in blocks when they are needed, which takes
+  // a fraction of the time of reading them byte by byte.
+  TOidTable = class(TRefObject)
+  private
+    FData: TBytes;
+    FOffset: Integer;
+    FCount: Integer;
+    FBlocks: TArray<TArray<Cardinal>>;
+    function BlockOf(Position: Integer): TArray<Cardinal>;
+  public
+    // The table starts at the offset of the file
+    constructor Create(const Data: TBytes; Offset, ACount: Integer);
+    function At(Position: Integer): TOid;
+    // The first 32 bits
+    function HeadAt(Position: Integer): Cardinal;
+    // The first position from Low to High (which is not looked at) that is not below Id
+    function LowerBound(const Id: TOid; Low, High: Integer): Integer;
+    // The position, or -1
+    function Find(const Id: TOid): Integer;
+    property Count: Integer read FCount;
   end;
 
   // Computes object names and the checksums of files
@@ -58,6 +84,9 @@ function ObjectFormat: string;
 function IsObjectFormat(const Name: string): Boolean;
 function EmptyTree: TOid;
 function ChecksumOf(const Data: TBytes): TBytes;
+// The positions of the names in their order
+function SortedOrder(const Ids: TArray<TOid>): TArray<Integer>;
+procedure SortOids(var Ids: TArray<TOid>);
 
 // The value of a hexadecimal digit, or -1
 function HexDigit(C: Char): Integer;
@@ -65,6 +94,10 @@ function IsHex(const Text: string): Boolean;
 function BytesToHex(const Bytes: TBytes): string;
 
 implementation
+
+uses
+  Puy.Bytes,
+  System.Generics.Collections;
 
 const
   Digits = '0123456789abcdef';
@@ -108,6 +141,114 @@ begin
   if OidSize = 32 then
     Exit(TOid.Parse('6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'));
   Result := TOid.Parse('4b825dc642cb6eb9a060e54bf8d69288fbee4904');
+end;
+
+{ TOidTable }
+
+const
+  BlockBits = 8;
+
+constructor TOidTable.Create(const Data: TBytes; Offset, ACount: Integer);
+begin
+  inherited Create;
+  FData := Data;
+  FOffset := Offset;
+  FCount := ACount;
+  SetLength(FBlocks, ACount shr BlockBits + 1);
+end;
+
+function TOidTable.BlockOf(Position: Integer): TArray<Cardinal>;
+begin
+  var Block := Position shr BlockBits;
+  Result := FBlocks[Block];
+  if Result <> nil then
+    Exit;
+  var First := Block shl BlockBits;
+  var Size := FCount - First;
+  if Size > 1 shl BlockBits then
+    Size := 1 shl BlockBits;
+  Result := BytesToCardinals(
+    FData,
+    FOffset + First * OidSize,
+    Size * (OidSize shr 2),
+    TByteOrder.BigEndian
+  );
+  FBlocks[Block] := Result;
+end;
+
+function TOidTable.At(Position: Integer): TOid;
+begin
+  Result := TOid.FromWords(
+    BlockOf(Position),
+    (Position and (1 shl BlockBits - 1)) * (OidSize shr 2)
+  );
+end;
+
+function TOidTable.HeadAt(Position: Integer): Cardinal;
+begin
+  Result := BlockOf(Position)[(Position and (1 shl BlockBits - 1)) * (OidSize shr 2)];
+end;
+
+function TOidTable.LowerBound(const Id: TOid; Low, High: Integer): Integer;
+begin
+  var Head := Cardinal(Id.A shr 32);
+  if High - Low > 64 then
+  begin
+    // The names are spread evenly, so that the place can be guessed: all in the range have the
+    // same first byte (or the range is the whole table)
+    var Share := Int64(Head and $FFFFFF);
+    var Bits := 24;
+    if High - Low = FCount then
+    begin
+      Share := Int64(Head);
+      Bits := 32;
+    end;
+    var Guess := Low + Integer(Int64(High - Low) * Share shr Bits);
+    var Step := 8;
+    var Found := HeadAt(Guess);
+    if Found < Head then
+    begin
+      Low := Guess + 1;
+      while (Low + Step < High) and (HeadAt(Low + Step) < Head) do
+      begin
+        Inc(Low, Step + 1);
+        Step := 2 * Step;
+      end;
+      if (Low + Step < High) and (HeadAt(Low + Step) > Head) then
+        High := Low + Step;
+    end
+    else if Found > Head then
+    begin
+      High := Guess;
+      while (High - Step > Low) and (HeadAt(High - Step) > Head) do
+      begin
+        Dec(High, Step);
+        Step := 2 * Step;
+      end;
+      if (High - Step > Low) and (HeadAt(High - Step) < Head) then
+        Low := High - Step + 1;
+    end;
+  end;
+  while Low < High do
+  begin
+    var Middle := (Low + High) shr 1;
+    var Block := FBlocks[Middle shr BlockBits];
+    if Block = nil then
+      Block := BlockOf(Middle);
+    var Word := Block[(Middle and (1 shl BlockBits - 1)) * (OidSize shr 2)];
+    if (Word < Head) or (Word = Head) and (At(Middle).CompareTo(Id) < 0) then
+      Low := Middle + 1
+    else
+      High := Middle;
+  end;
+  Result := Low;
+end;
+
+function TOidTable.Find(const Id: TOid): Integer;
+begin
+  Result := LowerBound(Id, 0, FCount);
+  if (Result = FCount) or (At(Result) <> Id) then
+    Result := -1;
 end;
 
 { THasher }
@@ -156,6 +297,45 @@ begin
   Result := Hash.Bytes;
 end;
 
+function SortedOrder(const Ids: TArray<TOid>): TArray<Integer>;
+begin
+  // Numbers are sorted much faster than records with a comparer. The first bits of the names and
+  // the positions go into one number.
+  var Bits := 1;
+  while Length(Ids) shr Bits > 0 do
+    Inc(Bits);
+  var Mask := UInt64(1) shl Bits - 1;
+  var Keys: TArray<UInt64>;
+  SetLength(Keys, Length(Ids));
+  for var I := 0 to High(Ids) do
+    Keys[I] := Ids[I].A and not Mask or UInt64(I);
+  TArray.Sort<UInt64>(Keys);
+  SetLength(Result, Length(Ids));
+  for var I := 0 to High(Keys) do
+  begin
+    var Position := Integer(Keys[I] and Mask);
+    // The few names with the same first bits
+    var At := I;
+    while (At > 0) and (Keys[At - 1] and not Mask = Keys[I] and not Mask) and
+        (Ids[Position].CompareTo(Ids[Result[At - 1]]) < 0) do
+    begin
+      Result[At] := Result[At - 1];
+      Dec(At);
+    end;
+    Result[At] := Position;
+  end;
+end;
+
+procedure SortOids(var Ids: TArray<TOid>);
+begin
+  var Order := SortedOrder(Ids);
+  var Sorted: TArray<TOid>;
+  SetLength(Sorted, Length(Ids));
+  for var I := 0 to High(Order) do
+    Sorted[I] := Ids[Order[I]];
+  Ids := Sorted;
+end;
+
 function HexDigit(C: Char): Integer;
 begin
   case C of
@@ -202,6 +382,33 @@ begin
     Result.C := BE64(Bytes, Offset + 16);
     Result.D := BE64(Bytes, Offset + 24);
   end;
+end;
+
+class function TOid.FromWords(const Words: TArray<Cardinal>; Offset: Integer): TOid;
+begin
+  Result := Default(TOid);
+  Result.A := UInt64(Words[Offset]) shl 32 or UInt64(Words[Offset + 1]);
+  Result.B := UInt64(Words[Offset + 2]) shl 32 or UInt64(Words[Offset + 3]);
+  Result.C := UInt64(Words[Offset + 4]) shl 32;
+  if OidSize = 32 then
+  begin
+    Result.C := Result.C or UInt64(Words[Offset + 5]);
+    Result.D := UInt64(Words[Offset + 6]) shl 32 or UInt64(Words[Offset + 7]);
+  end;
+end;
+
+procedure TOid.ToWords(var Words: TArray<Cardinal>; Offset: Integer);
+begin
+  Words[Offset] := Cardinal(A shr 32);
+  Words[Offset + 1] := Cardinal(A and $FFFFFFFF);
+  Words[Offset + 2] := Cardinal(B shr 32);
+  Words[Offset + 3] := Cardinal(B and $FFFFFFFF);
+  Words[Offset + 4] := Cardinal(C shr 32);
+  if OidSize = 20 then
+    Exit;
+  Words[Offset + 5] := Cardinal(C and $FFFFFFFF);
+  Words[Offset + 6] := Cardinal(D shr 32);
+  Words[Offset + 7] := Cardinal(D and $FFFFFFFF);
 end;
 
 function ParseHex(const Hex: string; First, Count: Integer; out Value: UInt64): Boolean;
@@ -289,13 +496,12 @@ end;
 
 function TOid.ToHex: string;
 begin
-  // Faster than one loop over the digits that shifts by a variable amount
-  Result := IntToHex(Int64(A shr 32), 8) + IntToHex(Int64(A and $FFFFFFFF), 8) +
-      IntToHex(Int64(B shr 32), 8) + IntToHex(Int64(B and $FFFFFFFF), 8) +
-      IntToHex(Int64(C shr 32), 8);
+  // Faster than a loop over the digits
+  Result := IntToHex(Int64.Truncate(A), 16) + IntToHex(Int64.Truncate(B), 16);
   if OidSize = 32 then
-    Result := Result + IntToHex(Int64(C and $FFFFFFFF), 8) + IntToHex(Int64(D shr 32), 8) +
-        IntToHex(Int64(D and $FFFFFFFF), 8);
+    Result := Result + IntToHex(Int64.Truncate(C), 16) + IntToHex(Int64.Truncate(D), 16)
+  else
+    Result := Result + IntToHex(Int64(C shr 32), 8);
   Result := LowerCase(Result);
 end;
 
