@@ -39,6 +39,8 @@ type
     Filter: TFunc<TCommit, Boolean>;
     // The parents to go on with, when not all of them
     Follow: TFunc<TCommit, TArray<TOid>>;
+    // The same for the commits that are left out
+    FollowHidden: TFunc<TCommit, TArray<TOid>>;
   end;
 
 // The commits reachable from Tips but not from Hidden
@@ -48,8 +50,12 @@ function WalkCommits(
   const Options: TWalkOptions
 ): TArray<TCommit>;
 
-// All commits reachable from the tips
-function Reachable(const Objects: TObjectStore; const Tips: TArray<TOid>): THashSet<TOid>;
+// All commits reachable from the tips. Follow gives the parents to go on with
+function Reachable(
+  const Objects: TObjectStore;
+  const Tips: TArray<TOid>;
+  const Follow: TFunc<TCommit, TArray<TOid>> = nil
+): THashSet<TOid>;
 
 // The best common ancestors, the newest first
 function MergeBases(const Objects: TObjectStore; const A, B: TOid): TArray<TOid>;
@@ -116,7 +122,11 @@ begin
   end;
 end;
 
-function Reachable(const Objects: TObjectStore; const Tips: TArray<TOid>): THashSet<TOid>;
+function Reachable(
+  const Objects: TObjectStore;
+  const Tips: TArray<TOid>;
+  const Follow: TFunc<TCommit, TArray<TOid>>
+): THashSet<TOid>;
 begin
   Result := THashSet<TOid>.Create;
   var Pending := TVec<TOid>.Create;
@@ -124,10 +134,15 @@ begin
   while Pending.Count > 0 do
   begin
     var Id := Pending.Pop;
-    if Result.Add(Id) then
-      for var Parent in Objects.ReadCommit(Id).Parents do
-        if not Result.Contains(Parent) then
-          Pending.Add(Parent);
+    if not Result.Add(Id) then
+      Continue;
+    var Commit := Objects.ReadCommit(Id);
+    var Parents := Commit.Parents;
+    if Assigned(Follow) then
+      Parents := Follow(Commit);
+    for var Parent in Parents do
+      if not Result.Contains(Parent) then
+        Pending.Add(Parent);
   end;
 end;
 
@@ -185,7 +200,7 @@ function WalkCommits(
 ): TArray<TCommit>;
 begin
   var Found := TVec<TCommit>.Create;
-  var Seen := Reachable(Objects, Hidden);
+  var Seen := Reachable(Objects, Hidden, Options.FollowHidden);
   try
     var Queue := TCommitQueue.Create;
     for var Tip in Tips do

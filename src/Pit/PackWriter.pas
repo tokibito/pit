@@ -7,6 +7,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.Filters,
   Pit.Objects,
   Pit.Oid,
   Pit.Pack,
@@ -47,6 +48,15 @@ type
     class function Default: TPackSettings; static;
   end;
 
+  TCollectOptions = record
+    // Commits below which nothing is wanted, and below which the receiver has nothing, although it
+    // has the commits (shallow clones). Can be nil
+    CutTips, CutHidden: THashSet<TOid>;
+    Filter: TObjectFilter;
+    // Leave out what is not here instead of failing (partial clones)
+    SkipMissing: Boolean;
+  end;
+
 type
   TObjectVisitor = reference to procedure(const Id: TOid; const Item: TRawObject);
 
@@ -70,7 +80,12 @@ function SavePack(const Objects: TObjectStore; const Pack: TPackResult): string;
 // The objects that can be reached from Tips but not from Hidden. Tips can be of any kind.
 function CollectObjects(const Objects: TObjectStore; const Tips, Hidden: TArray<TOid>): TArray<
   TPackItem
->;
+>; overload;
+function CollectObjects(
+  const Objects: TObjectStore;
+  const Tips, Hidden: TArray<TOid>;
+  const Options: TCollectOptions
+): TArray<TPackItem>; overload;
 
 // The operations that make Target from Base, or an empty array when they take more than Limit
 function MakeDelta(const Base, Target: TBytes; Limit: Integer): TBytes;
@@ -463,7 +478,10 @@ end;
 
 procedure TPackBuilder.PlanReuse(const Plan: TPackEntryPlan);
 begin
-  for var Pack in FObjects.Packs do
+  var Packs := FObjects.Packs;
+  for var Store in FObjects.Alternates do
+    Packs := Packs + Store.Packs;
+  for var Pack in Packs do
   begin
     var Position := Pack.Find(Plan.Id);
     if Position < 0 then
@@ -526,6 +544,12 @@ begin
         if (Base = nil) or (Base.Kind <> Plan.Kind) then
           Break;
         if (Base.Depth >= FSettings.Depth) or (Limit < 8) or (Base.Size < Plan.Size div 32) then
+          Continue;
+        // An old delta that was taken over may need this object itself
+        var Below := Base.Base;
+        while (Below <> nil) and (Below <> Plan) do
+          Below := Below.Base;
+        if Below = Plan then
           Continue;
         if Contents[At] = nil then
           Contents[At] := FObjects.Read(Base.Id).Data;
@@ -694,6 +718,13 @@ function WritePack(
   const Settings: TPackSettings
 ): TPackResult;
 begin
+  if Objects.Promisor <> nil then
+  begin
+    var Ids: TArray<TOid> := [];
+    for var Item in Items do
+      Ids := Ids + [Item.Id];
+    Objects.Prefetch(Ids);
+  end;
   Result := TPackBuilder.Create(Objects, Settings).Run(Items);
 end;
 
@@ -969,121 +1000,242 @@ function CollectObjects(const Objects: TObjectStore; const Tips, Hidden: TArray<
   TPackItem
 >;
 begin
-  var Seen := THashSet<TOid>.Create;
-  var Found := TVec<TPackItem>.Create;
-  var Blobs := TVec<TPackItem>.Create;
-  var Trees := TVec<TPackItem>.Create;
-  try
-    var Add: TProc<TVec<TPackItem>, TOid, string> :=
-        procedure(List: TVec<TPackItem>; Id: TOid; Name: string)
-        begin
-          var Item := Default(TPackItem);
-          Item.Id := Id;
-          Item.Name := Name;
-          List.Add(Item);
-        end;
-    var AddTree: TProc<TOid, string, Boolean> := nil;
-    var Pending := TVec<TPackItem>.Create;
-    AddTree :=
-        procedure(Top: TOid; Name: string; IsHidden: Boolean)
-        begin
-          if not Seen.Add(Top) then
-            Exit;
-          Add(Pending, Top, Name);
-          while Pending.Count > 0 do
-          begin
-            var Current := Pending.Pop;
-            if not IsHidden then
-              Trees.Add(Current);
-            for var Entry in Objects.ReadTree(Current.Id) do
-            begin
-              if (Entry.Mode = ModeSubmodule) or not Seen.Add(Entry.Id) then
-                Continue;
-              if Entry.IsTree then
-                Add(Pending, Entry.Id, Entry.Name)
-              else if not IsHidden then
-                Add(Blobs, Entry.Id, Entry.Name);
-            end;
-          end;
-        end;
+  Result := CollectObjects(Objects, Tips, Hidden, Default(TCollectOptions));
+end;
 
-    // Sorts the tips by kind
-    var Commits: TArray<TOid> := [];
-    var HiddenCommits: TArray<TOid> := [];
-    var Visit: TProc<TOid, Boolean> :=
-        procedure(Id: TOid; IsHidden: Boolean)
-        begin
-          var Current := Id;
-          while True do
-          begin
-            var Kind: TObjectKind;
-            var Size: Integer;
-            if not Objects.TryHead(Current, Kind, Size) then
-              // The other side may name objects that are not here
-              if IsHidden then
-                Exit
-              else
-                raise EPit.CreateFmt('bad object %s', [Current.ToHex]);
-            case Kind of
-              TObjectKind.Commit:
-              begin
-                if IsHidden then
-                  HiddenCommits := HiddenCommits + [Current]
-                else
-                  Commits := Commits + [Current];
-                Exit;
-              end;
-              TObjectKind.Tag:
-              begin
-                if Seen.Add(Current) and not IsHidden then
-                  Add(Found, Current, '');
-                Current := Objects.ReadTag(Current).Target;
-              end;
-              TObjectKind.Tree:
-              begin
-                AddTree(Current, '', IsHidden);
-                Exit;
-              end;
-            else
-              if Seen.Add(Current) and not IsHidden then
-                Add(Blobs, Current, '');
-              Exit;
-            end;
-          end;
-        end;
-    for var Id in Hidden do
-      Visit(Id, True);
-    for var Id in Tips do
-      Visit(Id, False);
-
-    var Wanted := WalkCommits(Objects, Commits, HiddenCommits, Default(TWalkOptions));
-    // The files of the commits just below the wanted ones are there already
-    if Length(HiddenCommits) > 0 then
-    begin
-      var New := THashSet<TOid>.Create;
-      try
-        for var Commit in Wanted do
-          New.Add(Commit.Id);
-        for var Id in HiddenCommits do
-          AddTree(Objects.ReadCommit(Id).Tree, '', True);
-        for var Commit in Wanted do
-          for var Parent in Commit.Parents do
-            if not New.Contains(Parent) then
-              AddTree(Objects.ReadCommit(Parent).Tree, '', True);
-      finally
-        New.Free;
-      end;
-    end;
-    var Heads := TVec<TPackItem>.Create;
-    for var Commit in Wanted do
-    begin
-      Add(Heads, Commit.Id, '');
-      AddTree(Commit.Tree, '', False);
-    end;
-    Result := Heads.ToArray + Found.ToArray + Trees.ToArray + Blobs.ToArray;
-  finally
-    Seen.Free;
+type
+  // Goes through commits, trees and tags and remembers what it has seen
+  TCollector = class(TRefObject)
+  private
+    FObjects: TObjectStore;
+    FOptions: TCollectOptions;
+    FSeen: THashSet<TOid>;
+    // With a limit for the depth of trees: how deep each one was seen at the least
+    FDepths: TDictionary<TOid, Integer>;
+    FTags, FTrees, FBlobs: TVec<TPackItem>;
+    FCommits, FHiddenCommits: TArray<TOid>;
+    procedure AddTree(const Top: TOid; IsHidden, IsWanted: Boolean);
+    procedure AddBlob(const Id: TOid; const Name: string; Depth: Integer);
+    procedure AddTip(const Id: TOid; IsHidden: Boolean);
+    function Enter(const Id: TOid; Depth: Integer): Boolean;
+  public
+    constructor Create(const AObjects: TObjectStore; const AOptions: TCollectOptions);
+    destructor Destroy; override;
+    function Run(const Tips, Hidden: TArray<TOid>): TArray<TPackItem>;
   end;
+
+constructor TCollector.Create(const AObjects: TObjectStore; const AOptions: TCollectOptions);
+begin
+  inherited Create;
+  FObjects := AObjects;
+  FOptions := AOptions;
+  FSeen := THashSet<TOid>.Create;
+  FDepths := TDictionary<TOid, Integer>.Create;
+  FTags := TVec<TPackItem>.Create;
+  FTrees := TVec<TPackItem>.Create;
+  FBlobs := TVec<TPackItem>.Create;
+end;
+
+destructor TCollector.Destroy;
+begin
+  FSeen.Free;
+  FDepths.Free;
+  inherited Destroy;
+end;
+
+function ItemOf(const Id: TOid; const Name: string): TPackItem;
+begin
+  Result := Default(TPackItem);
+  Result.Id := Id;
+  Result.Name := Name;
+end;
+
+// Whether a tree has to be looked at: a new one, or one that is now less deep
+function TCollector.Enter(const Id: TOid; Depth: Integer): Boolean;
+begin
+  Result := FSeen.Add(Id);
+  if not FOptions.Filter.HasTreeDepth then
+    Exit;
+  var Old: Integer;
+  if not Result and FDepths.TryGetValue(Id, Old) and (Old > Depth) then
+    Result := True;
+  if Result then
+    FDepths.AddOrSetValue(Id, Depth);
+end;
+
+procedure TCollector.AddBlob(const Id: TOid; const Name: string; Depth: Integer);
+begin
+  if FOptions.SkipMissing and not FObjects.Exists(Id) then
+    Exit;
+  if not FOptions.Filter.IsEmpty then
+  begin
+    var Size := 0;
+    var Kind: TObjectKind;
+    if FOptions.Filter.NeedsSize then
+      FObjects.TryHead(Id, Kind, Size);
+    if not FOptions.Filter.AllowsBlob(Size, Depth) then
+    begin
+      // It may come again at a place that is not as deep
+      if FOptions.Filter.HasTreeDepth then
+        FSeen.Remove(Id);
+      Exit;
+    end;
+  end;
+  FBlobs.Add(ItemOf(Id, Name));
+end;
+
+procedure TCollector.AddTree(const Top: TOid; IsHidden, IsWanted: Boolean);
+begin
+  if not IsHidden and not IsWanted and not FOptions.Filter.AllowsTree(0) or
+      not Enter(Top, 0) then
+    Exit;
+  var Pending := TVec<TPackItem>.Create;
+  var Depths := TVec<Integer>.Create;
+  Pending.Add(ItemOf(Top, ''));
+  Depths.Add(0);
+  while Pending.Count > 0 do
+  begin
+    var Current := Pending.Pop;
+    var Depth := Depths.Pop;
+    if (FOptions.SkipMissing or IsHidden) and not FObjects.Exists(Current.Id) and
+        (Current.Id <> EmptyTree) then
+      Continue;
+    if not IsHidden and
+        (FOptions.Filter.AllowsTree(Depth) or IsWanted and (Current.Id = Top)) then
+      FTrees.Add(Current);
+    for var Entry in FObjects.ReadTree(Current.Id) do
+    begin
+      if Entry.Mode = ModeSubmodule then
+        Continue;
+      if Entry.IsTree then
+      begin
+        if not IsHidden and FOptions.Filter.HasTreeDepth and
+            (Depth + 1 >= FOptions.Filter.TreeDepth) then
+          Continue;
+        if not Enter(Entry.Id, Depth + 1) then
+          Continue;
+        Pending.Add(ItemOf(Entry.Id, Entry.Name));
+        Depths.Add(Depth + 1);
+      end
+      else if FSeen.Add(Entry.Id) and not IsHidden then
+        AddBlob(Entry.Id, Entry.Name, Depth + 1);
+    end;
+  end;
+end;
+
+// Follows a tag to its object
+procedure TCollector.AddTip(const Id: TOid; IsHidden: Boolean);
+begin
+  var Current := Id;
+  while True do
+  begin
+    var Kind: TObjectKind;
+    var Size: Integer;
+    if (IsHidden or FOptions.SkipMissing) and not FObjects.Exists(Current) or
+        not FObjects.TryHead(Current, Kind, Size) then
+      // The other side may name objects that are not here
+      if IsHidden or FOptions.SkipMissing then
+        Exit
+      else
+        raise EPit.CreateFmt('bad object %s', [Current.ToHex]);
+    case Kind of
+      TObjectKind.Commit:
+      begin
+        if IsHidden then
+          FHiddenCommits := FHiddenCommits + [Current]
+        else
+          FCommits := FCommits + [Current];
+        Exit;
+      end;
+      TObjectKind.Tag:
+      begin
+        if FSeen.Add(Current) and not IsHidden then
+          FTags.Add(ItemOf(Current, ''));
+        Current := FObjects.ReadTag(Current).Target;
+      end;
+      TObjectKind.Tree:
+      begin
+        AddTree(Current, IsHidden, True);
+        Exit;
+      end;
+    else
+      // What was asked for by its name is not left out
+      if FSeen.Add(Current) and not IsHidden then
+        FBlobs.Add(ItemOf(Current, ''));
+      Exit;
+    end;
+  end;
+end;
+
+function FollowUpTo(
+  const Cut: THashSet<TOid>;
+  const Objects: TObjectStore;
+  SkipMissing: Boolean
+): TFunc<TCommit, TArray<TOid>>;
+begin
+  if (Cut = nil) and not SkipMissing then
+    Exit(nil);
+  Result :=
+      function(Commit: TCommit): TArray<TOid>
+      begin
+        if (Cut <> nil) and Cut.Contains(Commit.Id) then
+          Exit([]);
+        Result := Commit.Parents;
+        if not SkipMissing then
+          Exit;
+        Result := [];
+        for var Parent in Commit.Parents do
+          if Objects.Exists(Parent) then
+            Result := Result + [Parent];
+      end;
+end;
+
+function TCollector.Run(const Tips, Hidden: TArray<TOid>): TArray<TPackItem>;
+begin
+  for var Id in Hidden do
+    AddTip(Id, True);
+  for var Id in Tips do
+    AddTip(Id, False);
+  var Walk := Default(TWalkOptions);
+  Walk.Follow := FollowUpTo(FOptions.CutTips, FObjects, FOptions.SkipMissing);
+  Walk.FollowHidden := FollowUpTo(FOptions.CutHidden, FObjects, FOptions.SkipMissing);
+  var Wanted := WalkCommits(FObjects, FCommits, FHiddenCommits, Walk);
+  // The files of the commits just below the wanted ones are there already
+  if Length(FHiddenCommits) > 0 then
+  begin
+    var New := THashSet<TOid>.Create;
+    try
+      for var Commit in Wanted do
+        New.Add(Commit.Id);
+      for var Id in FHiddenCommits do
+        AddTree(FObjects.ReadCommit(Id).Tree, True, False);
+      for var Commit in Wanted do
+        if (FOptions.CutTips = nil) or not FOptions.CutTips.Contains(Commit.Id) then
+          for var Parent in Commit.Parents do
+            if not New.Contains(Parent) and
+                (not FOptions.SkipMissing or FObjects.Exists(Parent)) then
+              AddTree(FObjects.ReadCommit(Parent).Tree, True, False);
+    finally
+      New.Free;
+    end;
+  end;
+  var Heads := TVec<TPackItem>.Create;
+  for var Commit in Wanted do
+  begin
+    if FOptions.Filter.Kind in [TObjectKind.Unknown, TObjectKind.Commit] then
+      Heads.Add(ItemOf(Commit.Id, ''));
+    AddTree(Commit.Tree, False, False);
+  end;
+  Result := Heads.ToArray + FTags.ToArray + FTrees.ToArray + FBlobs.ToArray;
+end;
+
+function CollectObjects(
+  const Objects: TObjectStore;
+  const Tips, Hidden: TArray<TOid>;
+  const Options: TCollectOptions
+): TArray<TPackItem>;
+begin
+  Result := TCollector.Create(Objects, Options).Run(Tips, Hidden);
 end;
 
 end.

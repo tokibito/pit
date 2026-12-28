@@ -16,14 +16,19 @@ uses
   Pit.Base,
   Pit.Basic,
   Pit.Branches,
+  Pit.Bundles,
   Pit.Command,
+  Pit.Credentials,
   Pit.Files,
   Pit.Maintenance,
   Pit.Merging,
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.Promisors,
+  Pit.RemoteCommands,
   Pit.Remotes,
+  Pit.Serving,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -32,6 +37,11 @@ begin
   RegisterBranches;
   RegisterMerging;
   RegisterRemotes;
+  RegisterRemoteCommands;
+  RegisterPromisors;
+  RegisterCredentials;
+  RegisterServing;
+  RegisterBundles;
   RegisterMaintenance;
   RegisterPlumbing;
 end;
