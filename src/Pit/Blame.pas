@@ -820,6 +820,9 @@ begin
       else if FArgs.Has('color-lines') and (I > 0) then
         Color := ParseColor(FRepo.Config.Get('color.blame.repeatedlines', 'cyan'));
       var DateText := FDates.Show(Time, Zone);
+      // A format of the user has at least ten columns, at the right
+      if FDates.Style = TDateStyle.Custom then
+        DateText := DateText.PadLeft(10);
       var Columns := DateWidth(FDates);
       if FArgs.Has('t') then
       begin
@@ -990,6 +993,9 @@ begin
   if Repo.Config.GetBool('log.mailmap', True) then
     Output.FMailmap := TMailmap.Create(Repo);
   Output.FDates := TDateMode.Parse(Args.Get('date', Repo.Config.Get('blame.date', 'iso')));
+  // annotate does not follow --date
+  if IsAnnotate then
+    Output.FDates := TDateMode.Parse('iso');
 
   // The commits in the way of --reverse
   var Final: TOrigin := nil;
