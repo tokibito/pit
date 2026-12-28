@@ -10,6 +10,7 @@ uses
   Pit.Index,
   Pit.Oid,
   Pit.Repo,
+  Pit.Sparse,
   Pit.WorkTree;
 
 type
@@ -27,6 +28,13 @@ type
     FUntracked: TVec<string>;
     // Untracked files that would be deleted
     FLost: TVec<string>;
+    // Nil when all files are wanted
+    FSparse: TSparse;
+    FLeftDirty: TArray<string>;
+    FConflicts: TArray<string>;
+    function IsWanted(const Path: string): Boolean;
+    // Writes the file and its entry, or only the entry when it is not wanted in the work tree
+    procedure PutFile(const Path: string; Mode: Integer; const Id: TOid);
     procedure CheckAbsent(const Path: string; const Ignored: TIgnoreTest);
     function IsClean(const Path: string): Boolean;
     procedure RaiseBlocked(Reason: TCheckoutReason);
@@ -44,7 +52,14 @@ type
     procedure ResetIndex(const NewTree: TOid);
     // Raises when files that are neither tracked nor ignored are at one of the paths
     procedure CheckUntracked(const Paths: TArray<string>; Reason: TCheckoutReason);
+    // Writes the files that are wanted but were left out, and removes the others. Files with
+    // changes stay (LeftDirty).
+    procedure ApplySparse;
     property Tree: TWorkTree read FTree;
+    property Sparse: TSparse read FSparse write FSparse;
+    property LeftDirty: TArray<string> read FLeftDirty;
+    // Paths that Move writes even outside of a sparse checkout, because they have conflicts
+    property Conflicts: TArray<string> read FConflicts write FConflicts;
   end;
 
 implementation
@@ -65,6 +80,55 @@ begin
   FDirty := TVec<string>.Create;
   FUntracked := TVec<string>.Create;
   FLost := TVec<string>.Create;
+  FSparse := LoadSparse(ARepo);
+end;
+
+function TCheckout.IsWanted(const Path: string): Boolean;
+begin
+  Result := (FSparse = nil) or FSparse.Includes(Path) or
+      TArray.Contains<string>(FConflicts, Path);
+end;
+
+procedure TCheckout.PutFile(const Path: string; Mode: Integer; const Id: TOid);
+begin
+  if IsWanted(Path) then
+  begin
+    FTree.ClearWay(Path);
+    FIndex.Put(FTree.WriteEntry(Path, Mode, Id));
+    Exit;
+  end;
+  var Old: TIndexEntry;
+  if FIndex.Contains(Path) and not (FIndex.TryGet(Path, Old) and Old.SkipWorktree) then
+    FTree.Remove(Path);
+  var Entry := MakeEntry(Path, Mode, Id);
+  Entry.SkipWorktree := True;
+  FIndex.Put(Entry);
+end;
+
+procedure TCheckout.ApplySparse;
+begin
+  FLeftDirty := [];
+  for var Item in FIndex.Entries do
+  begin
+    var IsHere := IsWanted(Item.Path);
+    if (Item.Stage > 0) or Item.IntentToAdd or (IsHere <> Item.SkipWorktree) then
+      Continue;
+    var Entry := Item;
+    if IsHere then
+    begin
+      FTree.ClearWay(Entry.Path);
+      FIndex.Put(FTree.WriteEntry(Entry.Path, Entry.Mode, Entry.Id));
+      Continue;
+    end;
+    if not IsClean(Entry.Path) then
+    begin
+      FLeftDirty := FLeftDirty + [Entry.Path];
+      Continue;
+    end;
+    FTree.Remove(Entry.Path);
+    Entry.SkipWorktree := True;
+    FIndex.Put(Entry);
+  end;
 end;
 
 function TCheckout.IsClean(const Path: string): Boolean;
@@ -233,11 +297,10 @@ begin
     FIndex.Remove(Path);
   end;
   for var Change in Written.ToArray do
-  begin
     // What may still be in the way is ignored
-    FTree.ClearWay(Change.Path);
-    FIndex.Put(FTree.WriteEntry(Change.Path, Change.NewMode, Change.NewId));
-  end;
+    PutFile(Change.Path, Change.NewMode, Change.NewId);
+  if FSparse <> nil then
+    ApplySparse;
   FIndex.MatchTrees(FRepo.Objects, NewTree);
   FIndex.ClearUndo;
 end;
@@ -273,9 +336,10 @@ begin
         Continue;
       end;
     end;
-    FTree.ClearWay(Item.Path);
-    FIndex.Put(FTree.WriteEntry(Item.Path, Item.Mode, Item.Id));
+    PutFile(Item.Path, Item.Mode, Item.Id);
   end;
+  if FSparse <> nil then
+    ApplySparse;
   FIndex.MatchTrees(FRepo.Objects, NewTree);
   FIndex.ClearUndo;
 end;
@@ -291,7 +355,11 @@ begin
     var Entry: TIndexEntry;
     if not FIndex.TryGet(Item.Path, Entry) or (Entry.Id <> Item.Id) or
         (Entry.Mode <> Item.Mode) then
+    begin
       Entry := MakeEntry(Item.Path, Item.Mode, Item.Id);
+      Entry.SkipWorktree := (FSparse <> nil) and not FSparse.Includes(Item.Path) and
+          not StateOf(FRepo.FullPath(Item.Path)).Exists;
+    end;
     Entry.IntentToAdd := False;
     Entries.Add(Entry);
   end;

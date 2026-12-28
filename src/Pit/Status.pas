@@ -65,6 +65,7 @@ uses
   Pit.Pack,
   Pit.Refs,
   Pit.Revisions,
+  Pit.Sparse,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -254,6 +255,21 @@ begin
     EmitLine(Text);
   end;
   OperationLines;
+  if IsSparse(FRepo) and (Length(Index.Entries) > 0) then
+  begin
+    var Skipped := 0;
+    for var Entry in Index.Entries do
+      if Entry.SkipWorktree then
+        Inc(Skipped);
+    if Index.WasSparse then
+      EmitLine('You are in a sparse checkout.'#10)
+    else
+      EmitLine(
+        'You are in a sparse checkout with ' +
+            (100 - 100 * Skipped div Length(Index.Entries)).ToString +
+            '% of tracked files present.'#10
+      );
+  end;
   if FRepo.HeadCommit.IsZero then
     if ForCommit then
       Emit(#10'Initial commit'#10#10)

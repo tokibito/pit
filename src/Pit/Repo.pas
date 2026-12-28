@@ -111,6 +111,8 @@ begin
   FPrefix := APrefix;
   FConfig := TConfig.Create;
   FConfig.LoadAll(AGitDir + '/config');
+  if FConfig.GetBool('extensions.worktreeconfig', False) then
+    FConfig.LoadFile(AGitDir + '/config.worktree');
   for var Item in Overrides do
   begin
     var Equal := Pos('=', Item);
@@ -131,6 +133,7 @@ begin
     raise EPit.Create('only the files backend of references is supported');
   FObjects := TObjectStore.Create(AGitDir + '/objects');
   var Settings := FConfig;
+  FObjects.IgnoresMulti := not FConfig.GetBool('core.multipackindex', True);
   FObjects.GraphTest :=
       function: Boolean
       begin

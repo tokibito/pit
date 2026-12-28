@@ -156,6 +156,8 @@ type
     // In the order of the path and the stage
     property Entries: TArray<TIndexEntry> read GetEntries;
     property Trees: TCachedTree read FTrees;
+    // Whether the file has directories in place of files outside of a sparse checkout
+    property WasSparse: Boolean read FWasSparse;
     // Whether trees were written that the file does not have
     property HasNewTrees: Boolean read FTreesChanged;
     // Of the file: 2 to 4. A new one can be set.

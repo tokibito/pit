@@ -31,6 +31,7 @@ uses
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Sparse,
   Pit.Status,
   Pit.WorkTree,
   Puy.Console,
@@ -45,7 +46,9 @@ procedure UpdateTracked(
   const Index: TIndex;
   const Tree: TWorkTree;
   const Spec: TPathSpec;
-  const Report: TProc<string>
+  const Report: TProc<string>;
+  // Leaves out what it does not allow
+  const Guard: TSparseGuard = nil
 );
 begin
   var Changes := Tree.Changes(Index, Spec, False);
@@ -60,6 +63,8 @@ begin
   SortChanges(Changes);
   for var Change in Changes do
   begin
+    if (Guard <> nil) and not Guard.Allows(Change.Path) then
+      Continue;
     var IsGone := Change.Status = 'D';
     if Change.Status = 'U' then
     begin
@@ -84,7 +89,7 @@ function RunAdd(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add'
+    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add sparse'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -121,6 +126,15 @@ begin
   end;
   for var Entry in Index.Entries do
     Spec.Matches(Entry.Path);
+  var Guard := TSparseGuard.Create(Repo, Index, Args.Has('sparse'));
+  Guard.CheckItems(Spec, Untracked);
+  var Allowed := TVec<string>.Create;
+  for var Path in Untracked do
+    if Guard.Allows(Path) then
+      Allowed.Add(Path)
+    else
+      Guard.Refuse(Path);
+  Untracked := Allowed.ToArray;
   var Refused: TArray<string> := [];
   for var Item in Spec.Items do
   begin
@@ -167,7 +181,7 @@ begin
   end;
 
   if not Args.Has('intent-to-add') then
-    UpdateTracked(Index, Tree, Spec, Report)
+    UpdateTracked(Index, Tree, Spec, Report, Guard)
   else
   begin
     // Contents are not stored, but files that are gone are taken out
@@ -205,6 +219,8 @@ begin
   end;
   if not Args.Has('dry-run') then
     Index.Save;
+  if Guard.Report then
+    Result := 1;
   if Length(Refused) > 0 then
   begin
     Note(
@@ -217,7 +233,7 @@ end;
 
 function RunRm(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'cached f|force r q|quiet n|dry-run ignore-unmatch');
+  var Args := TArgs.Create(Context.Arguments, 'cached f|force r q|quiet n|dry-run ignore-unmatch sparse');
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   if Length(Args.All) = 0 then
@@ -226,9 +242,14 @@ begin
   var Tree := TWorkTree.Create(Repo);
   var Spec := TPathSpec.Create(Repo, Args.All);
   var Paths := TVec<string>.Create;
+  var Guard := TSparseGuard.Create(Repo, Index, Args.Has('sparse'));
+  Guard.CheckItems(Spec, []);
   for var Entry in Index.Entries do
-    if Spec.Matches(Entry.Path) and ((Paths.Count = 0) or (Paths.Last <> Entry.Path)) then
+    if Spec.Matches(Entry.Path) and ((Paths.Count = 0) or (Paths.Last <> Entry.Path)) and
+        Guard.Allows(Entry.Path) then
       Paths.Add(Entry.Path);
+  if Guard.Report and (Paths.Count = 0) then
+    Exit(1);
   for var Item in Spec.Items do
   begin
     if not Item.Used and not Args.Has('ignore-unmatch') then
@@ -334,7 +355,7 @@ type
 
 function RunMv(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'f|force n|dry-run v|verbose k');
+  var Args := TArgs.Create(Context.Arguments, 'f|force n|dry-run v|verbose k sparse');
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
@@ -347,6 +368,7 @@ begin
   if not IntoDirectory and (Length(Names) > 2) then
     raise EPit.CreateFmt('destination ''%s'' is not a directory', [LastName]);
 
+  var Guard := TSparseGuard.Create(Repo, Index, Args.Has('sparse'));
   // Everything is checked first, so that a refusal leaves nothing half done
   var Steps := TVec<TMoveStep>.Create;
   for var I := 0 to High(Names) - 1 do
@@ -416,6 +438,18 @@ begin
       end
       else if Found.Exists and Args.Has('verbose') then
         Note('warning: overwriting ''' + Step.Target + '''');
+      if (Problem = '') and not Step.IsWhole then
+      begin
+        var IsAllowed := True;
+        for var Path in [Step.Source, Step.Target] do
+          if not Guard.Allows(Path) then
+          begin
+            Guard.Refuse(Path);
+            IsAllowed := False;
+          end;
+        if not IsAllowed then
+          Continue;
+      end;
       if Problem <> '' then
       begin
         if Args.Has('k') then
@@ -439,6 +473,8 @@ begin
             [Step.Source, Whole.Source]
           );
 
+  if Guard.Report then
+    Exit(1);
   Result := 0;
   var Failed: TArray<string> := [];
   for var Step in Accepted.ToArray do
@@ -456,6 +492,9 @@ begin
     begin
       // A link to a directory will do
       var Parent := ParentOf(Repo.FullPath(Step.Target));
+      // A place outside of a sparse checkout is not there
+      if Args.Has('sparse') and not Guard.InCheckout(Step.Target) then
+        MakeDirectories(Parent);
       if not IsDirectory(Parent) then
       begin
         if Args.Has('k') then
@@ -479,6 +518,9 @@ begin
       Index.Put(Moved);
     end;
   end;
+  // What was moved out of a sparse checkout leaves the work tree
+  if Args.Has('sparse') and not Args.Has('dry-run') then
+    TCheckout.Create(Repo, Index).ApplySparse;
   if not Args.Has('dry-run') then
     Index.Save;
 end;
@@ -1202,6 +1244,10 @@ begin
     Reader :=
         function(const Change: TChange): TBytes
         begin
+          // One that is left out of the work tree counts as unchanged
+          var Entry: TIndexEntry;
+          if Index.TryGet(Change.Path, Entry) and Entry.SkipWorktree then
+            Exit(Repo.Objects.ReadBlob(Entry.Id));
           Result := Tree.ReadContents(Change.Path, StateOf(Repo.FullPath(Change.Path)));
         end;
     if Length(Trees) = 1 then

@@ -51,6 +51,9 @@ procedure UpdateCommitGraph(
   Split: Boolean
 );
 
+// Removes a graph that has commits which are not there any more
+procedure DropStaleGraph(const Repo: TRepo);
+
 procedure RegisterGraph;
 
 implementation
@@ -525,6 +528,21 @@ begin
   if Split then
     Options.Split := TGraphSplit.Chain;
   WriteCommitGraph(Repo, GraphTips(Repo), Options);
+end;
+
+procedure DropStaleGraph(const Repo: TRepo);
+begin
+  var Graph := Repo.Objects.Graph;
+  if Graph = nil then
+    Exit;
+  for var I := 0 to Graph.Count - 1 do
+    if not Repo.Objects.Exists(Graph.IdAt(I)) then
+    begin
+      RemoveFile(Repo.Objects.Directory + '/info/commit-graph');
+      RemoveTree(Repo.Objects.Directory + '/info/commit-graphs');
+      Repo.Objects.ForgetCommits;
+      Exit;
+    end;
 end;
 
 { commit-graph }

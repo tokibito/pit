@@ -7,6 +7,7 @@ interface
 uses
   Pit.Base,
   Pit.CommitGraph,
+  Pit.MultiPack,
   Pit.Oid,
   Pit.Pack,
   System.Generics.Collections,
@@ -80,6 +81,11 @@ type
     FDirectory: string;
     FPacks: TArray<TPack>;
     FPacksLoaded: Boolean;
+    FMulti: TMultiPack;
+    // The packs by their numbers in the multi-pack-index, and those that are not in it
+    FMultiPacks: TArray<TPack>;
+    FOtherPacks: TArray<TPack>;
+    FIgnoresMulti: Boolean;
     FCommits: TDictionary<TOid, TCommit>;
     FCommitCount: Integer;
     FGraph: TCommitGraph;
@@ -94,7 +100,7 @@ type
     procedure StoreLoose(const Id: TOid; Kind: TObjectKind; const Data: TBytes);
     function TryReadLoose(const Id: TOid; out Item: TRawObject): Boolean;
     function LooseNames(First: Integer): TArray<TOid>;
-    function FindPacked(const Id: TOid; out Pack: TPack): Integer;
+    procedure LoadPacks;
     function GetGraph: TCommitGraph;
     function CommitAt(Position: Integer): TCommit;
     function ParentsAt(Position: Integer): TArray<TOid>;
@@ -103,6 +109,8 @@ type
     destructor Destroy; override;
     // Forgets which packs there are
     procedure Reload;
+    // Where the object is in Pack, or -1
+    function FindPacked(const Id: TOid; out Pack: TPack): Int64;
     function Exists(const Id: TOid): Boolean;
     function TryRead(const Id: TOid; out Item: TRawObject): Boolean;
     function Read(const Id: TOid): TRawObject;
@@ -131,6 +139,10 @@ type
     function PathOfLoose(const Id: TOid): string;
     property Directory: string read FDirectory;
     property Packs: TArray<TPack> read GetPacks;
+    // Whether the multi-pack-index is left alone (core.multiPackIndex)
+    property IgnoresMulti: Boolean read FIgnoresMulti write FIgnoresMulti;
+    // Nil when there is none
+    property Multi: TMultiPack read FMulti;
     // Nil when there is none
     property Graph: TCommitGraph read GetGraph;
     // Whether the commit graph may be used: it has what the commits say, not what a shallow
@@ -492,6 +504,8 @@ end;
 procedure TObjectStore.Reload;
 begin
   FPacksLoaded := False;
+  for var Pack in FPacks do
+    Pack.Close;
   FPacks := [];
   FLoose.Clear;
 end;
@@ -507,35 +521,99 @@ begin
   Result := LoosePath(Id);
 end;
 
+procedure TObjectStore.LoadPacks;
+begin
+  if FPacksLoaded then
+    Exit;
+  FPacksLoaded := True;
+  FPacks := [];
+  FOtherPacks := [];
+  FMultiPacks := [];
+  FMulti := nil;
+  var Folder := FDirectory + '/pack';
+  if not DirectoryExists(Folder) then
+    Exit;
+  var ByName := TDictionary<string, TPack>.Create;
+  try
+    var Entries := TFileSystem.Host.ListDirectory(Folder);
+    var HasMulti := False;
+    for var Entry in Entries do
+      if Entry.Name.EndsWith('.pack') then
+        ByName.Add(Entry.Name.Substring(0, Length(Entry.Name) - 5), nil)
+      else if Entry.Name = 'multi-pack-index' then
+        HasMulti := not FIgnoresMulti;
+    for var Entry in Entries do
+      if Entry.Name.EndsWith('.idx') then
+      begin
+        var Name := Entry.Name.Substring(0, Length(Entry.Name) - 4);
+        if ByName.ContainsKey(Name) then
+        begin
+          var Pack := TPack.Create(Folder + '/' + Name, Self);
+          FPacks := FPacks + [Pack];
+          ByName[Name] := Pack;
+        end;
+      end;
+    if HasMulti then
+      try
+        FMulti := TMultiPack.Create(Folder + '/multi-pack-index');
+      except
+        // The indexes of the packs have it all
+        on E: EPit do
+          WriteLn(ErrOutput, E.Prefix, E.Message);
+      end;
+    if FMulti = nil then
+    begin
+      FOtherPacks := FPacks;
+      Exit;
+    end;
+    for var Name in FMulti.PackNames do
+    begin
+      var Pack: TPack;
+      if not ByName.TryGetValue(Name, Pack) then
+        Pack := nil;
+      FMultiPacks := FMultiPacks + [Pack];
+      if Pack <> nil then
+        ByName[Name] := nil;
+    end;
+    for var Pack in ByName.Values do
+      if Pack <> nil then
+        FOtherPacks := FOtherPacks + [Pack];
+  finally
+    ByName.Free;
+  end;
+end;
+
 function TObjectStore.GetPacks: TArray<TPack>;
 begin
-  if not FPacksLoaded then
-  begin
-    FPacksLoaded := True;
-    FPacks := [];
-    var Folder := FDirectory + '/pack';
-    if DirectoryExists(Folder) then
-      for var Entry in TFileSystem.Host.ListDirectory(Folder) do
-        if Entry.Name.EndsWith('.idx') then
-        begin
-          var Path := Folder + '/' + Entry.Name.Substring(0, Length(Entry.Name) - 4);
-          if FileExists(Path + '.pack') then
-            FPacks := FPacks + [TPack.Create(Path, Self)];
-        end;
-  end;
+  LoadPacks;
   Result := FPacks;
 end;
 
-function TObjectStore.FindPacked(const Id: TOid; out Pack: TPack): Integer;
+function TObjectStore.FindPacked(const Id: TOid; out Pack: TPack): Int64;
 begin
-  for var Candidate in GetPacks do
+  LoadPacks;
+  if FMulti <> nil then
   begin
-    var Position := Candidate.Find(Id);
+    var Position := FMulti.Find(Id);
     if Position >= 0 then
     begin
-      Pack := Candidate;
-      Exit(Position);
+      var Number: Integer;
+      FMulti.LocationOf(Position, Number, Result);
+      Pack := FMultiPacks[Number];
+      if Pack <> nil then
+        Exit;
     end;
+  end;
+  for var I := 0 to High(FOtherPacks) do
+  begin
+    var Position := FOtherPacks[I].Find(Id);
+    if Position < 0 then
+      Continue;
+    Pack := FOtherPacks[I];
+    // The next one is probably in the same pack
+    if I > 0 then
+      Exchange(FOtherPacks, 0, I);
+    Exit(Pack.OffsetAt(Position));
   end;
   Pack := nil;
   Result := -1;
@@ -600,10 +678,10 @@ end;
 function TObjectStore.TryRead(const Id: TOid; out Item: TRawObject): Boolean;
 begin
   var Pack: TPack;
-  var Position := FindPacked(Id, Pack);
-  if Position >= 0 then
+  var Offset := FindPacked(Id, Pack);
+  if Offset >= 0 then
   begin
-    Item := Pack.ReadAt(Pack.OffsetAt(Position));
+    Item := Pack.ReadAt(Offset);
     Exit(True);
   end;
   Result := TryReadLoose(Id, Item);
@@ -618,6 +696,10 @@ end;
 
 function TObjectStore.Read(const Id: TOid): TRawObject;
 begin
+  if TryRead(Id, Result) then
+    Exit;
+  // Another process may have packed the objects since the packs were looked at
+  Reload;
   if not TryRead(Id, Result) then
     raise EPit.CreateFmt('unable to read %s', [Id.ToHex]);
 end;
@@ -643,10 +725,10 @@ begin
   Kind := TObjectKind.Unknown;
   Size := 0;
   var Pack: TPack;
-  var Position := FindPacked(Id, Pack);
-  if Position >= 0 then
+  var Offset := FindPacked(Id, Pack);
+  if Offset >= 0 then
   begin
-    Kind := Pack.HeadAt(Pack.OffsetAt(Position), Size);
+    Kind := Pack.HeadAt(Offset, Size);
     Exit(True);
   end;
   var Path := LoosePath(Id);
@@ -679,13 +761,7 @@ procedure TObjectStore.StoreLoose(const Id: TOid; Kind: TObjectKind; const Data:
 begin
   var Path := LoosePath(Id);
   MakeDirectories(ParentOf(Path));
-  var Target := TMemoryStream.Create;
-  var Stream := TZCompressionStream.Create(TZCompressionLevel.zcDefault, Target);
-  var Header := BytesOf(KindNames[Kind] + ' ' + Length(Data).ToString + #0);
-  Stream.WriteBuffer(Header, 0, Length(Header));
-  Stream.WriteBuffer(Data, 0, Length(Data));
-  Stream.Close;
-  WriteFile(Path, Target.ToBytes);
+  WriteFile(Path, Deflate(BytesOf(KindNames[Kind] + ' ' + Length(Data).ToString + #0) + Data));
   SetReadOnly(Path);
   if FLoose.ContainsKey(Integer(Id.A shr 56)) then
     FLoose.Remove(Integer(Id.A shr 56));

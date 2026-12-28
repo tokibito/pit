@@ -27,6 +27,8 @@ type
     function ToHex: string;
     function Short(Digits: Integer = 7): string;
     procedure AppendTo(const Target: TByteBuilder);
+    // Puts the numbers of FromWords there
+    procedure ToWords(var Words: TArray<Cardinal>; Offset: Integer);
     function CompareTo(const Other: TOid): Integer;
     function GetHashCode: Int64;
     class operator Equal(const X, Y: TOid): Boolean;
@@ -80,6 +82,8 @@ function ObjectFormat: string;
 function IsObjectFormat(const Name: string): Boolean;
 function EmptyTree: TOid;
 function ChecksumOf(const Data: TBytes): TBytes;
+// The positions of the names in their order
+function SortedOrder(const Ids: TArray<TOid>): TArray<Integer>;
 procedure SortOids(var Ids: TArray<TOid>);
 
 // The value of a hexadecimal digit, or -1
@@ -91,8 +95,7 @@ implementation
 
 uses
   Puy.Bytes,
-  System.Generics.Collections,
-  System.Generics.Defaults;
+  System.Generics.Collections;
 
 const
   Digits = '0123456789abcdef';
@@ -250,39 +253,43 @@ begin
   Result := Hash.Bytes;
 end;
 
-procedure SortOids(var Ids: TArray<TOid>);
+function SortedOrder(const Ids: TArray<TOid>): TArray<Integer>;
 begin
-  // Numbers are sorted much faster than records with a comparer, and hardly any names have the same
-  // first 64 bits
+  // Numbers are sorted much faster than records with a comparer. The first bits of the names and
+  // the positions go into one number.
+  var Bits := 1;
+  while Length(Ids) shr Bits > 0 do
+    Inc(Bits);
+  var Mask := UInt64(1) shl Bits - 1;
   var Keys: TArray<UInt64>;
   SetLength(Keys, Length(Ids));
-  var ByKey := TDictionary<UInt64, TOid>.Create(Length(Ids));
-  try
-    var IsUnique := True;
-    for var I := 0 to High(Ids) do
+  for var I := 0 to High(Ids) do
+    Keys[I] := Ids[I].A and not Mask or UInt64(I);
+  TArray.Sort<UInt64>(Keys);
+  SetLength(Result, Length(Ids));
+  for var I := 0 to High(Keys) do
+  begin
+    var Position := Integer(Keys[I] and Mask);
+    // The few names with the same first bits
+    var At := I;
+    while (At > 0) and (Keys[At - 1] and not Mask = Keys[I] and not Mask) and
+        (Ids[Position].CompareTo(Ids[Result[At - 1]]) < 0) do
     begin
-      Keys[I] := Ids[I].A;
-      IsUnique := ByKey.TryAdd(Keys[I], Ids[I]) and IsUnique;
+      Result[At] := Result[At - 1];
+      Dec(At);
     end;
-    if IsUnique then
-    begin
-      TArray.Sort<UInt64>(Keys);
-      for var I := 0 to High(Keys) do
-        Ids[I] := ByKey[Keys[I]];
-      Exit;
-    end;
-  finally
-    ByKey.Free;
+    Result[At] := Position;
   end;
-  TArray.Sort<TOid>(
-    Ids,
-    TComparer<TOid>.Construct(
-      function(const X, Y: TOid): Integer
-      begin
-        Result := X.CompareTo(Y);
-      end
-    )
-  );
+end;
+
+procedure SortOids(var Ids: TArray<TOid>);
+begin
+  var Order := SortedOrder(Ids);
+  var Sorted: TArray<TOid>;
+  SetLength(Sorted, Length(Ids));
+  for var I := 0 to High(Order) do
+    Sorted[I] := Ids[Order[I]];
+  Ids := Sorted;
 end;
 
 function HexDigit(C: Char): Integer;
@@ -344,6 +351,20 @@ begin
     Result.C := Result.C or UInt64(Words[Offset + 5]);
     Result.D := UInt64(Words[Offset + 6]) shl 32 or UInt64(Words[Offset + 7]);
   end;
+end;
+
+procedure TOid.ToWords(var Words: TArray<Cardinal>; Offset: Integer);
+begin
+  Words[Offset] := Cardinal(A shr 32);
+  Words[Offset + 1] := Cardinal(A and $FFFFFFFF);
+  Words[Offset + 2] := Cardinal(B shr 32);
+  Words[Offset + 3] := Cardinal(B and $FFFFFFFF);
+  Words[Offset + 4] := Cardinal(C shr 32);
+  if OidSize = 20 then
+    Exit;
+  Words[Offset + 5] := Cardinal(C and $FFFFFFFF);
+  Words[Offset + 6] := Cardinal(D shr 32);
+  Words[Offset + 7] := Cardinal(D and $FFFFFFFF);
 end;
 
 function ParseHex(const Hex: string; First, Count: Integer; out Value: UInt64): Boolean;

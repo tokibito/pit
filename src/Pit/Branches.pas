@@ -505,7 +505,8 @@ begin
     begin
       for var Entry in Index.Entries do
       begin
-        if not Spec.Matches(Entry.Path) then
+        // One that is not in the work tree on purpose is not looked at
+        if Entry.SkipWorktree or not Spec.Matches(Entry.Path) then
           Continue;
         if Entry.Stage = 0 then
         begin
@@ -535,11 +536,17 @@ begin
     else
     begin
       for var Item in FlattenTree(Repo.Objects, Options.Tree) do
+      begin
+        var Old: TIndexEntry;
+        if Index.TryGet(Item.Path, Old) and Old.SkipWorktree and (Old.Id = Item.Id) and
+            (Old.Mode = Item.Mode) then
+          Continue;
         if Spec.Matches(Item.Path) then
         begin
           Wanted.Add(MakeEntry(Item.Path, Item.Mode, Item.Id));
           Names.Add(Item.Path);
         end;
+      end;
       // A path that is only in the index is known too
       if Options.Exact then
         for var Entry in Index.Entries do

@@ -15,6 +15,7 @@ uses
   Pit.Command,
   Pit.Config,
   Pit.Files,
+  Pit.GraphWriter,
   Pit.History,
   Pit.Index,
   Pit.Merging,
@@ -27,6 +28,8 @@ uses
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Sparse,
+  Pit.SparseCheckout,
   Pit.Transport,
   Pit.Wild,
   System.Generics.Collections,
@@ -567,6 +570,7 @@ begin
       Options.Remote := Name;
       Result := Result or DoFetch(Repo, Context.Directory, Options);
     end;
+    UpdateCommitGraph(Repo, 'fetch.writecommitgraph', False, True);
     Exit;
   end;
   Result := DoFetch(
@@ -574,6 +578,7 @@ begin
     Context.Directory,
     FetchOptionsOf(Repo, Args, Context.Arguments, 'fetch')
   );
+  UpdateCommitGraph(Repo, 'fetch.writecommitgraph', False, True);
 end;
 
 function RunPull(const Context: TContext): Integer;
@@ -665,7 +670,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'q|quiet bare n|no-checkout b|branch= o|origin= no-local l|local tags v|verbose ' +
-        'depth= no-single-branch mirror progress c|config='
+        'depth= no-single-branch mirror progress c|config= sparse'
   );
   if Args.Has('depth') or Args.Has('mirror') then
     raise EPit.CreateError('--depth and --mirror are not supported', 129);
@@ -825,6 +830,8 @@ begin
       Note('warning: remote HEAD refers to nonexistent ref, unable to checkout.');
       Exit;
     end;
+    if Args.Has('sparse') then
+      StartSparse(Repo);
     var Commit := Repo.Objects.Peel(HeadId, TObjectKind.Commit);
     if HeadBranch.StartsWith('refs/heads/') then
     begin
@@ -837,7 +844,10 @@ begin
     if not Args.Has('no-checkout') then
     begin
       var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-      TCheckout.Create(Repo, Index).Force(Repo.Objects.ReadCommit(Commit).Tree);
+      var Checkout := TCheckout.Create(Repo, Index);
+      if Args.Has('sparse') then
+        Checkout.Sparse := TSparse.Create(ConeLines([]), True);
+      Checkout.Force(Repo.Objects.ReadCommit(Commit).Tree);
       Index.Save;
     end;
   except

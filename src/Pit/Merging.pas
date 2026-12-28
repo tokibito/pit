@@ -58,6 +58,7 @@ function ApplyMerge(const Repo: TRepo; const Merged: TTreeMerge): Boolean;
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Checkout := TCheckout.Create(Repo, Index);
+  Checkout.Conflicts := Merged.Conflicted;
   Checkout.Move(Repo.HeadTree, Merged.Tree, TCheckoutReason.ByMerge);
   for var Path in Merged.Conflicted do
     Index.Remove(Path);
@@ -107,6 +108,13 @@ begin
       var Entry: TIndexEntry;
       if Index.TryGet(Item.Path, Entry) and (Entry.Id = Item.Id) and (Entry.Mode = Item.Mode) then
         Continue;
+      if Entry.SkipWorktree then
+      begin
+        Entry.Id := Item.Id;
+        Entry.Mode := Item.Mode;
+        Index.Put(Entry);
+        Continue;
+      end;
       Tree.ClearWay(Item.Path);
       Index.Put(Tree.WriteEntry(Item.Path, Item.Mode, Item.Id));
     end;
@@ -585,7 +593,9 @@ begin
   var Merged := MergeTrees(Repo.Objects, Base, OldTree, Theirs, MergeSettings);
   if Options.NoCommit then
   begin
-    TCheckout.Create(Repo, Index).Move(OldTree, Merged.Tree, TCheckoutReason.ByMerge);
+    var Checkout := TCheckout.Create(Repo, Index);
+    Checkout.Conflicts := Merged.Conflicted;
+    Checkout.Move(OldTree, Merged.Tree, TCheckoutReason.ByMerge);
     for var Path in Merged.Conflicted do
       Index.Remove(Path);
     for var Entry in Merged.Stages do

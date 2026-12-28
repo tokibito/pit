@@ -21,10 +21,13 @@ uses
   Pit.GraphWriter,
   Pit.Maintenance,
   Pit.Merging,
+  Pit.MultiPackWriter,
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
   Pit.Remotes,
+  Pit.Repacking,
+  Pit.SparseCheckout,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -36,6 +39,9 @@ begin
   RegisterMaintenance;
   RegisterPlumbing;
   RegisterGraph;
+  RegisterMultiPack;
+  RegisterRepacking;
+  RegisterSparse;
 end;
 
 function UsageText: string;

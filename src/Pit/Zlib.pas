@@ -36,16 +36,14 @@ implementation
 
 uses
   Pit.Base,
+  Puy.Bytes,
   System.Generics.Collections,
   System.Math;
 
 function Deflate(const Data: TBytes; Level: TZCompressionLevel): TBytes;
 begin
-  var Target := TMemoryStream.Create;
-  var Stream := TZCompressionStream.Create(Level, Target);
-  Stream.WriteBuffer(Data, 0, Length(Data));
-  Stream.Close;
-  Result := Target.ToBytes;
+  // Many times faster than a stream for small data
+  ZCompress(Data, Result, Level);
 end;
 
 function InflateSized(const Source: TStream; Size: Integer): TBytes;
@@ -388,6 +386,38 @@ const
   // B grows by at most 255 * n * (n + 1) / 2
   MaxSmallSize = 4000;
 
+// Expands the start of Part, which must have exactly Size bytes of contents. Stop is where the
+// stream ends. Returns False when that cannot be told: the library does not say it, except for its
+// streams, which take several times as long. But the stream ends with the checksum of the contents,
+// so its end is where these four bytes are, when they are there only once.
+function TryInflateWhole(
+  const Part: TBytes;
+  Size: Integer;
+  var Target: TBytes;
+  out Stop: Integer
+): Boolean;
+begin
+  Stop := 0;
+  try
+    ZDecompress(Part, Target);
+  except
+    // The part was too short, or the data is damaged: the stream tells
+    on EZLibError do
+      Exit(False);
+  end;
+  if Length(Target) <> Size then
+    Exit(False);
+  // Data that is only stored has the same checksum at its end
+  var Stored: TBytes;
+  ZCompress(Target, Stored, TZCompressionLevel.zcNone);
+  var Checksum := Copy(Stored, Length(Stored) - 4, 4);
+  var At := BytesIndexOf(Part, Checksum, 2);
+  if (At < 0) or (BytesIndexOf(Part, Checksum, At + 1) >= 0) then
+    Exit(False);
+  Stop := At + 4;
+  Result := True;
+end;
+
 function InflateAt(const Source: TBytes; var Offset: Integer; Limit, Size: Integer): TBytes;
 begin
   Result := nil;
@@ -397,7 +427,14 @@ begin
   var Part := Min(Limit - Offset, Size + Size div 1000 + 128);
   while True do
   begin
-    var Stream := TBytesStream.Create(Copy(Source, Offset, Part));
+    var Data := Copy(Source, Offset, Part);
+    var Stop: Integer;
+    if TryInflateWhole(Data, Size, Result, Stop) then
+    begin
+      Inc(Offset, Stop);
+      Exit;
+    end;
+    var Stream := TBytesStream.Create(Data);
     try
       Result := InflateSized(Stream, Size);
       Inc(Offset, Integer(Stream.Position));
