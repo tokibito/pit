@@ -628,7 +628,7 @@ begin
     Text := Text + #9'bare = true'#10
   else
     Text := Text + #9'bare = false'#10#9'logallrefupdates = true'#10;
-  if IsWindows and not Bare then
+  if IsWindows then
     Text := Text + #9'symlinks = false'#10;
   if IsWindows or IsMacOS then
     Text := Text + #9'ignorecase = true'#10;

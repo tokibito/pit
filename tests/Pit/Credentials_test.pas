@@ -7,6 +7,7 @@ implementation
 uses
   Pit.Config,
   Pit.Harness,
+  Pit.Platform,
   Pit.RefSpecs,
   Pit.Twin,
   Pit.Urls,
@@ -214,6 +215,9 @@ end;
 [Test]
 procedure RemembersPasswordsForAWhile;
 begin
+  // The helper needs sockets of Unix
+  if IsWindows then
+    Exit;
   var Box := TSandbox.Create;
   Box.SetVariable('XDG_CACHE_HOME', Box.PathOf('cache'));
   var Helper: TArray<string> := ['-c', 'credential.helper=cache --timeout=30', 'credential'];

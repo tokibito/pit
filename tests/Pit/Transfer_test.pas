@@ -9,6 +9,7 @@ implementation
 
 uses
   Pit.Harness,
+  Pit.Platform,
   Pit.Twin,
   Puy.Process,
   Puy.Testing,
@@ -585,10 +586,11 @@ begin
     '#!/bin/sh'#10'for a; do :; done'#10'echo "ssh $GIT_PROTOCOL $*" | sed "s/''.*//" >&2'#10 +
         'exec sh -c "$a"'#10
   );
-  TFile.SetPermissions(
-    Twin.Box.PathOf('ssh'),
-    [TFilePermission.fpOwnerRead, TFilePermission.fpOwnerWrite, TFilePermission.fpOwnerExecute]
-  );
+  if not IsWindows then
+    TFile.SetPermissions(
+      Twin.Box.PathOf('ssh'),
+      [TFilePermission.fpOwnerRead, TFilePermission.fpOwnerWrite, TFilePermission.fpOwnerExecute]
+    );
   Twin.Box.SetVariable('GIT_SSH_COMMAND', Twin.Box.PathOf('ssh'));
   Twin.Run(
     Source +
