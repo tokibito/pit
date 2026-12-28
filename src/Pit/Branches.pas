@@ -29,9 +29,11 @@ uses
   Pit.Base,
   Pit.Changes,
   Pit.Checkout,
+  Pit.Color,
   Pit.Command,
   Pit.Committing,
   Pit.Config,
+  Pit.DiffOptions,
   Pit.Files,
   Pit.Format,
   Pit.History,
@@ -785,6 +787,7 @@ end;
 
 procedure ListBranches(const Repo: TRepo; const Args: TArgs);
 begin
+  var Colors := TColors.Create(Repo.Config, WantsColor(Repo.Config, 'branch', ColorChoice(Args)));
   var Head := Repo.Refs.HeadBranch;
   var Groups: TArray<string> := ['refs/heads/'];
   if Args.Has('remotes') then
@@ -795,6 +798,8 @@ begin
   var Ids := TVec<TOid>.Create;
   var Marks := TVec<string>.Create;
   var Upstreams := TVec<string>.Create;
+  // The names of their colors
+  var Slots := TVec<string>.Create;
   var Detached: TArray<TRef> := [];
   if (Head = '') and not Args.Has('remotes') and not Repo.HeadCommit.IsZero and
       (Length(Args.All) = 0) then
@@ -816,6 +821,7 @@ begin
     Ids.Add(Repo.HeadCommit);
     Marks.Add('* ');
     Upstreams.Add('');
+    Slots.Add('branch.current');
   end;
   for var Group in Groups do
     for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group)) do
@@ -840,6 +846,12 @@ begin
       Lines.Add(Text);
       Ids.Add(Item.Id);
       Marks.Add(Mark);
+      if Mark = '* ' then
+        Slots.Add('branch.current')
+      else if Group = 'refs/remotes/' then
+        Slots.Add('branch.remote')
+      else
+        Slots.Add('branch.local');
       if Group = 'refs/heads/' then
         Upstreams.Add(UpstreamOf(Repo, ShortRefName(Item.Name)))
       else
@@ -853,7 +865,7 @@ begin
   begin
     if not Args.Has('verbose') or Lines[I].Contains(' -> ') then
     begin
-      EmitLine(Marks[I] + Lines[I]);
+      EmitLine(Marks[I] + Colors.Start(Slots[I]) + Lines[I] + Colors.Stop);
       Continue;
     end;
     var Note := '';
@@ -877,13 +889,14 @@ begin
       end;
     if (Length(Args.GetAll('verbose')) > 1) and (Upstreams[I] <> '') then
       if Note = '' then
-        Note := ShortRefName(Upstreams[I])
+        Note := Colors.Paint('branch.upstream', ShortRefName(Upstreams[I]))
       else
-        Note := ShortRefName(Upstreams[I]) + ': ' + Note;
+        Note := Colors.Paint('branch.upstream', ShortRefName(Upstreams[I])) + ': ' + Note;
     if Note <> '' then
       Note := '[' + Note + '] ';
     EmitLine(
-      Marks[I] + Lines[I].PadRight(Width) + ' ' + Repo.Objects.Abbreviate(Ids[I]) + ' ' + Note +
+      Marks[I] + Colors.Start(Slots[I]) + Lines[I].PadRight(Width) + Colors.Stop + ' ' +
+          Repo.Objects.Abbreviate(Ids[I]) + ' ' + Note +
           Repo.Objects.ReadCommit(Ids[I]).Subject
     );
   end;
@@ -1000,7 +1013,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'a|all r|remotes l|list v|verbose show-current d|delete D m|move M f|force q|quiet ' +
-        't|track no-track u|set-upstream-to= unset-upstream no-color' + RefListFlags
+        't|track no-track u|set-upstream-to= unset-upstream color=? no-color' + RefListFlags
   );
   var Repo := Context.Repo;
   Result := 0;

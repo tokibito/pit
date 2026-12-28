@@ -7,6 +7,7 @@ interface
 uses
   Pit.Base,
   Pit.Changes,
+  Pit.Color,
   Pit.Index,
   Pit.PathSpec,
   Pit.Repo,
@@ -18,13 +19,19 @@ type
   TStatus = class(TRefObject)
   private
     FRepo: TRepo;
-    procedure ShowChanges(const Changes: TArray<TChange>);
+    procedure ShowChanges(const Slot: string; const Changes: TArray<TChange>);
     procedure Header(ForCommit: Boolean);
     procedure TrackingLines(const Branch: string);
     procedure OperationLines;
     procedure TodoLines(const Folder: string);
-    procedure ShowPath(const Mark, Path: string);
+    procedure ShowPath(const Slot, Mark, Path: string);
+    // Text in the color of `color.status.SLOT`
+    function Paint(const Slot, Text: string): string;
+    // The two letters of a path
+    function PaintCode(const Code: string): string;
   public
+    // nil for no colors
+    Colors: TColors;
     Index: TIndex;
     Staged: TArray<TChange>;
     Unstaged: TArray<TChange>;
@@ -243,14 +250,19 @@ begin
   var IsRebasing := CurrentOperation(FRepo) = TOperation.Rebasing;
   if Branch <> '' then
   begin
-    EmitLine('On branch ' + ShortRefName(Branch));
+    EmitLine('On branch ' + Paint('branch', ShortRefName(Branch)));
     TrackingLines(ShortRefName(Branch));
   end
   else if not IsRebasing then
   begin
     var Text := DetachedText(FRepo);
     if Text = '' then
-      Text := 'Not currently on any branch.';
+      Text := Paint('nobranch', 'Not currently on any branch.')
+    else
+    begin
+      var Name := Text.LastIndexOf(' ') + 1;
+      Text := Paint('nobranch', Text.Substring(0, Name)) + Text.Substring(Name);
+    end;
     EmitLine(Text);
   end;
   OperationLines;
@@ -379,9 +391,33 @@ begin
   end;
 end;
 
-procedure TStatus.ShowPath(const Mark, Path: string);
+function TStatus.Paint(const Slot, Text: string): string;
 begin
-  EmitLine(#9 + Mark + QuotePath(RelativeTo(FRepo.Prefix, Path)));
+  Result := Text;
+  if Colors <> nil then
+    Result := Colors.Paint('status.' + Slot, Text);
+end;
+
+function TStatus.PaintCode(const Code: string): string;
+begin
+  if (Colors = nil) or not Colors.Enabled then
+    Exit(Code);
+  if (Code = '??') or (Code = '!!') then
+    Exit(Paint('untracked', Code));
+  if Code.Contains('U') or (Code = 'AA') or (Code = 'DD') then
+    Exit(Paint('unmerged', Code));
+  Result := Copy(Code, 1, 1);
+  if Result <> ' ' then
+    Result := Paint('added', Result);
+  if Code[2] = ' ' then
+    Result := Result + ' '
+  else
+    Result := Result + Paint('changed', Copy(Code, 2, 1));
+end;
+
+procedure TStatus.ShowPath(const Slot, Mark, Path: string);
+begin
+  EmitLine(#9 + Paint(Slot, Mark + QuotePath(RelativeTo(FRepo.Prefix, Path))));
 end;
 
 function LongMark(const Change: TChange): string;
@@ -397,16 +433,20 @@ begin
   Result := Result.PadRight(12);
 end;
 
-procedure TStatus.ShowChanges(const Changes: TArray<TChange>);
+procedure TStatus.ShowChanges(const Slot: string; const Changes: TArray<TChange>);
 begin
   for var Change in Changes do
     if Change.Status = 'R' then
       EmitLine(
-        #9 + LongMark(Change) + QuotePath(RelativeTo(FRepo.Prefix, Change.OldPath)) + ' -> ' +
-            QuotePath(RelativeTo(FRepo.Prefix, Change.Path))
+        #9 +
+            Paint(
+              Slot,
+              LongMark(Change) + QuotePath(RelativeTo(FRepo.Prefix, Change.OldPath)) + ' -> ' +
+                  QuotePath(RelativeTo(FRepo.Prefix, Change.Path))
+            )
       )
     else
-      ShowPath(LongMark(Change), Change.Path);
+      ShowPath(Slot, LongMark(Change), Change.Path);
 end;
 
 procedure TStatus.ShowLong(ForCommit: Boolean);
@@ -422,7 +462,7 @@ begin
     EmitLine('Changes to be committed:');
     if IsPlain then
       EmitLine(UnstageHint);
-    ShowChanges(Staged);
+    ShowChanges('added', Staged);
     EmitLine('');
   end;
   if Length(Unmerged) > 0 then
@@ -460,7 +500,7 @@ begin
       else
         Mark := 'both modified:';
       end;
-      ShowPath(Mark.PadRight(17), Path);
+      ShowPath('unmerged', Mark.PadRight(17), Path);
     end;
     EmitLine('');
   end;
@@ -475,7 +515,7 @@ begin
     else
       EmitLine('  (use "git add <file>..." to update what will be committed)');
     EmitLine('  (use "git restore <file>..." to discard changes in working directory)');
-    ShowChanges(Unstaged);
+    ShowChanges('changed', Unstaged);
     EmitLine('');
   end;
   if Length(Untracked) > 0 then
@@ -483,7 +523,7 @@ begin
     EmitLine('Untracked files:');
     EmitLine('  (use "git add <file>..." to include in what will be committed)');
     for var Path in Untracked do
-      ShowPath('', Path);
+      ShowPath('untracked', '', Path);
     EmitLine('');
   end;
   if Length(Ignored) > 0 then
@@ -491,7 +531,7 @@ begin
     EmitLine('Ignored files:');
     EmitLine('  (use "git add -f <file>..." to include in what will be committed)');
     for var Path in Ignored do
-      ShowPath('', Path);
+      ShowPath('untracked', '', Path);
     EmitLine('');
   end;
   if Length(Staged) > 0 then
@@ -517,15 +557,15 @@ begin
     if FRepo.HeadCommit.IsZero then
       Line := Line + 'No commits yet on ';
     if Branch = '' then
-      Line := Line + 'HEAD (no branch)'
+      Line := Line + Paint('nobranch', 'HEAD (no branch)')
     else
     begin
       var Short := ShortRefName(Branch);
-      Line := Line + Short;
+      Line := Line + Paint('localbranch', Short);
       var Upstream := UpstreamOf(FRepo, Short);
       if Upstream <> '' then
       begin
-        Line := Line + '...' + ShortRefName(Upstream);
+        Line := Line + '...' + Paint('remotebranch', ShortRefName(Upstream));
         var Theirs: TOid;
         if not FRepo.Refs.TryRead(Upstream, Theirs) then
           Line := Line + ' [gone]'
@@ -535,11 +575,15 @@ begin
           var Behind: Integer;
           CountAheadBehind(FRepo.Objects, FRepo.HeadCommit, Theirs, Ahead, Behind);
           if (Ahead > 0) and (Behind > 0) then
-            Line := Line + Format(' [ahead %d, behind %d]', [Ahead, Behind])
+            Line := Line +
+                Format(
+                  ' [ahead %s, behind %s]',
+                  [Paint('localbranch', Ahead.ToString), Paint('remotebranch', Behind.ToString)]
+                )
           else if Ahead > 0 then
-            Line := Line + Format(' [ahead %d]', [Ahead])
+            Line := Line + Format(' [ahead %s]', [Paint('localbranch', Ahead.ToString)])
           else if Behind > 0 then
-            Line := Line + Format(' [behind %d]', [Behind]);
+            Line := Line + Format(' [behind %s]', [Paint('remotebranch', Behind.ToString)]);
         end;
       end;
     end;
@@ -589,16 +633,16 @@ begin
     begin
       var OldName: string;
       if not OldNames.TryGetValue(Path, OldName) then
-        Emit(Codes[Path] + ' ' + ShowName(Path) + Stop)
+        Emit(PaintCode(Codes[Path]) + ' ' + ShowName(Path) + Stop)
       else if WithZeros then
         Emit(Codes[Path] + ' ' + ShowName(Path) + #0 + ShowName(OldName) + #0)
       else
-        Emit(Codes[Path] + ' ' + ShowName(OldName) + ' -> ' + ShowName(Path) + Stop);
+        Emit(PaintCode(Codes[Path]) + ' ' + ShowName(OldName) + ' -> ' + ShowName(Path) + Stop);
     end;
     for var Path in Untracked do
-      Emit('?? ' + ShowName(Path) + Stop);
+      Emit(PaintCode('??') + ' ' + ShowName(Path) + Stop);
     for var Path in Ignored do
-      Emit('!! ' + ShowName(Path) + Stop);
+      Emit(PaintCode('!!') + ' ' + ShowName(Path) + Stop);
   finally
     Codes.Free;
     OldNames.Free;

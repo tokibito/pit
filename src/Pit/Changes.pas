@@ -19,10 +19,10 @@ type
   end;
 
   TChange = record
-    // A, D, M, T, R or U
+    // A, D, M, T, R, C or U
     Status: Char;
     Path: string;
-    // Of a rename
+    // Of a rename or a copy
     OldPath: string;
     OldMode, NewMode: Integer;
     OldId, NewId: TOid;
@@ -70,11 +70,24 @@ function DetectRenames(
   const ReadNew: TContentReader = nil
 ): TArray<TChange>;
 
+// As DetectRenames, but files that are still there can also be a source of others (`C`). More are
+// sources besides those of the changes.
+function DetectCopies(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  const More: TArray<TFileEntry>;
+  MinScore: Integer;
+  const ReadNew: TContentReader = nil
+): TArray<TChange>;
+
 // M, or T when a file became a link or the other way round
 function StatusOf(OldMode, NewMode: Integer): Char;
 
 // How much of the contents is the same, from 0 to MaxSimilarity
 function Similarity(const A, B: TBytes): Integer;
+
+// The bytes that were removed from the old and added to the new contents
+function DamageOf(const Old, New: TBytes): Int64;
 
 const
   MaxSimilarity = 60000;
@@ -382,12 +395,18 @@ begin
   // One character has to stand for one byte
   if Length(Text) <> Length(Data) then
     Text := ToLossless(Data, False);
+  var IsText := IndexOfByte(Data, 0, 0) < 0;
   var Lines := Text.Split([NewLine]);
   for var I := 0 to High(Lines) do
   begin
     var Line := Lines[I];
     if I < High(Lines) then
-      Line := Line + NewLine
+    begin
+      // The two characters of a line break count as one
+      if IsText and Line.EndsWith(#13) then
+        Line := Copy(Line, 1, Length(Line) - 1);
+      Line := Line + NewLine;
+    end
     else
       // git does not count what is left after the last full part
       Line := Copy(Line, 1, Length(Line) div ChunkSize * ChunkSize);
@@ -427,6 +446,21 @@ end;
 function Similarity(const A, B: TBytes): Integer;
 begin
   Result := CompareChunks(MakeChunks(A), MakeChunks(B));
+end;
+
+function DamageOf(const Old, New: TBytes): Int64;
+begin
+  var A := MakeChunks(Old);
+  var B := MakeChunks(New);
+  Result := Length(Old);
+  for var Pair in B.Bytes do
+  begin
+    var Other: Integer;
+    if not A.Bytes.TryGetValue(Pair.Key, Other) then
+      Other := 0;
+    Dec(Result, Min(Pair.Value, Other));
+    Inc(Result, Max(Pair.Value - Other, 0));
+  end;
 end;
 
 type
@@ -654,6 +688,143 @@ begin
       Change.OldMode := Source.OldMode;
       Change.OldId := Source.OldId;
       Change.Score := Scores[I] * 100 div MaxSimilarity;
+    end;
+    Joined.Add(Change);
+  end;
+  Result := Joined.ToArray;
+end;
+
+function DetectCopies(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  const More: TArray<TFileEntry>;
+  MinScore: Integer;
+  const ReadNew: TContentReader
+): TArray<TChange>;
+type
+  TSource = record
+    Item: TFileEntry;
+    // The change that deletes it, or -1
+    Deleted: Integer;
+  end;
+begin
+  var Sources: TArray<TSource> := [];
+  var Known := THashSet<string>.Create;
+  try
+    for var I := 0 to High(Changes) do
+      if (Changes[I].OldMode <> 0) and (Changes[I].OldMode <> ModeSubmodule) and
+          (Changes[I].Status <> 'U') then
+      begin
+        var Source := Default(TSource);
+        Source.Item.Path := Changes[I].OldPath;
+        Source.Item.Mode := Changes[I].OldMode;
+        Source.Item.Id := Changes[I].OldId;
+        Source.Deleted := -1;
+        if Changes[I].Status = 'D' then
+          Source.Deleted := I;
+        Sources := Sources + [Source];
+        Known.Add(Source.Item.Path);
+      end;
+    for var Item in More do
+      if (Item.Mode <> ModeSubmodule) and Known.Add(Item.Path) then
+      begin
+        var Source := Default(TSource);
+        Source.Item := Item;
+        Source.Deleted := -1;
+        Sources := Sources + [Source];
+      end;
+  finally
+    Known.Free;
+  end;
+  var SourceOf: TArray<Integer>;
+  SetLength(SourceOf, Length(Changes));
+  var Scores: TArray<Integer>;
+  SetLength(Scores, Length(Changes));
+  var Limit := MinScore * MaxSimilarity div 100;
+  var Cache := TDictionary<TOid, TChunks>.Create;
+  try
+    for var T := 0 to High(Changes) do
+    begin
+      SourceOf[T] := -1;
+      if (Changes[T].Status <> 'A') or (Changes[T].NewMode = ModeSubmodule) then
+        Continue;
+      var IsNamed := False;
+      var Target: TChunks := nil;
+      for var IsExact := True downto False do
+      begin
+        if not IsExact and ((SourceOf[T] >= 0) or (MinScore >= 100)) then
+          Break;
+        for var S := 0 to High(Sources) do
+        begin
+          if (Sources[S].Item.Mode and $F000) <> (Changes[T].NewMode and $F000) then
+            Continue;
+          var Score := 0;
+          if IsExact then
+          begin
+            if Sources[S].Item.Id <> Changes[T].NewId then
+              Continue;
+            Score := MaxSimilarity;
+          end
+          else
+          begin
+            if Target = nil then
+              if Assigned(ReadNew) then
+                Target := MakeChunks(ReadNew(Changes[T]))
+              else
+                Target := MakeChunks(Objects.ReadBlob(Changes[T].NewId));
+            var Chunks: TChunks;
+            if not Cache.TryGetValue(Sources[S].Item.Id, Chunks) then
+            begin
+              Chunks := MakeChunks(Objects.ReadBlob(Sources[S].Item.Id));
+              Cache.Add(Sources[S].Item.Id, Chunks);
+            end;
+            Score := CompareChunks(Chunks, Target);
+            if Score < Limit then
+              Continue;
+          end;
+          var SameName := NameOf(Sources[S].Item.Path) = NameOf(Changes[T].Path);
+          if (SourceOf[T] < 0) or (Score > Scores[T]) or
+              (Score = Scores[T]) and SameName and not IsNamed then
+          begin
+            SourceOf[T] := S;
+            Scores[T] := Score;
+            IsNamed := SameName;
+          end;
+        end;
+      end;
+    end;
+  finally
+    Cache.Free;
+  end;
+  // A deleted file is renamed to the last of its copies
+  var Last: TArray<Integer>;
+  SetLength(Last, Length(Sources));
+  for var S := 0 to High(Last) do
+    Last[S] := -1;
+  for var T := 0 to High(Changes) do
+    if SourceOf[T] >= 0 then
+      Last[SourceOf[T]] := T;
+  var Gone: TArray<Boolean>;
+  SetLength(Gone, Length(Changes));
+  for var S := 0 to High(Sources) do
+    if (Last[S] >= 0) and (Sources[S].Deleted >= 0) then
+      Gone[Sources[S].Deleted] := True;
+  var Joined := TVec<TChange>.Create;
+  for var T := 0 to High(Changes) do
+  begin
+    if Gone[T] then
+      Continue;
+    var Change := Changes[T];
+    if SourceOf[T] >= 0 then
+    begin
+      var Source := Sources[SourceOf[T]];
+      Change.Status := 'C';
+      if (Source.Deleted >= 0) and (Last[SourceOf[T]] = T) then
+        Change.Status := 'R';
+      Change.OldPath := Source.Item.Path;
+      Change.OldMode := Source.Item.Mode;
+      Change.OldId := Source.Item.Id;
+      Change.Score := Integer(Int64(Scores[T]) * 100 div MaxSimilarity);
     end;
     Joined.Add(Change);
   end;

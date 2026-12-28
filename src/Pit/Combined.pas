@@ -8,6 +8,7 @@ interface
 uses
   Pit.Base,
   Pit.Oid,
+  Pit.Patch,
   Pit.Repo,
   System.SysUtils;
 
@@ -27,7 +28,16 @@ procedure ShowCombined(
   NewMode: Integer;
   const NewId: TOid;
   const NewData: TBytes
-);
+); overload;
+procedure ShowCombined(
+  const Repo: TRepo;
+  const Path: string;
+  const Parents: TArray<TParentFile>;
+  NewMode: Integer;
+  const NewId: TOid;
+  const NewData: TBytes;
+  const Options: TShowOptions
+); overload;
 
 implementation
 
@@ -53,9 +63,6 @@ type
     // The number of the line of each parent that comes next
     Next: TArray<Integer>;
   end;
-
-const
-  Context = 3;
 
 // Adds the lines another parent has lost at the same place. Lines both have lost become one.
 function JoinLost(const Old: TArray<TLostLine>; const New: TArray<TLostLine>): TArray<TLostLine>;
@@ -144,9 +151,11 @@ procedure ShowConverted(
   NewMode: Integer;
   const NewId: TOid;
   const NewData: TBytes;
-  const Driver: TDiffDriver
+  const Driver: TDiffDriver;
+  const Options: TShowOptions
 );
 begin
+  var Context := Options.Context;
   var Count := Length(Parents);
   var AllParents := 1 shl Count - 1;
   var Utf8 := IsUtf8(NewData);
@@ -166,7 +175,7 @@ begin
   if not HasBinary then
     for var P := 0 to Count - 1 do
     begin
-      var Diff := CompareTexts(Parents[P].Data, NewData);
+      var Diff := CompareTexts(Parents[P].Data, NewData, Options.Settings);
       var OldAt := 0;
       var NewAt := 0;
       var H := 0;
@@ -220,16 +229,18 @@ begin
     // Changes with little between them belong together
     var Last := At;
     var Next := At + 1;
-    while (Next < Length(Lines)) and (Next - Last <= Context) do
+    while (Next < Length(Lines)) and
+        (Next - Last - Ord(Lines[Last].Missing <> 0) < Context) do
     begin
       if IsChanged(Lines[Next]) then
         Last := Next;
       Inc(Next);
     end;
-    if IsInteresting(Lines, At, Last, AllParents) then
+    if Options.AllCombined or IsInteresting(Lines, At, Last, AllParents) then
     begin
       Starts.Add(At);
-      Stops.Add(Last + 1);
+      // Lines that are gone come before the line they are at
+      Stops.Add(Last + Ord(Lines[Last].Missing <> 0));
     end;
     At := Last + 1;
   end;
@@ -241,7 +252,23 @@ begin
   if (Starts.Count = 0) and not ModesDiffer and not HasBinary and not NewId.IsZero then
     Exit;
 
-  EmitLine('diff --cc ' + QuotePath(Path));
+  var EmitMeta: TProc<string> :=
+      procedure(Text: string)
+      begin
+        EmitLine(Options.Paint('diff.meta', Text));
+      end;
+  var IdText: TFunc<TOid, string> :=
+      function(Id: TOid): string
+      begin
+        if Options.FullIndex then
+          Result := Id.ToHex
+        else
+          Result := ShownId(Repo, Options, Id);
+      end;
+  if Options.AllCombined then
+    EmitMeta('diff --combined ' + Options.NameText(Path))
+  else
+    EmitMeta('diff --cc ' + Options.NameText(Path));
   var Ids := '';
   var Modes := '';
   for var Parent in Parents do
@@ -251,39 +278,52 @@ begin
       Ids := Ids + ',';
       Modes := Modes + ',';
     end;
-    Ids := Ids + Repo.Objects.Abbreviate(Parent.Id);
+    Ids := Ids + IdText(Parent.Id);
     Modes := Modes + IntToOctal(Parent.Mode).PadLeft(6, '0');
   end;
-  EmitLine('index ' + Ids + '..' + Repo.Objects.Abbreviate(NewId));
+  EmitMeta('index ' + Ids + '..' + IdText(NewId));
   if ModesDiffer then
   begin
     var IsAdded := True;
     for var Parent in Parents do
       IsAdded := IsAdded and (Parent.Mode = 0);
     if IsAdded then
-      EmitLine('new file mode ' + IntToOctal(NewMode))
+      EmitMeta('new file mode ' + IntToOctal(NewMode))
     else if NewMode = 0 then
-      EmitLine('deleted file mode ' + Modes)
+      EmitMeta('deleted file mode ' + Modes)
     else
-      EmitLine('mode ' + Modes + '..' + IntToOctal(NewMode));
+      EmitMeta('mode ' + Modes + '..' + IntToOctal(NewMode));
   end;
   if HasBinary then
   begin
     EmitLine('Binary files differ');
     Exit;
   end;
-  EmitLine('--- ' + QuotePath('a/' + Path));
-  if NewMode = 0 then
-    EmitLine('+++ /dev/null')
+  var IsNew := True;
+  for var Parent in Parents do
+    IsNew := IsNew and (Parent.Mode = 0);
+  if IsNew then
+    EmitMeta('--- /dev/null')
   else
-    EmitLine('+++ ' + QuotePath('b/' + Path));
+    EmitMeta('--- ' + QuotePath(Options.OldPrefix + Path));
+  if NewMode = 0 then
+    EmitMeta('+++ /dev/null')
+  else
+    EmitMeta('+++ ' + QuotePath(Options.NewPrefix + Path));
 
   var Target := TByteBuilder.Create;
   var AddLine: TProc<string, TBytes> :=
       procedure(Marks: string; Text: TBytes)
       begin
-        Target.AddText(Marks);
-        Target.Add(Text);
+        var Slot := 'diff.context';
+        if Marks.Contains('-') then
+          Slot := 'diff.old'
+        else if Marks.Contains('+') then
+          Slot := 'diff.new';
+        if Options.Colors = nil then
+          AddPainted(Target, Marks, '', Text)
+        else
+          AddPainted(Target, Options.Colors.Start(Slot) + Marks, Options.Colors.Stop, Text);
         if (Length(Text) = 0) or (Text[High(Text)] <> 10) then
           Target.AddText(#10'\ No newline at end of file'#10);
       end;
@@ -310,20 +350,22 @@ begin
         if (L < Stop) and (Lines[L].Missing and (1 shl P) = 0) then
           Inc(Size);
       end;
-      Header := Header + ' -' + (Lines[First].Next[P] + Ord(Size > 0)).ToString + ',' +
+      Header := Header + ' -' + (Lines[First].Next[P] + 1).ToString + ',' +
           Size.ToString;
     end;
     var NewSize := Stop - First;
-    Header := Header + ' +' + (First + Ord(NewSize > 0)).ToString + ',' + NewSize.ToString + ' ' +
+    Header := Header + ' +' + (First + 1).ToString + ',' + NewSize.ToString + ' ' +
         Fence;
     var Heading := HeadingBefore(NewLines, First, Driver.Heading);
-    Target.AddText(Header);
+    Target.AddText(Options.Paint('diff.frag', Header));
     if Heading <> '' then
       Target.Add(FromLossless(ShortHeading(Heading), Utf8));
     Target.AddByte(10);
     for var L := First to Min(Stop, Length(Lines) - 1) do
     begin
-      if (L < Stop) or (Stop = NewLines.Count) then
+      // Lines that are gone before the first line of the context are counted, but git does not
+      // show them
+      if ((L < Stop) or (Stop = NewLines.Count)) and ((L > First) or (L >= Starts[I])) then
         for var Lost in Lines[L].Lost do
         begin
           var Marks := '';
@@ -358,10 +400,23 @@ procedure ShowCombined(
   const NewData: TBytes
 );
 begin
+  ShowCombined(Repo, Path, Parents, NewMode, NewId, NewData, TShowOptions.Default);
+end;
+
+procedure ShowCombined(
+  const Repo: TRepo;
+  const Path: string;
+  const Parents: TArray<TParentFile>;
+  NewMode: Integer;
+  const NewId: TOid;
+  const NewData: TBytes;
+  const Options: TShowOptions
+);
+begin
   var Driver := DiffDriverOf(Repo, Path);
   if Driver.TextConv = '' then
   begin
-    ShowConverted(Repo, Path, Parents, NewMode, NewId, NewData, Driver);
+    ShowConverted(Repo, Path, Parents, NewMode, NewId, NewData, Driver, Options);
     Exit;
   end;
   var Texts := Copy(Parents);
@@ -371,7 +426,7 @@ begin
   var Text := NewData;
   if NewMode <> 0 then
     Text := ConvertToText(Repo, Driver, Text, NewId);
-  ShowConverted(Repo, Path, Texts, NewMode, NewId, Text, Driver);
+  ShowConverted(Repo, Path, Texts, NewMode, NewId, Text, Driver, Options);
 end;
 
 end.

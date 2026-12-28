@@ -16,13 +16,19 @@ uses
   Pit.Attributes,
   Pit.Base,
   Pit.Basic,
+  Pit.Blame,
   Pit.Branches,
   Pit.Command,
+  Pit.Config,
   Pit.Convert,
+  Pit.DiffCommands,
   Pit.Files,
+  Pit.Grep,
+  Pit.Log,
   Pit.Maintenance,
   Pit.Merging,
   Pit.Output,
+  Pit.Pager,
   Pit.Platform,
   Pit.Plumbing,
   Pit.Remotes,
@@ -31,6 +37,10 @@ uses
 procedure RegisterAll;
 begin
   RegisterBasic;
+  RegisterDiff;
+  RegisterLog;
+  RegisterBlame;
+  RegisterGrep;
   RegisterBranches;
   RegisterMerging;
   RegisterRemotes;
@@ -43,6 +53,20 @@ function UsageText: string;
 begin
   Result := 'usage: pit [-C <path>] [-c <name>=<value>] <command> [<args>]'#10#10 +
       'Git repositories in Puy. The commands take the arguments of git.'#10#10 + CommandList;
+end;
+
+// The configuration that says which pager to use: the one of the repository, if there is one
+function PagerConfig(const Context: TContext): TConfig;
+begin
+  try
+    Result := Context.Repo.Config;
+  except
+    on EPit do
+    begin
+      Result := TConfig.Create;
+      Result.LoadAll('');
+    end;
+  end;
 end;
 
 function RunCommand(const Arguments: TArray<string>): Integer;
@@ -84,7 +108,8 @@ begin
         if I < Length(Arguments) then
           SetAttributeSource(Arguments[I]);
       end;
-      '--no-pager': ;
+      '--no-pager', '-P': NoPager := True;
+      '--paginate', '-p': ForcePager := True;
       '--version', '-v':
       begin
         EmitLine('pit version ' + PitVersion);
@@ -116,10 +141,12 @@ begin
       Format('pit: ''%s'' is not a pit command. See ''pit --help''.', [Arguments[I]])
     );
   Context.Arguments := Copy(Arguments, I + 1, Length(Arguments));
+  if ForcePager then
+    StartPager(PagerConfig(Context), Arguments[I]);
   Result := Proc(Context);
 end;
 
-function RunPit(const Arguments: TArray<string>): Integer;
+function RunSafely(const Arguments: TArray<string>): Integer;
 begin
   RegisterAll;
   try
@@ -150,6 +177,12 @@ begin
       Result := 128;
     end;
   end;
+end;
+
+function RunPit(const Arguments: TArray<string>): Integer;
+begin
+  Result := RunSafely(Arguments);
+  FinishPager;
 end;
 
 end.
