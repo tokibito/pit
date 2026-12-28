@@ -334,10 +334,10 @@ end;
 procedure EditsHunks;
 begin
   var Edits: TArray<string> := [
-    'sed -i s/three/TRE/',
-    'sed -i /^+three/d',
-    'sed -i -e d',
-    'sed -i s/^-3/-other/'
+    SedInPlace('s/three/TRE/'),
+    SedInPlace('/^+three/d'),
+    SedInPlace('d'),
+    SedInPlace('s/^-3/-other/')
   ];
   for var Edit in Edits do
   begin
@@ -372,6 +372,41 @@ end;
 
 { rebase -i }
 
+function MakeHistory: TPair; forward;
+procedure RebaseWith(const Pair: TPair; const Lines: string; const Options: string = ''); forward;
+
+[Test]
+procedure SurvivesAnEditorThatFails;
+begin
+  var Pair := MakeHistory;
+  Pair.Sandbox.SetVariable('GIT_EDITOR', 'false');
+  RebaseWith(Pair, 'pick @3'#10'squash @0'#10'squash @1'#10);
+  for var I := 1 to 4 do
+  begin
+    Answer(Pair, ['rebase', '--continue'], '');
+    Answer(Pair, ['rebase', '--skip'], '');
+    Answer(Pair, ['status'], '');
+  end;
+end;
+
+[Test]
+procedure KeepsUntrackedFilesWhenItGoesBack;
+begin
+  var Pair := MakeHistory;
+  // d comes only with the last commit
+  RebaseWith(Pair, 'pick @3'#10'edit @2'#10'pick @0'#10);
+  Pair.Script(
+    '''
+    write d 'mine'
+    git rebase --abort
+    git status
+    '''
+  );
+  Assert('mine' = Pair.Sandbox.ReadFile('p/d'));
+  Pair.Remove('d');
+  Pair.Ok('rebase --abort');
+end;
+
 // The history that the lists below are about: up is where they start, and 4 is the first commit
 function MakeHistory: TPair;
 begin
@@ -395,7 +430,7 @@ begin
     git tag old
     '''
   );
-  Result.Sandbox.SetVariable('GIT_EDITOR', 'sed -i 1s/^/+/');
+  Result.Sandbox.SetVariable('GIT_EDITOR', SedInPlace('1s/^/+/'));
 end;
 
 // Runs a rebase with the list. `@4` stands for the commit old~4 with its subject
@@ -560,7 +595,7 @@ begin
     git log -1 --format=%B
     '''
   );
-  Pair.Sandbox.SetVariable('GIT_SEQUENCE_EDITOR', 'sed -i 1d');
+  Pair.Sandbox.SetVariable('GIT_SEQUENCE_EDITOR', SedInPlace('1d'));
   Pair.Script(
     '''
     git -c rebase.missingCommitsCheck=warn rebase -i up

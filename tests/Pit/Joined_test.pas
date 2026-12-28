@@ -96,7 +96,7 @@ end;
 procedure RebasesConverted;
 begin
   var Pair := MakeConverted('');
-  Pair.Sandbox.SetVariable('GIT_SEQUENCE_EDITOR', 'sed -i ''1{h;d};2{G}''');
+  Pair.Sandbox.SetVariable('GIT_SEQUENCE_EDITOR', SedInPlace('1{h;d;};2{G;}'));
   Pair.Script(
     '''
     git commit -a -m two
@@ -269,7 +269,7 @@ begin
   Look(Pair, 'checkout -f side');
   Pair.Sandbox.SetVariable(
     'GIT_SEQUENCE_EDITOR',
-    'sed -i ''1s/pick/reword/;2s/pick/squash/;3s/pick/edit/'''
+    SedInPlace('1s/pick/reword/;2s/pick/squash/;3s/pick/edit/')
   );
   Look(Pair, 'rebase -i --root');
   Pair.Write('b', 'edited'#10);
@@ -353,7 +353,7 @@ begin
     );
     Pair.SetMode('.git/hooks/' + Name, '755');
   end;
-  Pair.Sandbox.SetVariable('GIT_SEQUENCE_EDITOR', 'sed -i ''1s/pick/reword/;2s/pick/fixup/''');
+  Pair.Sandbox.SetVariable('GIT_SEQUENCE_EDITOR', SedInPlace('1s/pick/reword/;2s/pick/fixup/'));
   Pair.Script(
     '''
     git rebase -i main
