@@ -377,7 +377,7 @@ begin
           'Please, commit your changes before you %s.',
       [Doing]
     );
-  if IsFile(Repo.GitPath('CHERRY_PICK_HEAD')) then
+  if Repo.Refs.Exists('CHERRY_PICK_HEAD') then
     raise EPit.CreateFmt(
       'You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).'#10 +
           'Please, commit your changes before you %s.',
@@ -604,7 +604,7 @@ begin
   begin
     WriteText(Repo.GitPath('MERGE_MSG'), Message + ConflictList(Merged.Conflicted));
     if (Options.Action <> TPickAction.Rebase) and not Options.NoCommit then
-      WriteText(Repo.GitPath(HeadName), Id.ToHex + NewLine);
+      Repo.Refs.SetDirect(HeadName, Id);
     Exit(TPickResult.Conflict);
   end;
   if Options.NoCommit then
@@ -626,7 +626,7 @@ begin
       if Options.Action = TPickAction.Pick then
       begin
         WriteText(Repo.GitPath('MERGE_MSG'), Message);
-        WriteText(Repo.GitPath(HeadName), Id.ToHex + NewLine);
+        Repo.Refs.SetDirect(HeadName, Id);
       end;
       Exit(TPickResult.Empty);
     end;
@@ -753,10 +753,10 @@ begin
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
-  var HeadPath := Repo.GitPath('CHERRY_PICK_HEAD');
+  var HeadName := 'CHERRY_PICK_HEAD';
   if Action = TPickAction.Undo then
-    HeadPath := Repo.GitPath('REVERT_HEAD');
-  var InProgress := IsFile(HeadPath) or IsDirectory(Repo.GitPath(Sequencer));
+    HeadName := 'REVERT_HEAD';
+  var InProgress := Repo.Refs.Exists(HeadName) or IsDirectory(Repo.GitPath(Sequencer));
   var Options := Default(TPickOptions);
   Options.Action := Action;
   Options.Mainline := Args.GetInt('mainline', 0);
@@ -799,7 +799,7 @@ begin
       Repo.Refs.UpdateFrom('HEAD', Head, Head, 'reset: moving to ' + Head.ToHex);
       ClearOperation(Repo);
     end
-    else if IsFile(HeadPath) then
+    else if Repo.Refs.Exists(HeadName) then
     begin
       var Proc: TCommandProc;
       FindCommand('commit', Proc);
@@ -1020,7 +1020,7 @@ begin
     Repo.Refs.LogOnly('HEAD', Head, Head, RebaseAction + ' (finish): returning to ' + Branch);
   end;
   RemoveTree(Repo.GitPath(StateFolder));
-  RemoveFile(Repo.GitPath('REBASE_HEAD'));
+  Repo.Refs.RemoveRoot('REBASE_HEAD');
   if Branch.StartsWith('refs/') then
     Note('Successfully rebased and updated ' + Branch + '.')
   else
@@ -1151,7 +1151,7 @@ procedure ClearStopped(const Repo: TRepo);
 begin
   RemoveFile(StatePath(Repo, 'stopped-sha'));
   RemoveFile(Repo.GitPath('MERGE_MSG'));
-  RemoveFile(Repo.GitPath('REBASE_HEAD'));
+  Repo.Refs.RemoveRoot('REBASE_HEAD');
 end;
 
 function RunRebase(const Context: TContext): Integer;
@@ -1192,7 +1192,7 @@ begin
           RebaseAction + ' (abort): returning to ' + OldId.ToHex
         );
       ClearOperation(Repo);
-      RemoveFile(Repo.GitPath('REBASE_HEAD'));
+      Repo.Refs.RemoveRoot('REBASE_HEAD');
       RemoveTree(Repo.GitPath(StateFolder));
       Exit(0);
     end;

@@ -24,6 +24,7 @@ uses
   Pit.Platform,
   Pit.Plumbing,
   Pit.RefCommands,
+  Pit.WorktreeCommands,
   Pit.Remotes,
   Puy.OS,
   System.SysUtils;
@@ -37,6 +38,7 @@ begin
   RegisterMaintenance;
   RegisterPlumbing;
   RegisterRefCommands;
+  RegisterWorktreeCommands;
 end;
 
 function UsageText: string;

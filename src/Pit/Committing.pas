@@ -61,7 +61,10 @@ const
   );
 begin
   for var Name in Names do
-    RemoveFile(Repo.GitPath(Name));
+    if Name.EndsWith('_HEAD') and (Name <> 'MERGE_HEAD') then
+      Repo.Refs.RemoveRoot(Name)
+    else
+      RemoveFile(Repo.GitPath(Name));
 end;
 
 procedure ShowCommitted(const Repo: TRepo; const Id: TOid; ShowDate, IsInitial: Boolean);

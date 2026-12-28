@@ -15,6 +15,16 @@ procedure RegisterBranches;
 procedure SwitchTo(const Repo: TRepo; const Id: TOid; const Branch, Given: string; Force: Boolean);
 // `branch 'x' set up to track 'origin/x'.`
 procedure SetUpstream(const Repo: TRepo; const Branch, Upstream: string; Quiet: Boolean);
+// Makes or, with Force, moves a branch and says so in its log. Track is yes, no or empty for what
+// the settings say
+procedure CreateBranch(
+  const Repo: TRepo;
+  const Name, Start: string;
+  Force, Quiet: Boolean;
+  const Track: string
+);
+// The one remote-tracking reference with the name of a branch, or an empty string
+function GuessRemote(const Repo: TRepo; const Name: string): string;
 // The remote and the branch there that a remote-tracking reference stands for
 function FindRemoteOf(
   const Repo: TRepo;
@@ -45,6 +55,7 @@ uses
   Pit.Status,
   Pit.Wild,
   Pit.WorkTree,
+  Pit.Worktrees,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -90,6 +101,17 @@ begin
     Result := ShortRefName(Result)
   else
     Result := Repo.HeadCommit.ToHex;
+end;
+
+// Two work trees with one branch would undo each other's commits
+procedure CheckUnused(const Repo: TRepo; const Full: string);
+begin
+  var Path: string;
+  if FindBranchUser(Repo, Full, False, Path) then
+    raise EPit.CreateFmt(
+      '''%s'' is already used by worktree at ''%s''',
+      [ShortRefName(Full), Path]
+    );
 end;
 
 procedure CheckNoConflicts(const Index: TIndex);
@@ -171,7 +193,6 @@ begin
     EmitLine('branch ''' + Branch + ''' set up to track ''' + ShortRefName(Upstream) + '''.');
 end;
 
-// Makes or, with Force, moves a branch and says so in its log
 procedure CreateBranch(
   const Repo: TRepo;
   const Name, Start: string;
@@ -216,10 +237,13 @@ procedure SwitchToNew(
   const Repo: TRepo;
   const Name, Given: string;
   ForceCreate, Force, Quiet: Boolean;
-  const Track: string
+  const Track: string;
+  IgnoreOthers: Boolean = False
 );
 begin
   var Full := 'refs/heads/' + Name;
+  if ForceCreate and not IgnoreOthers and IsValidRefName(Full) then
+    CheckUnused(Repo, Full);
   // Empty for the current commit
   var Start := Given;
   if Start = '' then
@@ -274,7 +298,8 @@ end;
 procedure SwitchToExisting(
   const Repo: TRepo;
   const Given: string;
-  Detach, Force, Quiet: Boolean
+  Detach, Force, Quiet: Boolean;
+  IgnoreOthers: Boolean = False
 );
 begin
   // Without a name the files stay as they are, and nothing is said about them
@@ -299,7 +324,11 @@ begin
   if not TryResolveCommit(Repo, Name, Id) then
     raise EPit.CreateFmt('invalid reference: %s', [Given]);
   if Full <> '' then
+  begin
     Repo.Refs.TryRead(Full, Id);
+    if (Full <> OldBranch) and not IgnoreOthers then
+      CheckUnused(Repo, Full);
+  end;
   SwitchTo(Repo, Id, Full, Name, Force);
   if Quiet then
     Exit;
@@ -327,7 +356,6 @@ begin
   end;
 end;
 
-// The one remote-tracking reference with the name of a branch, or an empty string
 function GuessRemote(const Repo: TRepo; const Name: string): string;
 begin
   Result := '';
@@ -392,7 +420,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'c|create= C|force-create= d|detach f|force|discard-changes q|quiet t|track no-track ' +
-        'orphan= guess no-guess'
+        'orphan= guess no-guess ignore-other-worktrees'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -428,7 +456,8 @@ begin
       Args.Has('force-create'),
       Force,
       Quiet,
-      TrackOption(Args)
+      TrackOption(Args),
+      Args.Has('ignore-other-worktrees')
     );
     Exit(0);
   end;
@@ -466,7 +495,14 @@ begin
       raise NoBranch(Repo, Names[0]);
     raise EPit.CreateFmt('invalid reference: %s', [Names[0]]);
   end;
-  SwitchToExisting(Repo, Names[0], Args.Has('detach'), Force, Quiet);
+  SwitchToExisting(
+    Repo,
+    Names[0],
+    Args.Has('detach'),
+    Force,
+    Quiet,
+    Args.Has('ignore-other-worktrees')
+  );
   Result := 0;
 end;
 
@@ -648,7 +684,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'b= B= d|detach f|force q|quiet t|track no-track orphan= ours theirs guess no-guess ' +
-        'overlay no-overlay'
+        'overlay no-overlay ignore-other-worktrees'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -675,7 +711,8 @@ begin
       Args.Has('B'),
       Args.Has('force'),
       Quiet,
-      TrackOption(Args)
+      TrackOption(Args),
+      Args.Has('ignore-other-worktrees')
     );
     Exit;
   end;
@@ -755,7 +792,14 @@ begin
         ShowLocalChanges(Repo, Index, TWorkTree.Create(Repo));
       Exit;
     end;
-    SwitchToExisting(Repo, Source, Args.Has('detach'), Args.Has('force'), Quiet);
+    SwitchToExisting(
+      Repo,
+      Source,
+      Args.Has('detach'),
+      Args.Has('force'),
+      Quiet,
+      Args.Has('ignore-other-worktrees')
+    );
     Exit;
   end;
   if Length(Paths) = 0 then
@@ -792,6 +836,11 @@ begin
   var Ids := TVec<TOid>.Create;
   var Marks := TVec<string>.Create;
   var Upstreams := TVec<string>.Create;
+  // Where other work trees have a branch
+  var Places := TVec<string>.Create;
+  var Others: TArray<TWorktreeInfo> := [];
+  if IsDirectory(Repo.CommonDir + '/worktrees') then
+    Others := ListWorktrees(Repo);
   var Detached: TArray<TRef> := [];
   if (Head = '') and not Args.Has('remotes') and not Repo.HeadCommit.IsZero and
       (Length(Args.All) = 0) then
@@ -813,6 +862,7 @@ begin
     Ids.Add(Repo.HeadCommit);
     Marks.Add('* ');
     Upstreams.Add('');
+    Places.Add('');
   end;
   for var Group in Groups do
     for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group)) do
@@ -829,8 +879,18 @@ begin
           Continue;
       end;
       var Mark := '  ';
+      var Place := '';
+      for var Info in Others do
+        if (Info.Branch = Item.Name) and not Info.IsBare then
+          Place := Info.Path;
       if Item.Name = Head then
+      begin
         Mark := '* ';
+        Place := '';
+      end
+      else if Place <> '' then
+        Mark := '+ ';
+      Places.Add(Place);
       var Target := Repo.Refs.SymbolicTarget(Item.Name);
       if Target <> '' then
         Text := Text + ' -> ' + ShortRefName(Target);
@@ -879,6 +939,8 @@ begin
         Note := ShortRefName(Upstreams[I]) + ': ' + Note;
     if Note <> '' then
       Note := '[' + Note + '] ';
+    if (Length(Args.GetAll('verbose')) > 1) and (Places[I] <> '') then
+      Note := '(' + Places[I] + ') ' + Note;
     EmitLine(
       Marks[I] + Lines[I].PadRight(Width) + ' ' + Repo.Objects.Abbreviate(Ids[I]) + ' ' + Note +
           Repo.Objects.ReadCommit(Ids[I]).Subject
@@ -902,9 +964,10 @@ begin
       Result := 1;
       Continue;
     end;
-    if Repo.Refs.HeadBranch = Full then
+    var User: string;
+    if not Args.Has('remotes') and FindBranchUser(Repo, Full, True, User) then
     begin
-      Note('error: Cannot delete branch ''' + Name + ''' checked out at ''' + Repo.WorkTree + '''');
+      Note('error: cannot delete branch ''' + Name + ''' used by worktree at ''' + User + '''');
       Result := 1;
       Continue;
     end;
@@ -939,6 +1002,17 @@ begin
   end;
 end;
 
+// Nobody moves a branch below the files of a work tree
+procedure CheckMayMove(const Repo: TRepo; const Name: string);
+begin
+  var User: string;
+  if FindBranchUser(Repo, 'refs/heads/' + Name, True, User) then
+    raise EPit.CreateFmt(
+      'cannot force update the branch ''%s'' used by worktree at ''%s''',
+      [Name, User]
+    );
+end;
+
 procedure RenameBranch(const Repo: TRepo; const Args: TArgs);
 begin
   var Names := Args.All;
@@ -968,15 +1042,27 @@ begin
     begin
       if not Args.Has('M') and not Args.Has('force') then
         raise EPit.CreateFmt('a branch named ''%s'' already exists', [NewName]);
-      if Repo.Refs.HeadBranch = NewFull then
-        raise EPit.CreateFmt(
-          'cannot force update the branch ''%s'' used by worktree at ''%s''',
-          [NewName, Repo.WorkTree]
-        );
+      CheckMayMove(Repo, NewName);
       Repo.Refs.Delete(NewFull);
     end;
+  for var Info in ListWorktrees(Repo) do
+    if BranchInOperation(Info, OldFull) <> '' then
+      raise EPit.CreateFmt(
+        'branch %s is being %s at %s',
+        [OldFull, BranchInOperation(Info, OldFull), Info.Path]
+      );
   var Message := 'Branch: renamed ' + OldFull + ' to ' + NewFull;
+  var Users: TArray<TWorktreeInfo> := [];
+  if IsDirectory(Repo.CommonDir + '/worktrees') then
+    for var Info in ListWorktrees(Repo) do
+      if not Info.IsCurrent and (Info.Branch = OldFull) then
+        Users := Users + [Info];
   Repo.Refs.Rename(OldFull, NewFull, Message);
+  for var Info in Users do
+  begin
+    Repo.Refs.SetSymbolic(Info.RefName('HEAD'), NewFull);
+    Repo.Refs.LogOnly(Info.RefName('HEAD'), TOid.Zero, Info.Head, Message);
+  end;
   if IsHead then
   begin
     Repo.Refs.SetSymbolic('HEAD', NewFull);
@@ -1056,11 +1142,8 @@ begin
   else if Repo.Refs.HeadBranch <> '' then
     // The log names the branch
     Start := ShortRefName(Repo.Refs.HeadBranch);
-  if Args.Has('force') and (Repo.Refs.HeadBranch = 'refs/heads/' + Names[0]) then
-    raise EPit.CreateFmt(
-      'cannot force update the branch ''%s'' used by worktree at ''%s''',
-      [Names[0], Repo.WorkTree]
-    );
+  if Args.Has('force') then
+    CheckMayMove(Repo, Names[0]);
   CreateBranch(Repo, Names[0], Start, Args.Has('force'), Args.Has('quiet'), TrackOption(Args));
 end;
 

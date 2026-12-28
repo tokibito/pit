@@ -74,9 +74,9 @@ begin
     Result := TOperation.Rebasing
   else if IsFile(Repo.GitPath('MERGE_HEAD')) then
     Result := TOperation.Merging
-  else if IsFile(Repo.GitPath('CHERRY_PICK_HEAD')) then
+  else if Repo.Refs.Exists('CHERRY_PICK_HEAD') then
     Result := TOperation.CherryPicking
-  else if IsFile(Repo.GitPath('REVERT_HEAD')) then
+  else if Repo.Refs.Exists('REVERT_HEAD') then
     Result := TOperation.Reverting
   else
     Result := TOperation.None;
@@ -341,7 +341,7 @@ begin
         Text := 'reverting';
         Path := 'REVERT_HEAD';
       end;
-      var Id := TOid.Parse(ReadText(FRepo.GitPath(Path)).Trim);
+      var Id := Resolve(FRepo, Path);
       EmitLine('You are currently ' + Text + ' commit ' + FRepo.Objects.Abbreviate(Id) + '.');
       if HasConflicts then
         EmitLine('  (fix conflicts and run "git ' + Name + ' --continue")')

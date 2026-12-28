@@ -727,7 +727,7 @@ begin
     Details.Author := Old.Author
   else if Operation = TOperation.CherryPicking then
     Details.Author := Repo.Objects.ReadCommit(
-      TOid.Parse(ReadText(Repo.GitPath('CHERRY_PICK_HEAD')).Trim)
+      Resolve(Repo, 'CHERRY_PICK_HEAD')
     ).Author
   else
     Details.Author := Repo.AuthorIdent;

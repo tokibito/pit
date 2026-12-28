@@ -128,6 +128,8 @@ type
     procedure SetSymbolic(const Name, Target: string); virtual; abstract;
     procedure Delete(const Name: string);
     procedure DeleteFrom(const Name: string; const OldId: TOid);
+    // Deletes a name such as CHERRY_PICK_HEAD if it is there
+    procedure RemoveRoot(const Name: string); virtual; abstract;
     procedure Rename(const OldName, NewName, Message: string);
     function ReadLog(const Name: string): TArray<TReflogEntry>; virtual; abstract;
     function HasLog(const Name: string): Boolean; virtual; abstract;
@@ -210,6 +212,7 @@ type
     function Format: string; override;
     procedure SetDirect(const Name: string; const NewId: TOid); override;
     procedure SetSymbolic(const Name, Target: string); override;
+    procedure RemoveRoot(const Name: string); override;
     function ReadLog(const Name: string): TArray<TReflogEntry>; override;
     function HasLog(const Name: string): Boolean; override;
     function LogNames: TArray<string>; override;
@@ -782,6 +785,11 @@ end;
 procedure TFileRefStore.SetSymbolic(const Name, Target: string);
 begin
   WriteLoose(Name, 'ref: ' + Target);
+end;
+
+procedure TFileRefStore.RemoveRoot(const Name: string);
+begin
+  RemoveFile(PathOf(Name));
 end;
 
 procedure TFileRefStore.DoDelete(const Name: string; MustMatch: Boolean; const Expected: TOid);

@@ -616,11 +616,16 @@ begin
   if IsMacOS then
     Text := Text + #9'precomposeunicode = true'#10;
   if Format = 1 then
-    Text := Text + '[extensions]'#10;
-  if ObjectFormat <> 'sha1' then
-    Text := Text + #9'objectformat = ' + ObjectFormat + #10;
-  if RefFormat <> 'files' then
-    Text := Text + #9'refstorage = ' + RefFormat + #10;
+  begin
+    var Extensions := '[extensions]'#10;
+    if ObjectFormat <> 'sha1' then
+      Extensions := Extensions + #9'objectformat = ' + ObjectFormat + #10;
+    // The git that knows the other format writes this section first
+    if RefFormat <> 'files' then
+      Text := Extensions + #9'refstorage = ' + RefFormat + #10 + Text
+    else
+      Text := Text + Extensions;
+  end;
   WriteText(GitDir + '/config', Text);
   WriteText(
     GitDir + '/description',

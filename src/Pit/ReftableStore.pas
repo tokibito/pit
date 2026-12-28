@@ -105,6 +105,7 @@ type
     function Format: string; override;
     procedure SetDirect(const Name: string; const NewId: TOid); override;
     procedure SetSymbolic(const Name, Target: string); override;
+    procedure RemoveRoot(const Name: string); override;
     function ReadLog(const Name: string): TArray<TReflogEntry>; override;
     function HasLog(const Name: string): Boolean; override;
     function LogNames: TArray<string>; override;
@@ -797,6 +798,12 @@ begin
   finally
     ReleaseAll;
   end;
+end;
+
+procedure TReftableStore.RemoveRoot(const Name: string);
+begin
+  if HasEntry(Name) then
+    DoDelete(Name, False, TOid.Zero);
 end;
 
 procedure TReftableStore.DoDelete(

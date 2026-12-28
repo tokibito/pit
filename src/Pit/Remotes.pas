@@ -29,6 +29,7 @@ uses
   Pit.Revisions,
   Pit.Transport,
   Pit.Wild,
+  Pit.Worktrees,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -411,10 +412,11 @@ begin
       OldId := TOid.Zero;
     if OldId = Source.Id then
       Continue;
-    if not Repo.Bare and (Target = Repo.Refs.HeadBranch) then
+    var User: string;
+    if Target.StartsWith('refs/heads/') and FindBranchUser(Repo, Target, True, User) then
       raise EPit.CreateFmt(
         'refusing to fetch into branch ''%s'' checked out at ''%s''',
-        [Target, Repo.WorkTree]
+        [Target, User]
       );
     var Mark := ' ';
     var Summary := '';
@@ -665,7 +667,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'q|quiet bare n|no-checkout b|branch= o|origin= no-local l|local tags v|verbose ' +
-        'depth= no-single-branch mirror progress c|config='
+        'depth= no-single-branch mirror progress c|config= ref-format='
   );
   if Args.Has('depth') or Args.Has('mirror') then
     raise EPit.CreateError('--depth and --mirror are not supported', 129);
@@ -743,7 +745,7 @@ begin
     if HeadBranch.StartsWith('refs/heads/') then
       DefaultBranch := ShortRefName(HeadBranch);
     MakeDirectories(Target);
-    InitRepo(GitDir, IsBare, DefaultBranch);
+    InitRepo(GitDir, IsBare, DefaultBranch, ChooseRefFormat(Args.Get('ref-format'), Global));
     var ConfigPath := GitDir + '/config';
     SetConfigValue(ConfigPath, 'remote.' + OriginName + '.url', Url);
     if not IsBare then

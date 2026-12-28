@@ -24,6 +24,7 @@ uses
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Worktrees,
   Puy.Console,
   System.Classes,
   System.Generics.Collections,
@@ -35,7 +36,7 @@ const
   PackExtensions: array[0..1] of string = ('.idx', '.pack');
 
 // Every name from which objects have to be kept: references, their logs, the index, and what an
-// operation in progress refers to
+// operation in progress refers to, for all work trees
 function RootsOf(const Repo: TRepo; WithLogs: Boolean): TArray<TOid>;
 begin
   var Roots := TVec<TOid>.Create;
@@ -47,50 +48,78 @@ begin
           if not Id.IsZero and Seen.Add(Id) and Repo.Objects.Exists(Id) then
             Roots.Add(Id);
         end;
-    var Names: TArray<string> := ['HEAD'];
     for var Item in Repo.Refs.List do
-    begin
       Add(Item.Id);
-      Names := Names + [Item.Name];
-    end;
-    Add(Repo.HeadCommit);
-    var Special: TArray<string> := [
-      'ORIG_HEAD',
-      'MERGE_HEAD',
-      'CHERRY_PICK_HEAD',
-      'REVERT_HEAD',
-      'REBASE_HEAD',
-      'FETCH_HEAD'
-    ];
-    for var Name in Special do
-      if IsFile(Repo.GitPath(Name)) then
-        for var Line in ReadText(Repo.GitPath(Name)).Split([NewLine]) do
-        begin
-          var Id: TOid;
-          if TOid.TryParse(Copy(Line, 1, HexSize), Id) then
-            Add(Id);
-        end;
-    if IsFile(Repo.GitPath('rebase-merge/git-rebase-todo')) then
-      for var Name in RebaseFiles do
-        for var Word in ReadText(Repo.GitPath('rebase-merge/' + Name))
-            .Replace(NewLine, ' ')
-            .Split([' ']) do
-        begin
-          var Id: TOid;
-          if TOid.TryParse(Word, Id) then
-            Add(Id);
-        end;
     if WithLogs then
-      for var Name in Names do
+      for var Name in Repo.Refs.LogNames do
         for var Entry in Repo.Refs.ReadLog(Name) do
         begin
           Add(Entry.OldId);
           Add(Entry.NewId);
         end;
-    if IsFile(Repo.IndexPath) then
-      for var Entry in TIndex.Create(Repo.IndexPath, Repo.WorkTree).Entries do
-        if Entry.Mode <> ModeSubmodule then
-          Add(Entry.Id);
+    var Special: TArray<string> := [
+      'HEAD',
+      'ORIG_HEAD',
+      'CHERRY_PICK_HEAD',
+      'REVERT_HEAD',
+      'REBASE_HEAD',
+      'BISECT_HEAD',
+      'AUTO_MERGE'
+    ];
+    var Lists: TArray<string> := ['MERGE_HEAD', 'FETCH_HEAD', 'MERGE_AUTOSTASH'];
+    for var Info in ListWorktrees(Repo) do
+    begin
+      var Refs := Repo.Refs;
+      if not Info.IsCurrent then
+      begin
+        Refs := Repo.OpenRefs(Info.GitDir);
+        for var Name in Refs.ListNames do
+        begin
+          var Id: TOid;
+          if IsPerWorktree(Name) and Refs.TryRead(Name, Id) then
+            Add(Id);
+        end;
+        if WithLogs then
+          for var Name in Refs.LogNames do
+            if IsPerWorktree(Name) then
+              for var Entry in Refs.ReadLog(Name) do
+              begin
+                Add(Entry.OldId);
+                Add(Entry.NewId);
+              end;
+      end;
+      for var Name in Special do
+      begin
+        var Id: TOid;
+        if Refs.TryRead(Name, Id) then
+          Add(Id);
+      end;
+      for var Name in Lists do
+        if IsFile(Info.GitDir + '/' + Name) then
+          for var Line in ReadText(Info.GitDir + '/' + Name).Split([NewLine]) do
+          begin
+            var Id: TOid;
+            if TOid.TryParse(Copy(Line, 1, HexSize), Id) then
+              Add(Id);
+          end;
+      for var Name in RebaseFiles do
+        if IsFile(Info.GitDir + '/rebase-merge/' + Name) then
+          for var Word in ReadText(Info.GitDir + '/rebase-merge/' + Name)
+              .Replace(NewLine, ' ')
+              .Split([' ']) do
+          begin
+            var Id: TOid;
+            if TOid.TryParse(Word, Id) then
+              Add(Id);
+          end;
+      var IndexPath := Info.GitDir + '/index';
+      if Info.IsCurrent then
+        IndexPath := Repo.IndexPath;
+      if IsFile(IndexPath) then
+        for var Entry in TIndex.Create(IndexPath, '').Entries do
+          if Entry.Mode <> ModeSubmodule then
+            Add(Entry.Id);
+    end;
   finally
     Seen.Free;
   end;
@@ -239,19 +268,16 @@ end;
 
 // Drops old entries of the logs: after 90 days, or after 30 days when the branch no longer has
 // the commit (gc.reflogExpire and gc.reflogExpireUnreachable)
-procedure ExpireLogs(const Repo: TRepo);
+procedure ExpireLogsOf(const Repo: TRepo; const Refs: TRefStore; const Names: TArray<string>);
 const
   Day = 86400;
 begin
   var Now := TInstant.Now.ToUnixSeconds;
-  var Names: TArray<string> := ['HEAD'];
-  for var Item in Repo.Refs.List do
-    Names := Names + [Item.Name];
   for var Name in Names do
   begin
-    if not Repo.Refs.HasLog(Name) then
+    if not Refs.HasLog(Name) then
       Continue;
-    var Entries := Repo.Refs.ReadLog(Name);
+    var Entries := Refs.ReadLog(Name);
     var Reached: THashSet<TOid> := nil;
     var Kept := TVec<TReflogEntry>.Create;
     try
@@ -268,7 +294,7 @@ begin
         begin
           var Tip: TOid;
           if Reached = nil then
-            if Repo.Refs.TryRead(Name, Tip) and
+            if Refs.TryRead(Name, Tip) and
                 Repo.Objects.TryPeel(Tip, TObjectKind.Commit, Tip) then
               Reached := Reachable(Repo.Objects, [Tip])
             else
@@ -283,7 +309,26 @@ begin
         Reached.Free;
     end;
     if Kept.Count < Length(Entries) then
-      Repo.Refs.RewriteLog(Name, Entries, Kept.ToArray);
+      Refs.RewriteLog(Name, Entries, Kept.ToArray);
+  end;
+end;
+
+procedure ExpireLogs(const Repo: TRepo);
+begin
+  var Names: TArray<string> := ['HEAD'];
+  for var Item in Repo.Refs.List do
+    Names := Names + [Item.Name];
+  ExpireLogsOf(Repo, Repo.Refs, Names);
+  for var Info in ListWorktrees(Repo) do
+  begin
+    if Info.IsCurrent then
+      Continue;
+    var Refs := Repo.OpenRefs(Info.GitDir);
+    Names := ['HEAD'];
+    for var Name in Refs.ListNames do
+      if IsPerWorktree(Name) then
+        Names := Names + [Name];
+    ExpireLogsOf(Repo, Refs, Names);
   end;
 end;
 
@@ -305,6 +350,12 @@ begin
   end;
   ExpireLogs(Repo);
   PackRefs(Repo);
+  PruneWorktrees(
+    Repo,
+    ExpiryTime(Repo.Config.Get('gc.worktreepruneexpire', '3.months.ago')),
+    False,
+    False
+  );
   var Settings := PackSettings(Args);
   if Args.Has('aggressive') then
   begin
@@ -895,13 +946,38 @@ begin
           if not Entry.NewId.IsZero then
             AddRoot(Entry.NewId, Name);
         end;
-    if IsFile(FRepo.IndexPath) then
-      for var Entry in TIndex.Create(FRepo.IndexPath, FRepo.WorkTree).Entries do
-        if (Entry.Mode <> ModeSubmodule) and not Entry.IntentToAdd then
-          if FKinds.ContainsKey(Entry.Id) then
-            Pending.Add(Entry.Id)
-          else
-            Missing.Add(Entry.Id);
+    for var Info in ListWorktrees(FRepo) do
+    begin
+      var IndexPath := Info.GitDir + '/index';
+      if Info.IsCurrent then
+        IndexPath := FRepo.IndexPath
+      else
+      begin
+        if not Info.Head.IsZero then
+          AddRoot(Info.Head, Info.RefName('HEAD'));
+        var Refs := FRepo.OpenRefs(Info.GitDir);
+        for var Name in Refs.ListNames do
+        begin
+          var Id: TOid;
+          if IsPerWorktree(Name) and Refs.TryRead(Name, Id) then
+            AddRoot(Id, Info.RefName(Name));
+        end;
+        if WithLogs then
+          for var Name in Refs.LogNames do
+            if IsPerWorktree(Name) then
+              for var Entry in Refs.ReadLog(Name) do
+                for var Id in [Entry.OldId, Entry.NewId] do
+                  if not Id.IsZero then
+                    AddRoot(Id, Info.RefName(Name));
+      end;
+      if IsFile(IndexPath) then
+        for var Entry in TIndex.Create(IndexPath, '').Entries do
+          if (Entry.Mode <> ModeSubmodule) and not Entry.IntentToAdd then
+            if FKinds.ContainsKey(Entry.Id) then
+              Pending.Add(Entry.Id)
+            else
+              Missing.Add(Entry.Id);
+    end;
     while Pending.Count > 0 do
     begin
       var Id := Pending.Pop;
