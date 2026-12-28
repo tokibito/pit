@@ -16,7 +16,7 @@ type
   TConflictStyle = (Merge, Diff3);
 
   // Which side a conflict in a text is resolved to
-  TFavor = (None, Ours, Theirs);
+  TFavor = (None, Ours, Theirs, Union);
 
   TMergeLabels = record
     Base, Ours, Theirs: string;
@@ -58,6 +58,19 @@ type
   end;
 
 function MergeTexts(const Base, Ours, Theirs: TBytes; const Options: TMergeOptions): TTextMerge;
+
+type
+  // Merges a file by its attributes. IsBinaryFile is set when nothing can be merged
+  TMergeDriver = reference to function(
+    const Path: string;
+    const Base, Ours, Theirs: TBytes;
+    const Given: TMergeOptions;
+    out IsBinaryFile: Boolean
+  ): TTextMerge;
+
+var
+  // nil to merge all files as text
+  MergeDriver: TMergeDriver;
 
 function MergeTrees(
   const Objects: TObjectStore;
@@ -344,6 +357,12 @@ begin
         AddLines(2, Part.TheirsStart, Part.TheirsStop, False);
         Continue;
       end;
+      TFavor.Union:
+      begin
+        AddLines(1, Part.OursStart, Part.OursStop, True);
+        AddLines(2, Part.TheirsStart, Part.TheirsStop, True);
+        Continue;
+      end;
     end;
     Inc(Result.Conflicts);
     AddMark('<', Options.Labels.Ours);
@@ -619,7 +638,34 @@ begin
     BaseData := FObjects.ReadBlob(Base.Id);
   var OurData := FObjects.ReadBlob(Ours.Id);
   var TheirData := FObjects.ReadBlob(Theirs.Id);
-  if IsBinary(BaseData) or IsBinary(OurData) or IsBinary(TheirData) then
+  var Options := FOptions;
+  Options.MoreMarks := FMoreMarks;
+  // The names of the file when they are not the same
+  var OurName := OursPath;
+  var TheirName := TheirsPath;
+  var Side: Integer;
+  if FMoved.TryGetValue(Path, Side) then
+    if (Side = 1) and (OurName = Path) then
+      OurName := FMovedFrom[Path]
+    else if (Side = 2) and (TheirName = Path) then
+      TheirName := FMovedFrom[Path];
+  if OurName <> TheirName then
+  begin
+    Options.Labels.Ours := Options.Labels.Ours + ':' + OurName;
+    Options.Labels.Theirs := Options.Labels.Theirs + ':' + TheirName;
+    Options.Labels.Base := Options.Labels.Base + ':' + BasePath;
+  end;
+  var Merged := Default(TTextMerge);
+  var IsBinaryFile := False;
+  if Assigned(MergeDriver) then
+    Merged := MergeDriver(Path, BaseData, OurData, TheirData, Options, IsBinaryFile)
+  else
+  begin
+    IsBinaryFile := IsBinary(BaseData) or IsBinary(OurData) or IsBinary(TheirData);
+    if not IsBinaryFile then
+      Merged := MergeTexts(BaseData, OurData, TheirData, Options);
+  end;
+  if IsBinaryFile then
   begin
     case FOptions.Favor of
       TFavor.Theirs: Result.Id := Theirs.Id;
@@ -638,24 +684,6 @@ begin
     end;
     Exit;
   end;
-  var Options := FOptions;
-  Options.MoreMarks := FMoreMarks;
-  // The names of the file when they are not the same
-  var OurName := OursPath;
-  var TheirName := TheirsPath;
-  var Side: Integer;
-  if FMoved.TryGetValue(Path, Side) then
-    if (Side = 1) and (OurName = Path) then
-      OurName := FMovedFrom[Path]
-    else if (Side = 2) and (TheirName = Path) then
-      TheirName := FMovedFrom[Path];
-  if OurName <> TheirName then
-  begin
-    Options.Labels.Ours := Options.Labels.Ours + ':' + OurName;
-    Options.Labels.Theirs := Options.Labels.Theirs + ':' + TheirName;
-    Options.Labels.Base := Options.Labels.Base + ':' + BasePath;
-  end;
-  var Merged := MergeTexts(BaseData, OurData, TheirData, Options);
   Result.Id := FObjects.Write(TObjectKind.Blob, Merged.Contents);
   if Merged.Conflicts > 0 then
     IsClean := False;

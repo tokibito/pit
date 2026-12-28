@@ -50,6 +50,7 @@ type
 implementation
 
 uses
+  Pit.Attributes,
   Pit.Changes,
   Pit.Files,
   Pit.Ignore,
@@ -232,12 +233,14 @@ begin
     FTree.Remove(Path);
     FIndex.Remove(Path);
   end;
+  CheckoutAttributes(FRepo).UseTree(NewTree);
   for var Change in Written.ToArray do
   begin
     // What may still be in the way is ignored
     FTree.ClearWay(Change.Path);
-    FIndex.Put(FTree.WriteEntry(Change.Path, Change.NewMode, Change.NewId));
+    FIndex.Put(FTree.WriteEntry(Change.Path, Change.NewMode, Change.NewId, True));
   end;
+  FTree.FinishEntries(FIndex);
 end;
 
 procedure TCheckout.Force(const NewTree: TOid);
@@ -256,6 +259,7 @@ begin
   finally
     Wanted.Free;
   end;
+  CheckoutAttributes(FRepo).UseTree(NewTree);
   for var Item in Files do
   begin
     var Entry: TIndexEntry;
@@ -272,8 +276,9 @@ begin
       end;
     end;
     FTree.ClearWay(Item.Path);
-    FIndex.Put(FTree.WriteEntry(Item.Path, Item.Mode, Item.Id));
+    FIndex.Put(FTree.WriteEntry(Item.Path, Item.Mode, Item.Id, True));
   end;
+  FTree.FinishEntries(FIndex);
 end;
 
 procedure TCheckout.ResetIndex(const NewTree: TOid);

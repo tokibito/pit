@@ -7,6 +7,7 @@ interface
 uses
   Pit.Base,
   Pit.Changes,
+  Pit.Convert,
   Pit.Files,
   Pit.Ignore,
   Pit.Index,
@@ -29,6 +30,9 @@ type
     FRepo: TRepo;
     FFileMode: Boolean;
     FLinks: Boolean;
+    FConverter: TConverter;
+    // Files that a filter has put off
+    FPending: TVec<TIndexEntry>;
     // The last directory whose parents were seen to be no links
     FSafeParent: string;
     procedure CheckParents(const Path: string);
@@ -43,12 +47,18 @@ type
     );
     function HasFilesBelow(const Directory: string; const Ignore: TIgnore): Boolean;
   public
+    // How Check and Changes tell about line breaks
+    StoreMode: TStoreMode;
     constructor Create(const ARepo: TRepo);
     function FullPath(const Path: string): string;
     // The mode git gives the file. KnownMode is used where the file system has no executable bit
     function ModeOf(const State: TFileState; KnownMode: Integer = 0): Integer;
     // The contents as they are stored: for a link its target
-    function ReadContents(const Path: string; const State: TFileState): TBytes;
+    function ReadContents(
+      const Path: string;
+      const State: TFileState;
+      Mode: TStoreMode = TStoreMode.Quiet
+    ): TBytes;
     // Compares a file with its entry. Refreshed is set when only the time was different, and
     // Entry has the new one then.
     function Check(
@@ -70,8 +80,17 @@ type
     ): TArray<string>;
     // Stores the file and returns its entry
     function StoreFile(const Path: string; KnownMode: Integer = 0): TIndexEntry;
-    // Writes a file, replacing one that is there, and returns its entry
-    function WriteEntry(const Path: string; Mode: Integer; const Id: TOid): TIndexEntry;
+    // Writes a file, replacing one that is there, and returns its entry. With MayDelay a filter can
+    // put it off until FinishEntries.
+    function WriteEntry(
+      const Path: string;
+      Mode: Integer;
+      const Id: TOid;
+      MayDelay: Boolean = False
+    ): TIndexEntry;
+    // Writes the files that were put off and brings their entries up to date
+    procedure FinishEntries(const Index: TIndex);
+    // The contents are taken as they are
     function WriteContents(const Path: string; Mode: Integer; const Contents: TBytes): TFileState;
     procedure Remove(const Path: string);
     // Deletes files that are in the way of Path: one instead of a parent directory, or what is in
@@ -87,7 +106,9 @@ function IsSafePath(const Path: string): Boolean;
 implementation
 
 uses
+  Pit.Attributes,
   Pit.Objects,
+  Pit.Output,
   Pit.Pack,
   Pit.Platform,
   System.Generics.Collections;
@@ -110,12 +131,37 @@ begin
   Result := True;
 end;
 
+var
+  KnownTops: TArray<string>;
+
+function IsKnownTop(const Top: string): Boolean;
+begin
+  Result := TArray.Contains<string>(KnownTops, Top);
+  if not Result then
+    KnownTops := KnownTops + [Top];
+end;
+
 constructor TWorkTree.Create(const ARepo: TRepo);
 begin
   inherited Create;
   FRepo := ARepo;
   FFileMode := ARepo.Config.GetBool('core.filemode', not IsWindows);
   FLinks := ARepo.Config.GetBool('core.symlinks', not IsWindows);
+  FConverter := ConverterOf(ARepo);
+  FPending := TVec<TIndexEntry>.Create;
+  // The index only knows how files are stored when it is told
+  if IsKnownTop(ARepo.WorkTree) then
+    Exit;
+  var Converter := FConverter;
+  var Top := ARepo.WorkTree;
+  var Others: THashStored := HashStored;
+  HashStored :=
+      function(const WorkTree, Path: string; const Data: TBytes): TOid
+      begin
+        if (WorkTree <> Top) and Assigned(Others) then
+          Exit(Others(WorkTree, Path, Data));
+        Result := HashObject(TObjectKind.Blob, Converter.ToStored(Path, Data));
+      end;
 end;
 
 function TWorkTree.FullPath(const Path: string): string;
@@ -143,11 +189,15 @@ begin
     Result := ModeExecutable;
 end;
 
-function TWorkTree.ReadContents(const Path: string; const State: TFileState): TBytes;
+function TWorkTree.ReadContents(
+  const Path: string;
+  const State: TFileState;
+  Mode: TStoreMode
+): TBytes;
 begin
   if State.Kind = TFileKind.fkSymLink then
     Exit(BytesOf(ReadLink(FRepo.FullPath(Path))));
-  Result := ReadFile(FRepo.FullPath(Path));
+  Result := FConverter.ToStored(Path, ReadFile(FRepo.FullPath(Path)), Mode);
 end;
 
 function TWorkTree.Check(
@@ -185,10 +235,14 @@ begin
       Exit(TWorkState.Same);
     Exit(TWorkState.Modified);
   end;
-  NewId := HashObject(TObjectKind.Blob, ReadContents(Entry.Path, State));
+  FConverter.UseIndex(Index);
+  NewId := HashObject(TObjectKind.Blob, ReadContents(Entry.Path, State, StoreMode));
   if (NewMode and $F000) <> (Entry.Mode and $F000) then
     Exit(TWorkState.TypeChanged);
   if (NewId <> Entry.Id) or (NewMode <> Entry.Mode) or Entry.IntentToAdd then
+    Exit(TWorkState.Modified);
+  // git takes a file of another size for changed, also when it would be stored as the same
+  if (Entry.Size <> 0) and (Entry.Size <> State.Size) then
     Exit(TWorkState.Modified);
   if not Entry.HasState(State) then
   begin
@@ -356,8 +410,10 @@ function TWorkTree.StoreFile(const Path: string; KnownMode: Integer): TIndexEntr
 begin
   var State := StateOf(FRepo.FullPath(Path));
   Result := MakeEntry(Path, ModeOf(State, KnownMode), TOid.Zero);
-  Result.Id := FRepo.Objects.Write(TObjectKind.Blob, ReadContents(Path, State));
+  Result.Id := FRepo.Objects.Write(TObjectKind.Blob, ReadContents(Path, State, TStoreMode.Checked));
   Result.SetState(State);
+  if NameOf(Path) = '.gitattributes' then
+    ResetAttributes(FRepo);
 end;
 
 // A tree of others must not reach the directory of the repository, or follow a link out of the
@@ -406,7 +462,12 @@ begin
   Result := StateOf(Full);
 end;
 
-function TWorkTree.WriteEntry(const Path: string; Mode: Integer; const Id: TOid): TIndexEntry;
+function TWorkTree.WriteEntry(
+  const Path: string;
+  Mode: Integer;
+  const Id: TOid;
+  MayDelay: Boolean
+): TIndexEntry;
 begin
   Result := MakeEntry(Path, Mode, Id);
   if Mode = ModeSubmodule then
@@ -414,7 +475,47 @@ begin
     MakeDirectories(FRepo.FullPath(Path));
     Exit;
   end;
-  Result.SetState(WriteContents(Path, Mode, FRepo.Objects.ReadBlob(Id)));
+  var Contents := FRepo.Objects.ReadBlob(Id);
+  if Mode <> ModeLink then
+    if not MayDelay then
+      Contents := FConverter.ToWork(Path, Contents, Id)
+    else if not FConverter.TryToWork(Path, Contents, Id, Contents) then
+    begin
+      FPending.Add(Result);
+      Exit;
+    end;
+  Result.SetState(WriteContents(Path, Mode, Contents));
+  if NameOf(Path) = '.gitattributes' then
+    ResetAttributes(FRepo);
+end;
+
+procedure TWorkTree.FinishEntries(const Index: TIndex);
+begin
+  while FPending.Count > 0 do
+  begin
+    var Ready := FConverter.ReadyFiles;
+    var Left := TVec<TIndexEntry>.Create;
+    for var Item in FPending.ToArray do
+    begin
+      var Entry := Item;
+      var Contents: TBytes;
+      if TArray.Contains<string>(Ready, Entry.Path) and
+          FConverter.TryToWork(Entry.Path, [], Entry.Id, Contents) then
+      begin
+        Entry.SetState(WriteContents(Entry.Path, Entry.Mode, Contents));
+        Index.Put(Entry);
+      end
+      else
+        Left.Add(Entry);
+    end;
+    if Length(Ready) = 0 then
+    begin
+      for var Entry in Left.ToArray do
+        Note('error: ''' + Entry.Path + ''' was not filtered properly');
+      Exit;
+    end;
+    FPending := Left;
+  end;
 end;
 
 procedure TWorkTree.Remove(const Path: string);

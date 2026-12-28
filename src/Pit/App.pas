@@ -13,10 +13,12 @@ function RunPit(const Arguments: TArray<string>): Integer;
 implementation
 
 uses
+  Pit.Attributes,
   Pit.Base,
   Pit.Basic,
   Pit.Branches,
   Pit.Command,
+  Pit.Convert,
   Pit.Files,
   Pit.Maintenance,
   Pit.Merging,
@@ -34,6 +36,7 @@ begin
   RegisterRemotes;
   RegisterMaintenance;
   RegisterPlumbing;
+  RegisterAttributes;
 end;
 
 function UsageText: string;
@@ -49,6 +52,12 @@ begin
   var I := 0;
   while (I < Length(Arguments)) and Arguments[I].StartsWith('-') do
   begin
+    if Arguments[I].StartsWith('--attr-source=') then
+    begin
+      SetAttributeSource(Arguments[I].Substring(14));
+      Inc(I);
+      Continue;
+    end;
     case Arguments[I] of
       '-C':
       begin
@@ -68,6 +77,12 @@ begin
         Inc(I);
         if I < Length(Arguments) then
           Context.Overrides := Context.Overrides + [Arguments[I]];
+      end;
+      '--attr-source':
+      begin
+        Inc(I);
+        if I < Length(Arguments) then
+          SetAttributeSource(Arguments[I]);
       end;
       '--no-pager': ;
       '--version', '-v':
@@ -108,7 +123,11 @@ function RunPit(const Arguments: TArray<string>): Integer;
 begin
   RegisterAll;
   try
-    Result := RunCommand(Arguments);
+    try
+      Result := RunCommand(Arguments);
+    finally
+      CloseConverters;
+    end;
     FlushOutput;
   except
     on E: EPit do

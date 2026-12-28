@@ -12,6 +12,8 @@ uses
   Pit.Base,
   Pit.Command,
   Pit.Config,
+  Pit.Convert,
+  Pit.Drivers,
   Pit.Files,
   Pit.Format,
   Pit.History,
@@ -85,7 +87,20 @@ end;
 
 function RunHashObject(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'w stdin t= no-filters stdin-paths');
+  var Args := TArgs.Create(Context.Arguments, 'w stdin t= path= no-filters stdin-paths');
+  if Args.Has('path') and (Args.Has('no-filters') or Args.Has('stdin-paths')) then
+  begin
+    var Other := '--no-filters';
+    if Args.Has('stdin-paths') then
+      Other := '--stdin-paths';
+    var Text := 'Can''t use --path with ' + Other;
+    if Other = '--stdin-paths' then
+      Text := 'Can''t use --stdin-paths with --path';
+    raise EPit.CreateError(
+      Text + #10'usage: pit hash-object [-t <type>] [-w] [--path=<file> | --no-filters]',
+      129
+    );
+  end;
   Context.AdoptObjectFormat;
   var Kind := KindFromName(Args.Get('t', 'blob'));
   if Kind = TObjectKind.Unknown then
@@ -103,8 +118,33 @@ begin
         else
           EmitLine(HashObject(Kind, Data).ToHex);
       end;
+  // As the file would be stored at the path
+  var Convert: TFunc<string, TBytes, TBytes> :=
+      function(Path: string; Data: TBytes): TBytes
+      begin
+        Result := Data;
+        if Args.Has('no-filters') or (Kind <> TObjectKind.Blob) then
+          Exit;
+        // Without a repository there are no attributes
+        var Repo: TRepo := nil;
+        try
+          Repo := Context.Repo;
+        except
+          on EPit do
+            Exit;
+        end;
+        if Args.Has('path') then
+          Path := Args.Get('path');
+        Path := Repo.Prefix + SlashPath(Path);
+        if IsRooted(Path) then
+          Path := Path.Substring(Path.LastIndexOf('/') + 1);
+        Result := ConverterOf(Repo).ToStored(Path, Data, TStoreMode.Checked);
+      end;
   if Args.Has('stdin') then
-    Show(ReadInput);
+    if Args.Has('path') then
+      Show(Convert('', ReadInput))
+    else
+      Show(ReadInput);
   var Paths := Args.All;
   if Args.Has('stdin-paths') then
     Paths := Paths + InputLines;
@@ -112,7 +152,7 @@ begin
   begin
     if not IsFile(Context.FullPath(Path)) then
       raise EPit.CreateFmt('could not open ''%s'' for reading: No such file or directory', [Path]);
-    Show(ReadFile(Context.FullPath(Path)));
+    Show(Convert(Path, ReadFile(Context.FullPath(Path))));
   end;
   Result := 0;
 end;
@@ -128,8 +168,39 @@ begin
       QuotePath(Name);
 end;
 
-procedure ShowBatch(const Repo: TRepo; const Name: string; WithContents: Boolean);
+// The contents as they would be in the work tree, or as the program of `diff` shows them
+function FilteredBlob(
+  const Repo: TRepo;
+  const Path: string;
+  const Id: TOid;
+  AsText: Boolean
+): TBytes;
 begin
+  Result := Repo.Objects.ReadBlob(Id);
+  if AsText then
+    Result := ConvertToText(Repo, DiffDriverOf(Repo, Path), Result, Id)
+  else
+    Result := ConverterOf(Repo).ToWork(Path, Result, Id);
+end;
+
+procedure ShowBatch(
+  const Repo: TRepo;
+  const Given: string;
+  WithContents, Filters, AsText: Boolean
+);
+begin
+  var Name := Given;
+  var Path := '';
+  if Filters or AsText then
+  begin
+    // `OBJECT PATH`
+    var Space := Given.IndexOf(' ');
+    if Space >= 0 then
+    begin
+      Name := Given.Substring(0, Space);
+      Path := Given.Substring(Space + 1);
+    end;
+  end;
   var Id: TOid;
   var Item: TRawObject;
   if not TryResolve(Repo, Name, Id) or not Repo.Objects.TryRead(Id, Item) then
@@ -140,6 +211,12 @@ begin
   EmitLine(Id.ToHex + ' ' + KindNames[Item.Kind] + ' ' + Length(Item.Data).ToString);
   if WithContents then
   begin
+    if (Filters or AsText) and (Item.Kind = TObjectKind.Blob) then
+    begin
+      if Path = '' then
+        raise EPit.CreateFmt('missing path for ''%s''', [Id.ToHex]);
+      Item.Data := FilteredBlob(Repo, Path, Id, AsText);
+    end;
     EmitBytes(Item.Data);
     EmitLine('');
   end;
@@ -167,23 +244,54 @@ end;
 
 function RunCatFile(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 't s p e batch batch-check batch-all-objects');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    't s p e batch batch-check batch-all-objects filters textconv path='
+  );
   var Repo := Context.Repo;
   Result := 0;
   if Args.Has('batch') or Args.Has('batch-check') then
   begin
     if Args.Has('batch-all-objects') then
       for var Id in AllObjects(Repo.Objects) do
-        ShowBatch(Repo, Id.ToHex, Args.Has('batch'))
+        ShowBatch(Repo, Id.ToHex, Args.Has('batch'), False, False)
     else
       for var Line in InputLines do
-        ShowBatch(Repo, Line, Args.Has('batch'));
+        ShowBatch(
+          Repo,
+          Line,
+          Args.Has('batch'),
+          Args.Has('filters'),
+          Args.Has('textconv')
+        );
     Exit;
   end;
   var Names := Args.All;
   if (Length(Names) = 0) or (Length(Names) > 2) then
     raise EPit.CreateError('usage: pit cat-file (-t | -s | -e | -p | <type>) <object>', 129);
+  if Args.Has('path') and not Args.Has('filters') and not Args.Has('textconv') then
+    raise EPit.CreateError(
+      '''--path=<path|tree-ish>'' needs ''--filters'' or ''--textconv''',
+      129
+    );
   var Id := Resolve(Repo, Names[High(Names)]);
+  if Args.Has('filters') or Args.Has('textconv') then
+  begin
+    var Path := Args.Get('path');
+    var Colon := Names[0].IndexOf(':');
+    if (Path = '') and (Colon >= 0) then
+      Path := Names[0].Substring(Colon + 1);
+    if Path = '' then
+      raise EPit.CreateFmt(
+        '<object>:<path> required, only <object> ''%s'' given',
+        [Names[0]]
+      );
+    if Repo.Objects.Read(Id).Kind = TObjectKind.Blob then
+      EmitBytes(FilteredBlob(Repo, Path, Id, Args.Has('textconv')))
+    else
+      EmitBytes(Repo.Objects.Read(Id).Data);
+    Exit;
+  end;
   if Length(Names) = 2 then
   begin
     var Kind := KindFromName(Names[0]);
@@ -346,7 +454,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     's|stage c|cached o|others u|unmerged d|deleted m|modified i|ignored exclude-standard z ' +
-        'error-unmatch full-name'
+        'error-unmatch full-name eol'
   );
   var Repo := Context.Repo;
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
@@ -362,6 +470,20 @@ begin
           Result := RelativeTo(Repo.Prefix, Path);
         if not Args.Has('z') then
           Result := QuotePath(Result);
+      end;
+  // The line breaks in the index and in the work tree, and the attributes about them
+  var Eol: TFunc<string, string, string> :=
+      function(Path, InIndex: string): string
+      begin
+        Result := '';
+        if not Args.Has('eol') then
+          Exit;
+        var State := StateOf(Repo.FullPath(Path));
+        var InFile := '';
+        if State.Exists and (State.Kind = TFileKind.fkFile) then
+          InFile := EolText(ReadFile(Repo.FullPath(Path)));
+        Result := 'i/' + InIndex.PadRight(5) + ' w/' + InFile.PadRight(5) + ' attr/' +
+            EolAttributeText(Repo, Path).PadRight(17) + #9;
       end;
   // Without a path only the files below the current directory are listed
   var InScope: TFunc<string, Boolean> :=
@@ -385,7 +507,7 @@ begin
     TArray.Sort<string>(Found);
     for var Path in Found do
       if InScope(Path) then
-        Emit(Name(Path) + Stop);
+        Emit(Eol(Path, '') + Name(Path) + Stop);
   end;
   // An entry is listed once for each reason
   var ShowsStage := Args.Has('stage') or Args.Has('unmerged');
@@ -434,7 +556,10 @@ begin
           Emit(
             IntToOctal(Entry.Mode) + ' ' + Entry.Id.ToHex + ' ' + Entry.Stage.ToString + #9
           );
-        Emit(Name(Entry.Path) + Stop);
+        var InIndex := '';
+        if Args.Has('eol') and ((Entry.Mode = ModeFile) or (Entry.Mode = ModeExecutable)) then
+          InIndex := EolText(Repo.Objects.ReadBlob(Entry.Id));
+        Emit(Eol(Entry.Path, InIndex) + Name(Entry.Path) + Stop);
       end;
     end;
   finally

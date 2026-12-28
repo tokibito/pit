@@ -25,6 +25,7 @@ function FindRemoteOf(
 implementation
 
 uses
+  Pit.Attributes,
   Pit.Base,
   Pit.Changes,
   Pit.Checkout,
@@ -571,6 +572,8 @@ begin
     Names.Free;
   end;
 
+  if not Options.Tree.IsZero then
+    CheckoutAttributes(Repo).UseTree(Options.Tree);
   for var Entry in Wanted.ToArray do
   begin
     var Known: TIndexEntry;

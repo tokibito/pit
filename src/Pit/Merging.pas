@@ -25,6 +25,7 @@ function MergeForPull(
 implementation
 
 uses
+  Pit.Attributes,
   Pit.Base,
   Pit.Changes,
   Pit.Checkout,
@@ -102,6 +103,7 @@ begin
       Tree.Remove(Path);
       Index.Remove(Path);
     end;
+    CheckoutAttributes(Repo).UseTree(Repo.Objects.ReadCommit(Target).Tree);
     for var Item in Wanted.Values do
     begin
       var Entry: TIndexEntry;

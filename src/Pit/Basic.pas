@@ -15,6 +15,7 @@ uses
   Pit.Combined,
   Pit.Command,
   Pit.Committing,
+  Pit.Convert,
   Pit.Dates,
   Pit.Files,
   Pit.Format,
@@ -83,13 +84,14 @@ function RunAdd(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add'
+    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add renormalize'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
   Result := 0;
-  if (Length(Names) = 0) and not Args.Has('all') and not Args.Has('update') then
+  if (Length(Names) = 0) and not Args.Has('all') and not Args.Has('update') and
+      not Args.Has('renormalize') then
   begin
     Note('Nothing specified, nothing added.'#10'hint: Maybe you wanted to say ''git add .''?');
     Exit;
@@ -104,6 +106,30 @@ begin
         if Args.Has('verbose') or Args.Has('dry-run') then
           EmitLine(Text);
       end;
+
+  if Args.Has('renormalize') then
+  begin
+    // All tracked files are stored again
+    ConverterOf(Repo).Renormalize := True;
+    for var Entry in Index.Entries do
+      if Spec.Matches(Entry.Path) and (Entry.Stage = 0) and (Entry.Mode <> ModeSubmodule) then
+      begin
+        var State := StateOf(Repo.FullPath(Entry.Path));
+        if not State.Exists then
+          raise EPit.CreateFmt(
+            'unable to stat ''%s'': No such file or directory',
+            [Entry.Path]
+          );
+        var NewEntry := Tree.StoreFile(Entry.Path, Entry.Mode);
+        if not Args.Has('dry-run') then
+          Index.Put(NewEntry);
+        Report('add ''' + Entry.Path + '''');
+      end;
+    Spec.CheckAllMatched;
+    if not Args.Has('dry-run') then
+      Index.Save;
+    Exit;
+  end;
 
   // Which arguments name something is checked before anything changes
   var Untracked: TArray<string> := [];
@@ -910,7 +936,8 @@ end;
 
 const
   ShowFlags = ' p|u|patch stat shortstat numstat summary name-only name-status raw U|unified= ' +
-      'full-index M|find-renames=? no-renames s|no-patch minimal no-color no-ext-diff cc c ';
+      'full-index M|find-renames=? no-renames s|no-patch minimal no-color ext-diff no-ext-diff ' +
+      'textconv no-textconv cc c ';
 
 function ParseShowOptions(const Repo: TRepo; const Args: TArgs): TShowOptions;
 begin
@@ -925,6 +952,8 @@ begin
   Result.Raw := Args.Has('raw');
   Result.FullIndex := Args.Has('full-index');
   Result.Context := Args.GetInt('unified', 3);
+  Result.NoTextConv := Args.Has('no-textconv');
+  Result.ExternalDiff := Args.Has('ext-diff');
   var Setting := Repo.Config.Get('diff.renames', 'true').ToLower;
   if (Setting = 'false') or (Setting = 'no') or (Setting = '0') then
     Result.RenameScore := 0;
@@ -1120,6 +1149,16 @@ begin
   );
 end;
 
+// Without the files that would be stored as they are in the index
+function WithContents(const Changes: TArray<TChange>): TArray<TChange>;
+begin
+  var Kept := TVec<TChange>.Create;
+  for var Change in Changes do
+    if (Change.OldId <> Change.NewId) or (Change.OldMode <> Change.NewMode) then
+      Kept.Add(Change);
+  Result := Kept.ToArray;
+end;
+
 function RunDiff(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -1130,6 +1169,7 @@ begin
   var Options := ParseShowOptions(Repo, Args);
   if not Options.HasAny and not Args.Has('no-patch') then
     Options.Patch := True;
+  Options.ExternalDiff := not Args.Has('no-ext-diff');
   var Names: TArray<string>;
   var Paths: TArray<string>;
   SplitArguments(Repo, Args, Names, Paths);
@@ -1198,6 +1238,7 @@ begin
     Repo.NeedWorkTree;
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
     var Tree := TWorkTree.Create(Repo);
+    Tree.StoreMode := TStoreMode.Warns;
     Reader :=
         function(const Change: TChange): TBytes
         begin
@@ -1210,7 +1251,7 @@ begin
       )
     else
     begin
-      Changes := Tree.Changes(Index, nil, True);
+      Changes := WithContents(Tree.Changes(Index, nil, True));
       // The combined patches come before everything else
       for var Path in Index.UnmergedPaths do
         if not Options.Patch or not Spec.IsEmpty and not Spec.Matches(Path) or

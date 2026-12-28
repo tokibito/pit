@@ -24,6 +24,10 @@ type
     FullIndex: Boolean;
     // Show nothing
     Quiet: Boolean;
+    // Show the contents as they are and not what the programs of the attributes make of them
+    NoTextConv: Boolean;
+    // Let the programs of the attributes and of GIT_EXTERNAL_DIFF show the differences
+    ExternalDiff: Boolean;
     // Percent; 0 looks for no renames
     RenameScore: Integer;
     class function Default: TShowOptions; static;
@@ -49,6 +53,7 @@ implementation
 
 uses
   Pit.Diff,
+  Pit.Drivers,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,
@@ -70,6 +75,9 @@ end;
 type
   TContents = record
     Old, New: TBytes;
+    Driver: TDiffDriver;
+    // Among the files that are shown, from 1
+    Position, Total: Integer;
   end;
 
 function SubmoduleText(const Id: TOid): TBytes;
@@ -86,6 +94,7 @@ function LoadContents(
 ): TContents;
 begin
   Result := Default(TContents);
+  Result.Driver := DiffDriverOf(Repo, Change.Path);
   if Change.OldMode = ModeSubmodule then
     Result.Old := SubmoduleText(Change.OldId)
   else if (Change.OldMode <> 0) and not Change.OldId.IsZero then
@@ -117,6 +126,30 @@ begin
   if Change.Status = 'U' then
   begin
     EmitLine('* Unmerged path ' + QuotePath(Change.Path));
+    Exit;
+  end;
+  var External := '';
+  if Options.ExternalDiff then
+    External := Contents.Driver.Command;
+  if Options.ExternalDiff and (External = '') then
+    External := EnvVar('GIT_EXTERNAL_DIFF');
+  if Options.ExternalDiff and (External = '') then
+    External := Repo.Config.Get('diff.external');
+  if External <> '' then
+  begin
+    RunExternalDiff(
+      Repo,
+      External,
+      Change.Path,
+      Contents.Old,
+      Contents.New,
+      Change.OldId,
+      Change.NewId,
+      Change.OldMode,
+      Change.NewMode,
+      Contents.Position,
+      Contents.Total
+    );
     Exit;
   end;
   EmitLine('diff --git ' + QuotePath('a/' + Change.OldPath) + ' ' + QuotePath('b/' + Change.Path));
@@ -159,14 +192,25 @@ begin
   var NewSide := '/dev/null';
   if Change.NewMode <> 0 then
     NewSide := SideName('b/', Change.Path);
-  if IsBinary(Contents.Old) or IsBinary(Contents.New) then
+  var Old := Contents.Old;
+  var New := Contents.New;
+  if not Options.NoTextConv and (Contents.Driver.TextConv <> '') and
+      (Change.OldMode <> ModeLink) and (Change.NewMode <> ModeLink) then
+  begin
+    if Change.OldMode <> 0 then
+      Old := ConvertToText(Repo, Contents.Driver, Old, Change.OldId);
+    if Change.NewMode <> 0 then
+      New := ConvertToText(Repo, Contents.Driver, New, Change.NewId);
+  end
+  else if Contents.Driver.IsBinary(Old) or Contents.Driver.IsBinary(New) then
   begin
     EmitLine('Binary files ' + OldSide.TrimRight + ' and ' + NewSide.TrimRight + ' differ');
     Exit;
   end;
-  var Diff := CompareTexts(Contents.Old, Contents.New);
+  var Diff := CompareTexts(Old, New);
   if Length(Diff.Hunks) = 0 then
     Exit;
+  Diff.FindHeading := Contents.Driver.Heading;
   EmitLine('--- ' + OldSide);
   EmitLine('+++ ' + NewSide);
   var Target := TByteBuilder.Create;
@@ -439,7 +483,11 @@ begin
     SetLength(Loaded, Length(Changes));
     for var I := 0 to High(Changes) do
       if Changes[I].Status <> 'U' then
+      begin
         Loaded[I] := LoadContents(Repo, Changes[I], ReadNew);
+        Loaded[I].Position := I + 1;
+        Loaded[I].Total := Length(Changes);
+      end;
   end;
 
   if Options.Raw then
@@ -476,7 +524,8 @@ begin
       Stats[I].Unmerged := Changes[I].Status = 'U';
       Stats[I].OldSize := Length(Loaded[I].Old);
       Stats[I].NewSize := Length(Loaded[I].New);
-      Stats[I].Binary := IsBinary(Loaded[I].Old) or IsBinary(Loaded[I].New);
+      Stats[I].Binary := Loaded[I].Driver.IsBinary(Loaded[I].Old) or
+          Loaded[I].Driver.IsBinary(Loaded[I].New);
       if not Stats[I].Binary and (Changes[I].OldId <> Changes[I].NewId) then
       begin
         var Diff := CompareTexts(Loaded[I].Old, Loaded[I].New);

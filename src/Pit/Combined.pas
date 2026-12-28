@@ -33,6 +33,7 @@ implementation
 
 uses
   Pit.Diff,
+  Pit.Drivers,
   Pit.Output,
   System.Math;
 
@@ -136,23 +137,24 @@ begin
   Result := Copy(Result, 1, Length(Result) - 1);
 end;
 
-procedure ShowCombined(
+procedure ShowConverted(
   const Repo: TRepo;
   const Path: string;
   const Parents: TArray<TParentFile>;
   NewMode: Integer;
   const NewId: TOid;
-  const NewData: TBytes
+  const NewData: TBytes;
+  const Driver: TDiffDriver
 );
 begin
   var Count := Length(Parents);
   var AllParents := 1 shl Count - 1;
   var Utf8 := IsUtf8(NewData);
-  var HasBinary := IsBinary(NewData);
+  var HasBinary := (Driver.TextConv = '') and Driver.IsBinary(NewData);
   for var Parent in Parents do
   begin
     Utf8 := Utf8 and IsUtf8(Parent.Data);
-    HasBinary := HasBinary or IsBinary(Parent.Data);
+    HasBinary := HasBinary or (Driver.TextConv = '') and Driver.IsBinary(Parent.Data);
   end;
 
   var NewLines := TTextLines.Create(NewData, Utf8);
@@ -314,7 +316,7 @@ begin
     var NewSize := Stop - First;
     Header := Header + ' +' + (First + Ord(NewSize > 0)).ToString + ',' + NewSize.ToString + ' ' +
         Fence;
-    var Heading := HeadingBefore(NewLines, First);
+    var Heading := HeadingBefore(NewLines, First, Driver.Heading);
     Target.AddText(Header);
     if Heading <> '' then
       Target.Add(FromLossless(ShortHeading(Heading), Utf8));
@@ -345,6 +347,31 @@ begin
     I := Last + 1;
   end;
   EmitBytes(Target.ToBytes);
+end;
+
+procedure ShowCombined(
+  const Repo: TRepo;
+  const Path: string;
+  const Parents: TArray<TParentFile>;
+  NewMode: Integer;
+  const NewId: TOid;
+  const NewData: TBytes
+);
+begin
+  var Driver := DiffDriverOf(Repo, Path);
+  if Driver.TextConv = '' then
+  begin
+    ShowConverted(Repo, Path, Parents, NewMode, NewId, NewData, Driver);
+    Exit;
+  end;
+  var Texts := Copy(Parents);
+  for var I := 0 to High(Texts) do
+    if Texts[I].Mode <> 0 then
+      Texts[I].Data := ConvertToText(Repo, Driver, Texts[I].Data, Texts[I].Id);
+  var Text := NewData;
+  if NewMode <> 0 then
+    Text := ConvertToText(Repo, Driver, Text, NewId);
+  ShowConverted(Repo, Path, Texts, NewMode, NewId, Text, Driver);
 end;
 
 end.

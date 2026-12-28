@@ -36,8 +36,13 @@ type
 
   TDiffAlgorithm = (Myers, Histogram);
 
+  // Whether a line is the heading of what follows it, and what is shown of it
+  THeadingFinder = reference to function(const Line: string; out Text: string): Boolean;
+
   TTextDiff = class(TRefObject)
   public
+    // nil for the usual rule
+    FindHeading: THeadingFinder;
     OldLines, NewLines: TTextLines;
     Hunks: TArray<THunk>;
     function Added: Integer;
@@ -64,7 +69,11 @@ function NumberLines(const Texts: array of TTextLines): TArray<TArray<Integer>>;
 
 // The heading after the second @@: the last line before the hunk that looks like the start of a
 // function, that is with a letter, `_` or `$` in the first column
-function HeadingBefore(const Lines: TTextLines; At: Integer): string;
+function HeadingBefore(
+  const Lines: TTextLines;
+  At: Integer;
+  const Finder: THeadingFinder = nil
+): string;
 
 // Writes the hunks in the unified format
 procedure WriteUnified(const Target: TByteBuilder; const Diff: TTextDiff; Context: Integer);
@@ -715,11 +724,25 @@ begin
   );
 end;
 
-function HeadingBefore(const Lines: TTextLines; At: Integer): string;
+function HeadingBefore(
+  const Lines: TTextLines;
+  At: Integer;
+  const Finder: THeadingFinder
+): string;
 begin
   for var I := At - 1 downto 0 do
   begin
     var Line := Lines.Items[I];
+    if Assigned(Finder) then
+    begin
+      var Text: string;
+      if not Finder(Line.TrimRight([#10, #13]), Text) then
+        Continue;
+      var Bytes := FromLossless(Text, Lines.Utf8);
+      if Length(Bytes) > 80 then
+        Text := ToLossless(Copy(Bytes, 0, 80), Lines.Utf8);
+      Exit((' ' + Text).TrimRight);
+    end;
     if Line = '' then
       Continue;
     var C := Line[1];
@@ -777,7 +800,7 @@ begin
       '@@ -' + RangeText(OldStart, OldEnd - OldStart) + ' +' +
           RangeText(NewStart, NewEnd - NewStart) + ' @@'
     );
-    var Heading := HeadingBefore(Diff.OldLines, OldStart);
+    var Heading := HeadingBefore(Diff.OldLines, OldStart, Diff.FindHeading);
     if Heading <> '' then
       Target.Add(FromLossless(Heading, Diff.OldLines.Utf8));
     Target.AddByte(10);

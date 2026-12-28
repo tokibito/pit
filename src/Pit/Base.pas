@@ -98,6 +98,8 @@ function HasEnvVar(const Name: string): Boolean;
 
 // A path as git shows it: in quotes with C escapes when it has special characters
 function QuotePath(const Path: string; AlsoSpaces: Boolean = False): string;
+// Takes a text in quotes with C escapes from the start of Text. Returns False when it is not one.
+function TakeQuoted(var Text: string; out Value: string): Boolean;
 
 implementation
 
@@ -463,6 +465,56 @@ begin
         Result := Result + Chr(B);
     end;
   Result := Result + '"';
+end;
+
+function TakeQuoted(var Text: string; out Value: string): Boolean;
+begin
+  Value := '';
+  if not Text.StartsWith('"') then
+    Exit(False);
+  var Target := TByteBuilder.Create;
+  var I := 2;
+  while I <= Length(Text) do
+  begin
+    var C := Text[I];
+    Inc(I);
+    if C = '"' then
+    begin
+      Value := TextOf(Target.ToBytes);
+      Text := Copy(Text, I, Length(Text));
+      Exit(True);
+    end;
+    if (C <> '\') or (I > Length(Text)) then
+    begin
+      Target.AddText(C.ToString);
+      Continue;
+    end;
+    C := Text[I];
+    Inc(I);
+    case C of
+      'a': Target.AddByte(7);
+      'b': Target.AddByte(8);
+      't': Target.AddByte(9);
+      'n': Target.AddByte(10);
+      'v': Target.AddByte(11);
+      'f': Target.AddByte(12);
+      'r': Target.AddByte(13);
+      '"', '\': Target.AddByte(Ord(C));
+      '0'..'3':
+      begin
+        if (I + 1 > Length(Text)) or not CharInSet(Text[I], ['0'..'7']) or
+            not CharInSet(Text[I + 1], ['0'..'7']) then
+          Exit(False);
+        Target.AddByte(
+          (Ord(C) - 48) * 64 + (Ord(Text[I]) - 48) * 8 + Ord(Text[I + 1]) - 48
+        );
+        Inc(I, 2);
+      end;
+    else
+      Exit(False);
+    end;
+  end;
+  Result := False;
 end;
 
 end.

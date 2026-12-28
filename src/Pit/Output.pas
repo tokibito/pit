@@ -16,6 +16,12 @@ procedure FlushOutput;
 // To the error output, after what was written to the standard output
 procedure Note(const Text: string);
 
+// The standard input as bytes, and split at line breaks or zeros
+function ReadInput: TBytes;
+// Lines may be in quotes
+function InputItems(WithZeros: Boolean): TArray<string>;
+function SplitItems(const Text: string; WithZeros: Boolean): TArray<string>;
+
 type
   // The arguments of a command in the style of git. Options lists them separated by spaces:
   // `a|all` takes no value, `m|message=` takes one, `abbrev=?` takes one only after `=`, and
@@ -94,6 +100,48 @@ procedure Note(const Text: string);
 begin
   FlushOutput;
   WriteLn(ErrOutput, Text);
+end;
+
+function ReadInput: TBytes;
+begin
+  FlushOutput;
+  var Target := TByteBuilder.Create;
+  var Buffer: TBytes;
+  SetLength(Buffer, FlushSize);
+  while True do
+  begin
+    var Count := TConsole.Input.Read(Buffer, 0, Length(Buffer));
+    if Count <= 0 then
+      Break;
+    Target.Add(Buffer, 0, Count);
+  end;
+  Result := Target.ToBytes;
+end;
+
+function SplitItems(const Text: string; WithZeros: Boolean): TArray<string>;
+begin
+  var Mark := NewLine;
+  if WithZeros then
+    Mark := #0;
+  Result := Text.Split([Mark]);
+  if (Length(Result) > 0) and (Result[High(Result)] = '') then
+    SetLength(Result, High(Result));
+  if WithZeros then
+    Exit;
+  for var I := 0 to High(Result) do
+  begin
+    if Result[I].EndsWith(#13) then
+      Result[I] := Copy(Result[I], 1, Length(Result[I]) - 1);
+    var Value: string;
+    var Rest := Result[I];
+    if TakeQuoted(Rest, Value) and (Rest = '') then
+      Result[I] := Value;
+  end;
+end;
+
+function InputItems(WithZeros: Boolean): TArray<string>;
+begin
+  Result := SplitItems(TextOf(ReadInput), WithZeros);
 end;
 
 { TArgs }

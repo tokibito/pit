@@ -89,6 +89,13 @@ type
     property Entries: TArray<TIndexEntry> read GetEntries;
   end;
 
+type
+  THashStored = reference to function(const WorkTree, Path: string; const Data: TBytes): TOid;
+
+var
+  // The name that the contents of a file of the work tree get when they are stored
+  HashStored: THashStored;
+
 function MakeEntry(
   const Path: string;
   Mode: Integer;
@@ -240,7 +247,10 @@ begin
   if not State.Exists or (State.Kind <> TFileKind.fkFile) or (State.Size <> Entry.Size) or
       (State.Modified div Second <> Entry.Modified div Second) then
     Exit(False);
-  Result := HashObject(TObjectKind.Blob, ReadFile(JoinPath(FWorkTree, Entry.Path))) <> Entry.Id;
+  var Data := ReadFile(JoinPath(FWorkTree, Entry.Path));
+  if Assigned(HashStored) then
+    Exit(HashStored(FWorkTree, Entry.Path, Data) <> Entry.Id);
+  Result := HashObject(TObjectKind.Blob, Data) <> Entry.Id;
 end;
 
 function TIndex.ToBytes: TBytes;
