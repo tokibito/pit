@@ -899,6 +899,28 @@ begin
   if IsMelt then
   begin
     var Old := FRepo.Objects.ReadCommit(Head);
+    if (Merged.Tree <> HeadTree) and not Old.FirstParent.IsZero and
+        (Merged.Tree = FRepo.Objects.ReadCommit(Old.FirstParent).Tree) then
+    begin
+      // The user has to say whether the commit goes or stays
+      WriteText(FRepo.GitPath('MERGE_MSG'), Load('message-squash'));
+      SaveStop(Commit, Load('message-squash'));
+      Save('amend', Head.ToHex + NewLine);
+      Note(
+        'You asked to amend the most recent commit, but doing so would make'#10 +
+            'it empty. You can repeat your command with --allow-empty, or you can'#10 +
+            'remove the commit entirely with "git reset HEAD^".'
+      );
+      var Status := TStatus.Create(FRepo, nil, True, TUntrackedMode.Normal, False);
+      // Compared with what would be left of the commit
+      Status.Staged := [];
+      Status.ShowLong(False);
+      EmitLine('No changes');
+      Note(
+        'Could not apply ' + FRepo.Objects.Abbreviate(Commit.Id) + '... ' + Item.Text
+      );
+      Exit(1);
+    end;
     if Following.IsMelt then
       // More to come: the message is only kept for them
       MakePicked(Merged.Tree, Old.Author, Load('message-squash'), Word, True, False, [])

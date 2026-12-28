@@ -266,6 +266,10 @@ begin
   var Operation := CurrentOperation(Repo);
   if Amend and (Operation = TOperation.Merging) then
     raise EPit.Create('You are in the middle of a merge -- cannot amend.');
+  // A rebase that waits for the user to decide about an empty commit
+  var IsRebasePick := (Operation = TOperation.Rebasing) and Repo.Refs.Exists('CHERRY_PICK_HEAD');
+  if Amend and IsRebasePick then
+    raise EPit.Create('You are in the middle of a rebase -- cannot amend.');
   if Amend and (Operation = TOperation.CherryPicking) then
     raise EPit.Create('You are in the middle of a cherry-pick -- cannot amend.');
 
@@ -304,7 +308,8 @@ begin
     Author := Reused.Author
   else if Amend and not Args.Has('reset-author') then
     Author := Old.Author
-  else if (Operation = TOperation.CherryPicking) and not Args.Has('reset-author') then
+  else if ((Operation = TOperation.CherryPicking) or IsRebasePick) and
+      not Args.Has('reset-author') then
     Author := Repo.Objects.ReadCommit(
       Resolve(Repo, 'CHERRY_PICK_HEAD')
     ).Author;
@@ -357,6 +362,8 @@ begin
         raise EPit.Create('cannot do a partial commit during a merge.');
       if Operation = TOperation.CherryPicking then
         raise EPit.Create('cannot do a partial commit during a cherry-pick.');
+      if IsRebasePick then
+        raise EPit.Create('cannot do a partial commit during a rebase.');
       Partial := TIndex.Create('', '');
       for var Item in FlattenTree(Repo.Objects, Repo.HeadTree) do
       begin
@@ -688,7 +695,9 @@ begin
     else if Operation = TOperation.Merging then
       Details.Action := 'commit (merge)'
     else if Operation = TOperation.CherryPicking then
-      Details.Action := 'commit (cherry-pick)';
+      Details.Action := 'commit (cherry-pick)'
+    else if IsRebasePick then
+      Details.Action := 'commit (rebase)';
     if LogAction <> '' then
       Details.Action := LogAction;
     RememberConflicts(Repo, False);

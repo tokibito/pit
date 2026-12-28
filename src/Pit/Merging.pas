@@ -791,6 +791,7 @@ begin
   begin
     if not Settings.Quiet then
       EmitLine('Already up to date.');
+    RemoveFile(Repo.GitPath('MERGE_MSG'));
     Exit(0);
   end;
   var OldTree := Repo.HeadTree;
@@ -817,6 +818,8 @@ begin
       if not Settings.Quiet then
         EmitLine('Fast-forward');
       Repo.Refs.UpdateFrom('HEAD', Head, Id, Settings.Action + ': Fast-forward');
+      // Of what may have been staged before
+      RemoveFile(Repo.GitPath('MERGE_MSG'));
     end;
     if not Settings.Quiet and not Settings.NoStat then
       ShowMerged(Repo, OldTree, NewTree);
@@ -1357,6 +1360,7 @@ begin
     if Kept.Count = 0 then
     begin
       EmitLine('Already up to date.');
+      RemoveFile(Repo.GitPath('MERGE_MSG'));
       Exit(0);
     end;
     Ids := Kept.ToArray;
@@ -1608,13 +1612,15 @@ begin
   if not Merged.IsClean then
   begin
     WriteText(Repo.GitPath('MERGE_MSG'), Message + ConflictList(Merged.Conflicted));
-    if not Options.NoCommit then
+    if not Options.NoCommit or (Options.Action = TPickAction.Undo) then
       Repo.Refs.SetDirect(HeadName, Id);
     Exit(TPickResult.Conflict);
   end;
   if Options.NoCommit then
   begin
     WriteText(Repo.GitPath('MERGE_MSG'), Message);
+    if Options.Action = TPickAction.Undo then
+      Repo.Refs.SetDirect(HeadName, Id);
     Exit(TPickResult.Done);
   end;
   if Merged.Tree = Repo.HeadTree then

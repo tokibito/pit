@@ -35,6 +35,7 @@ uses
   Pit.Changes,
   Pit.Checkout,
   Pit.Command,
+  Pit.Committing,
   Pit.Dates,
   Pit.Drivers,
   Pit.Files,
@@ -312,6 +313,7 @@ begin
   var Head := Repo.HeadCommit;
   Repo.Refs.UpdateDirect('ORIG_HEAD', Head, '');
   Repo.Refs.UpdateFrom('HEAD', Head, Head, 'reset: moving to HEAD');
+  ClearOperation(Repo);
 end;
 
 // Removes the directories in which nothing is, and returns whether nothing is in this one
@@ -342,7 +344,12 @@ begin
   Result := True;
   var Files := TWorkTree.Create(Repo);
   var Results := TVec<TResult>.Create;
-  for var Change in DiffTrees(Repo.Objects, OldTree, NewTree) do
+  var Changes := DiffTrees(Repo.Objects, OldTree, NewTree);
+  var Added: string := #0;
+  for var Change in Changes do
+    if Change.Status = 'A' then
+      Added := Added + Change.Path + #0;
+  for var Change in Changes do
   begin
     var Item := Default(TResult);
     Item.Path := Change.Path;
@@ -354,6 +361,20 @@ begin
       Old := Repo.Objects.ReadBlob(Change.OldId);
     if Change.Status = 'D' then
     begin
+      // What the change has added goes away itself
+      var Above := Files.FileAbove(Change.Path);
+      var IsBlocked := (Above <> '') and not Added.Contains(#0 + Above + #0);
+      if State.Exists and not IsThere then
+        for var Path in Files.FilesBelow(Change.Path) do
+          IsBlocked := IsBlocked or not Added.Contains(#0 + Path + #0);
+      if IsBlocked then
+      begin
+        Note(
+          'error: unable to write file ''' + Change.Path + ''' mode ' +
+              IntToOctal(Change.OldMode) + ': Directory not empty'
+        );
+        Result := False;
+      end;
       if IsThere then
       begin
         Note('error: ' + Change.Path + ': already exists in working directory');
@@ -1220,9 +1241,10 @@ begin
   if Repo.HeadCommit.IsZero or Index.HasConflicts or not MakeStash(Repo, Index, Options, Made) then
     Exit(TOid.Zero);
   Result := Made.Id;
-  EmitLine('Created autostash: ' + Repo.Objects.Abbreviate(Result));
-  TCheckout.Create(Repo, Index).Force(Repo.HeadTree);
+  // First of all, because it may refuse
+  TCheckout.Create(Repo, Index).GoBack(Repo.HeadTree);
   Index.Save;
+  EmitLine('Created autostash: ' + Repo.Objects.Abbreviate(Result));
 end;
 
 procedure SaveAutoStash(const Repo: TRepo; const Id: TOid);

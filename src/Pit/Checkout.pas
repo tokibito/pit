@@ -55,7 +55,10 @@ type
     // Makes the index and the tracked files equal to the tree. Local changes are lost.
     procedure Force(const NewTree: TOid);
     // As Force, but raises before the first change when an untracked file would be lost
-    procedure GoBack(const NewTree: TOid);
+    procedure GoBack(
+      const NewTree: TOid;
+      Reason: TCheckoutReason = TCheckoutReason.ByGoingBack
+    );
     // `reset --merge`: undoes what is staged and conflicts, and keeps the other local changes.
     // Raises before the first change when one of them would be lost. Failure ends the message.
     procedure Unstage(const NewTree: TOid; const Failure: string);
@@ -300,6 +303,18 @@ begin
   var Ignore := TIgnore.Create(FRepo);
   for var Path in Paths do
     CheckAbsent(Path, Ignore.IsIgnored);
+  // A reset tells about one only
+  if (Reason = TCheckoutReason.ByReset) and (FUntracked.Count > 0) then
+    if DirectoryExists(FRepo.FullPath(FUntracked[0]), False) then
+      raise EPit.CreateError(
+        'Updating ''' + FUntracked[0] + ''' would lose untracked files in it',
+        128
+      )
+    else
+      raise EPit.CreateError(
+        'Untracked working tree file ''' + FUntracked[0] + ''' would be overwritten by merge.',
+        128
+      );
   RaiseBlocked(Reason);
 end;
 
@@ -402,14 +417,14 @@ begin
   FIndex.ClearUndo;
 end;
 
-procedure TCheckout.GoBack(const NewTree: TOid);
+procedure TCheckout.GoBack(const NewTree: TOid; Reason: TCheckoutReason);
 begin
   var New: TArray<string> := [];
   for var Item in FlattenTree(FRepo.Objects, NewTree) do
     if (Item.Mode <> ModeSubmodule) and IsWanted(Item.Path) and
-        not FIndex.Contains(Item.Path) then
+        (not FIndex.Contains(Item.Path) or DirectoryExists(FRepo.FullPath(Item.Path), False)) then
       New := New + [Item.Path];
-  CheckUntracked(New, TCheckoutReason.ByGoingBack);
+  CheckUntracked(New, Reason);
   Force(NewTree);
 end;
 

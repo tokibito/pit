@@ -138,6 +138,18 @@ begin
   raise EPit.CreateError('you need to resolve your current index first');
 end;
 
+var
+  // Only `switch --discard-changes` does not write over untracked files, --force does
+  KeepsUntracked: Boolean;
+
+procedure Discard(const Checkout: TCheckout; const NewTree: TOid);
+begin
+  if KeepsUntracked then
+    Checkout.GoBack(NewTree, TCheckoutReason.ByReset)
+  else
+    Checkout.Force(NewTree);
+end;
+
 procedure SwitchTo(const Repo: TRepo; const Id: TOid; const Branch, Given: string; Force: Boolean);
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
@@ -151,7 +163,7 @@ begin
   var Checkout := TCheckout.Create(Repo, Index);
   Checkout.Describe(Branch, Id);
   if Force then
-    Checkout.Force(NewTree)
+    Discard(Checkout, NewTree)
   else
     Checkout.Move(Repo.HeadTree, NewTree);
   Index.Save;
@@ -298,7 +310,7 @@ begin
     if Recursing and Moves then
       PrepareSubmodules(Repo, NewTree, Force);
     if Force then
-      Checkout.Force(NewTree)
+      Discard(Checkout, NewTree)
     else if Moves then
       Checkout.Move(Repo.HeadTree, NewTree);
     if Moves then
@@ -470,14 +482,15 @@ function DoSwitch(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'c|create= C|force-create= d|detach f|force|discard-changes q|quiet t|track no-track ' +
+    'c|create= C|force-create= d|detach f|force discard-changes q|quiet t|track no-track ' +
         'orphan= guess no-guess ignore-other-worktrees ' +
         'recurse-submodules=? no-recurse-submodules'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
-  var Force := Args.Has('discard-changes');
+  var Force := Args.Has('discard-changes') or Args.Has('force');
+  KeepsUntracked := not Args.Has('force');
   Recursing := WantsRecursion(Repo, RecursionOption(Args));
   var Command := '';
   case CurrentOperation(Repo) of
@@ -878,6 +891,7 @@ begin
       begin
         TCheckout.Create(Repo, Index).Force(Repo.HeadTree);
         Index.Save;
+        ClearOperation(Repo);
       end
       else
         ShowLocalChanges(Repo, Index, TWorkTree.Create(Repo));
