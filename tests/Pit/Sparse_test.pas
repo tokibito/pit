@@ -110,7 +110,6 @@ begin
     git status
     git -C x sparse-checkout set y
     git sparse-checkout set '*f' '!z/'
-    git sparse-checkout init --cone
     git sparse-checkout set --cone x
     git sparse-checkout set --no-cone
     git sparse-checkout disable

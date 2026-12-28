@@ -76,6 +76,18 @@ const
     git branch --no-merged
     ''';
 
+// Compares only what they print: the walks change nothing
+procedure Walk(const Pair: TPair);
+begin
+  for var Line in Walks.Split([#10]) do
+  begin
+    Pair.CompareOutput := not Line.Trim.StartsWith('git?');
+    Pair.Do_(
+      Line.Trim.Substring(Line.Trim.IndexOf(' ') + 1).Replace('''', '').Replace('%n', '%x20')
+    );
+  end;
+end;
+
 [TestCase('')]
 [TestCase('sha256')]
 procedure WritesTheSameFileAsGit(Format: string);
@@ -86,14 +98,14 @@ begin
   else
     Pair := TPair.Create(['--object-format=' + Format]);
   MakeHistory(Pair);
-  Pair.Script(Walks);
+  Walk(Pair);
   var Kinds: TArray<string> := ['', ' --changed-paths', ' --append', ' --no-changed-paths'];
   for var Options in Kinds do
   begin
     Pair.Ok('commit-graph write --reachable' + Options);
     if Pair.Sandbox.ReadFile('g/' + GraphPath) <> Pair.Sandbox.ReadFile('p/' + GraphPath) then
       raise EMismatch.Create('the graphs differ' + Options);
-    Pair.Script(Walks);
+    Walk(Pair);
     Pair.Ok('commit-graph verify');
   end;
   // Commits that are not in it yet
@@ -107,7 +119,7 @@ begin
     git switch -q main
     '''
   );
-  Pair.Script(Walks);
+  Walk(Pair);
   Pair.Script(
     '''
     git branch -q --set-upstream-to=one
@@ -142,12 +154,12 @@ begin
       raise EMismatch.Create('the chains differ after ' + Split);
     Assert(not Pair.Has(GraphPath));
     Pair.Ok('commit-graph verify');
-    Pair.Script(Walks);
+    Walk(Pair);
   end;
   Pair.Ok('commit-graph write --reachable');
   Assert(FileExists(Pair.Sandbox.PathOf('p/' + GraphPath)));
   Assert(not DirectoryExists(Pair.Sandbox.PathOf('p/.git/objects/info/commit-graphs')));
-  Pair.Script(Walks);
+  Walk(Pair);
 end;
 
 [Test]
@@ -167,7 +179,7 @@ begin
   Pair.Ok('repack -a -d -q');
   Pair.Ok('commit-graph write');
   Assert(Pair.Sandbox.ReadFile('g/' + GraphPath) = Pair.Sandbox.ReadFile('p/' + GraphPath));
-  Pair.Script(Walks);
+  Walk(Pair);
 end;
 
 [Test]
