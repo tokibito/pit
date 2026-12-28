@@ -174,7 +174,7 @@ function CommandList: string;
 begin
   Result := '';
   for var Item in Commands do
-    Result := Result + '  ' + Item.Name.PadRight(14) + Item.Summary + NewLine;
+    Result := Result + '  ' + Item.Name.PadRight(26) + Item.Summary + NewLine;
 end;
 
 end.
