@@ -629,7 +629,7 @@ end;
 procedure TRebase.ClearProgress;
 begin
   if not FQuiet and not FVerbose then
-    if HasEnvVar('TERM') and (EnvVar('TERM') <> 'dumb') then
+    if (HasEnvVar('TERM') or IsWindows) and (EnvVar('TERM') <> 'dumb') then
       ErrorBytes(BytesOf(#13#27'[K'))
     else
       ErrorBytes(BytesOf(#13 + StringOfChar(' ', 80) + #13));

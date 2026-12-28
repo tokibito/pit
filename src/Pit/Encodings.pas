@@ -41,6 +41,7 @@ implementation
 uses
   Pit.Base,
   Pit.JapaneseTable,
+  Pit.Platform,
   System.Generics.Collections;
 
 function CharsetOf(const Name: string): TCharset;
@@ -403,7 +404,9 @@ begin
     Exit(True);
   end;
   var Target := TByteBuilder.Create;
-  var BigEndian := Charset in [TCharset.Utf16BE, TCharset.Utf16BEBom, TCharset.Utf32BE];
+  var BigEndian := (Charset in [TCharset.Utf16BE, TCharset.Utf16BEBom, TCharset.Utf32BE]) or
+      // The library that git uses there writes the names without an order so
+      (Charset in [TCharset.Utf16, TCharset.Utf32]) and (IsWindows or IsMacOS);
   var IsWide := Charset in [TCharset.Utf32, TCharset.Utf32LE, TCharset.Utf32BE];
   var Add16: TProc<Integer> :=
       procedure(Code: Integer)

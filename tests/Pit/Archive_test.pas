@@ -15,7 +15,9 @@ procedure MakesArchives;
 begin
   var Long := StringOfChar('x', 120);
   var Pair := TPair.Create;
-  Pair.Write(Long + '/' + Long + '/f', 'x'#10);
+  // git has no paths that long on Windows
+  if not IsWindows then
+    Pair.Write(Long + '/' + Long + '/f', 'x'#10);
   Pair.Write(StringOfChar('y', 60) + '/' + StringOfChar('z', 90), 'x'#10);
   if not IsWindows then
     Pair.Link(Long, 'link');
