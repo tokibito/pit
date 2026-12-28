@@ -13,6 +13,7 @@ function RunPit(const Arguments: TArray<string>): Integer;
 implementation
 
 uses
+  Pit.Apply,
   Pit.Base,
   Pit.Basic,
   Pit.Branches,
@@ -34,6 +35,7 @@ begin
   RegisterRemotes;
   RegisterMaintenance;
   RegisterPlumbing;
+  RegisterApply;
 end;
 
 function UsageText: string;

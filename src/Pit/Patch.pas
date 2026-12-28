@@ -45,6 +45,9 @@ procedure ShowSummary(const Changes: TArray<TChange>);
 // `a/{b => c}/d`
 function RenameText(const OldPath, NewPath: string): string;
 
+// ` 2 files changed, 1 insertion(+)`
+procedure EmitTotals(Files, Added, Deleted: Integer);
+
 implementation
 
 uses
@@ -348,8 +351,12 @@ begin
     Inc(Added, Item.Added);
     Inc(Deleted, Item.Deleted);
   end;
-  if Length(Stats) = 0 then
-    Exit;
+  if Length(Stats) > 0 then
+    EmitTotals(Files, Added, Deleted);
+end;
+
+procedure EmitTotals(Files, Added, Deleted: Integer);
+begin
   var Line := ' ' + Files.ToString + ' file';
   if Files <> 1 then
     Line := Line + 's';
