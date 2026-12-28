@@ -189,6 +189,8 @@ end;
 procedure FindsBrokenReferences;
 begin
   var Box := TSandbox.Create;
+  // This is about files
+  Box.SetVariable('GIT_DEFAULT_REF_FORMAT', '');
   Box.Git('', ['init', '-q', 'r']);
   Box.WriteFile('r/a', '1');
   Box.Git('r', ['add', 'a']);
@@ -224,6 +226,8 @@ end;
 procedure RefusesNamesThatDifferOnlyInCase;
 begin
   var Box := TSandbox.Create;
+  // This is about files
+  Box.SetVariable('GIT_DEFAULT_REF_FORMAT', '');
   Box.Git('', ['init', '-q', 'r']);
   Box.WriteFile('r/a', '1');
   Box.Git('r', ['add', 'a']);

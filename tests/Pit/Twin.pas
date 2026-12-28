@@ -81,7 +81,7 @@ begin
   begin
     var Name := '/' + Path;
     var Skip := False;
-    // The last two are made by fetch and merge, which are not what this is about
+    // Two of them are made by fetch and merge, which are not what this is about
     var Others: TArray<string> := [
       '/objects/',
       '/hooks/',
@@ -89,7 +89,8 @@ begin
       '/COMMIT_EDITMSG',
       '/description',
       '/FETCH_HEAD',
-      '/AUTO_MERGE'
+      '/AUTO_MERGE',
+      '/reftable/'
     ];
     for var Part in Others do
       Skip := Skip or Name.Contains(Part);
