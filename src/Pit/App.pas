@@ -32,6 +32,7 @@ uses
   Pit.Plumbing,
   Pit.RangeDiff,
   Pit.Remotes,
+  Pit.RevList,
   Pit.RevParse,
   Pit.ShortLog,
   Puy.OS,
@@ -49,6 +50,7 @@ begin
   RegisterPlumbing;
   RegisterApply;
   RegisterMail;
+  RegisterRevList;
   RegisterRevParse;
   RegisterMisc;
   RegisterConfig;

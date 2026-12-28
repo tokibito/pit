@@ -32,6 +32,13 @@ function ChangesOf(
 // Leaves out commits that change nothing at the paths
 function TouchesPaths(const Repo: TRepo; const Spec: TPathSpec): TFunc<TCommit, Boolean>;
 
+// Whether two trees have the same files at the paths
+function SameAtPaths(
+  const Repo: TRepo;
+  const OldTree, NewTree: TOid;
+  const Spec: TPathSpec
+): Boolean;
+
 // The lines ShowChanges writes; with Binary also patches of binary files
 function ChangesText(
   const Repo: TRepo;
@@ -133,6 +140,16 @@ begin
       begin
         Result := Length(ChangesOf(Repo, Commit, Spec)) > 0;
       end;
+end;
+
+function SameAtPaths(
+  const Repo: TRepo;
+  const OldTree, NewTree: TOid;
+  const Spec: TPathSpec
+): Boolean;
+begin
+  Result := (OldTree = NewTree) or
+      (Length(DiffTrees(Repo.Objects, OldTree, NewTree, FilterOf(Spec))) = 0);
 end;
 
 function SideData(const Repo: TRepo; Mode: Integer; const Id: TOid): TBytes;

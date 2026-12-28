@@ -1521,115 +1521,6 @@ begin
   Result := 0;
 end;
 
-// The lines of `--objects`: tags that were named, then trees and files in the order in which the
-// commits show them first
-function ObjectsOf(
-  const Repo: TRepo;
-  const Names: TArray<string>;
-  const Commits: TArray<TCommit>;
-  const Hidden: TArray<TOid>;
-  const Spec: TPathSpec
-): TArray<string>;
-begin
-  var Lines := TVec<string>.Create;
-  var Seen := THashSet<TOid>.Create;
-  try
-    var AddTree: TProc<TOid, string, Boolean> := nil;
-    AddTree :=
-        procedure(Id: TOid; Path: string; IsShown: Boolean)
-        begin
-          if not Seen.Add(Id) then
-            Exit;
-          if IsShown then
-            Lines.Add(Id.ToHex + ' ' + Path);
-          for var Entry in Repo.Objects.ReadTree(Id) do
-          begin
-            var Below := JoinPath(Path, Entry.Name);
-            if Entry.IsTree then
-            begin
-              if not IsShown or Spec.IsEmpty or Spec.CanMatchBelow(Below) then
-                AddTree(Entry.Id, Below, IsShown);
-            end
-            else if (Entry.Mode <> ModeSubmodule) and
-                (not IsShown or Spec.IsEmpty or Spec.Matches(Below)) and Seen.Add(Entry.Id) and
-                IsShown then
-              Lines.Add(Entry.Id.ToHex + ' ' + Below);
-          end;
-        end;
-    for var Name in Names do
-    begin
-      var Id: TOid;
-      if TryResolve(Repo, Name, Id) and (Repo.Objects.Read(Id).Kind = TObjectKind.Tag) and
-          Seen.Add(Id) then
-        Lines.Add(Id.ToHex + ' ' + Repo.Objects.ReadTag(Id).Name);
-    end;
-    if Length(Hidden) > 0 then
-    begin
-      // What the commits at the border have is known to the reader of the list
-      var Border := THashSet<TOid>.Create;
-      var Reached := Reachable(Repo.Objects, Hidden);
-      try
-        for var Id in Hidden do
-          Border.Add(Id);
-        for var Commit in Commits do
-          for var Parent in Commit.Parents do
-            if Reached.Contains(Parent) then
-              Border.Add(Parent);
-        for var Id in Border.ToArray do
-          AddTree(Repo.Objects.ReadCommit(Id).Tree, '', False);
-      finally
-        Border.Free;
-        Reached.Free;
-      end;
-    end;
-    for var Commit in Commits do
-      AddTree(Commit.Tree, '', True);
-    Result := Lines.ToArray;
-  finally
-    Seen.Free;
-  end;
-end;
-
-function RunRevList(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(Context.Arguments, LogFlags + ' objects');
-  var Repo := Context.Repo;
-  var Names: TArray<string>;
-  var Paths: TArray<string>;
-  SplitArguments(Repo, Args, Names, Paths);
-  if (Length(Names) = 0) and not HasGroups(Args) then
-    raise EPit.CreateError('usage: pit rev-list [<options>] <commit>... [--] [<path>...]', 129);
-  var Revisions := Default(TRevisionSet);
-  CollectRevisions(Repo, Args, Names, Revisions);
-  var Found := WalkCommits(
-    Repo.Objects,
-    Revisions.Shown,
-    Revisions.Hidden,
-    WalkOptions(Repo, Args, TPathSpec.Create(Repo, Paths))
-  );
-  Result := 0;
-  var Objects: TArray<string> := [];
-  if Args.Has('objects') then
-    Objects := ObjectsOf(Repo, Names, Found, Revisions.Hidden, TPathSpec.Create(Repo, Paths));
-  if Args.Has('count') then
-  begin
-    EmitLine((Length(Found) + Length(Objects)).ToString);
-    Exit;
-  end;
-  for var Commit in Found do
-  begin
-    var Line := Commit.Id.ToHex;
-    if Args.Has('abbrev-commit') then
-      Line := Repo.Objects.Abbreviate(Commit.Id);
-    if Args.Has('parents') then
-      for var Parent in Commit.Parents do
-        Line := Line + ' ' + Parent.ToHex;
-    EmitLine(Line);
-  end;
-  for var Line in Objects do
-    EmitLine(Line);
-end;
-
 function RunShow(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, LogFlags);
@@ -1704,7 +1595,6 @@ begin
   RegisterCommand('diff', 'Show differences', RunDiff);
   RegisterCommand('log', 'Show the history', RunLog);
   RegisterCommand('show', 'Show objects with their changes', RunShow);
-  RegisterCommand('rev-list', 'List the names of commits', RunRevList);
 end;
 
 end.
