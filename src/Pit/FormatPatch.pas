@@ -16,12 +16,14 @@ uses
   Pit.Files,
   Pit.History,
   Pit.Mail,
+  Pit.MailMap,
   Pit.NotesStore,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,
   Pit.Patch,
   Pit.PathSpec,
+  Pit.RangeDiff,
   Pit.Refs,
   Pit.Repo,
   Pit.RevArgs,
@@ -76,6 +78,8 @@ type
     ReplyTo: string;
     MessageTail: string;
     Notes: TNotesReader;
+    // How the series differs from an older version, for a single mail
+    Compared: string;
   end;
 
 // The subject as a part of a file name
@@ -283,12 +287,14 @@ begin
   if Length(Changes) > 0 then
   begin
     var Options := Settings.Show;
-    if Settings.HasStat or (Notes <> '') then
+    if Settings.HasStat or (Notes + Settings.Compared <> '') then
       Target.AddText('---' + NewLine)
     else
       Target.AddText(NewLine);
     if Notes <> '' then
       Target.AddText(Notes + NewLine);
+    if Settings.Compared <> '' then
+      Target.AddText(Settings.Compared + NewLine);
     if IsAttached and Settings.HasStat then
     begin
       Options.Patch := False;
@@ -314,8 +320,12 @@ begin
   end
   else
   begin
+    if Notes + Settings.Compared <> '' then
+      Target.AddText('---' + NewLine);
     if Notes <> '' then
-      Target.AddText('---' + NewLine + Notes + NewLine)
+      Target.AddText(Notes + NewLine);
+    if Settings.Compared <> '' then
+      Target.AddText(Settings.Compared + NewLine);
   end;
   if Footer <> '' then
     Target.AddText(NewLine + Footer);
@@ -331,7 +341,7 @@ function CoverLetter(
   const Settings: TMailSettings;
   const Commits: TArray<TCommit>;
   const References: TArray<string>;
-  const Footer: string
+  const Compared, Footer: string
 ): TBytes;
 begin
   var Target := TByteBuilder.Create;
@@ -351,12 +361,14 @@ begin
   Target.AddText(DateHeader(Who));
   Target.AddText(SubjectHeader(Settings, 0, '*** SUBJECT HERE ***'));
   var Log := TShortLog.Create;
+  var Map := TMailMap.Create(Repo);
   var IsPlain := True;
   for var Commit in Commits do
   begin
     var Name: string;
     var Email: string;
     SplitContact(Commit.Author, Name, Email);
+    Map.Map(Name, Email);
     Log.Add(Name, CleanLogSubject(Commit.Subject));
     IsPlain := IsPlain and IsAscii(Commit.Message);
   end;
@@ -389,6 +401,12 @@ begin
     )
   );
   Target.AddText(NewLine);
+  if Compared <> '' then
+  begin
+    Target.AddText(Compared);
+    if Footer <> '' then
+      Target.AddText(NewLine);
+  end;
   if Footer <> '' then
     Target.AddText(Footer);
   Target.AddText(SignatureText(Settings));
@@ -458,6 +476,66 @@ begin
     Result := Bare;
 end;
 
+// The parts for --interdiff and --range-diff, with headings. Indent goes before the lines of the
+// first one.
+function ComparisonText(
+  const Repo: TRepo;
+  const Args: TArgs;
+  const Commits: TArray<TCommit>;
+  const Indent: string
+): string;
+begin
+  Result := '';
+  var Head := Commits[High(Commits)];
+  var Against := ':' + NewLine;
+  var Version: Integer;
+  if TryStrToInt(Args.Get('reroll-count'), Version) and (Version > 0) then
+    Against := ' against v' + (Version - 1).ToString + Against;
+  if Args.Has('interdiff') then
+  begin
+    var Id: TOid;
+    if not TryResolveCommit(Repo, Args.Get('interdiff'), Id) then
+      raise EPit.CreateError(
+        'malformed object name ''' + Args.Get('interdiff') + '''',
+        129
+      );
+    var Old := Repo.Objects.ReadCommit(Id);
+    var Options := TShowOptions.Default;
+    Options.Patch := True;
+    var Changes := DetectRenames(
+      Repo.Objects,
+      DiffTrees(Repo.Objects, Old.Tree, Head.Tree)
+    );
+    Result := 'Interdiff' + Against +
+        IndentText(TextOf(ChangesText(Repo, Changes, Options, True)), Indent);
+  end;
+  if not Args.Has('range-diff') then
+    Exit;
+  var Previous := Args.Get('range-diff');
+  var OldRange := Head.Id.ToHex + '..' + Previous;
+  if Previous.Contains('..') or Previous.Contains('^!') or Previous.Contains('^-') then
+    OldRange := Previous;
+  var NewRange := Head.Id.ToHex;
+  if Length(Commits[0].Parents) > 0 then
+    NewRange := Commits[0].Parents[0].ToHex + '..' + NewRange;
+  // The mails of a series have no empty line there
+  if (Result <> '') and (Indent <> '') then
+    Result := Result + NewLine;
+  Result := Result + 'Range-diff' + Against +
+      TextOf(
+        RangeDiffText(
+          Repo,
+          OldRange,
+          NewRange,
+          NotesFrom(Repo, Args, Indent <> ''),
+          Args.GetInt('creation-factor', 60),
+          True,
+          False,
+          False
+        )
+      );
+end;
+
 function RunFormatPatch(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -469,7 +547,8 @@ begin
         'no-to no-cc add-header= no-add-header from=? no-from force-in-body-from root # ' +
         'max-count= numbered-files filename-max-length= p|no-stat stat summary numstat ' +
         'shortstat U|unified= M|find-renames=? no-renames always q|quiet notes=? no-notes ' +
-        'ignore-if-in-upstream pretty= progress first-parent output= no-binary not'
+        'ignore-if-in-upstream pretty= progress first-parent output= no-binary not interdiff= range-diff= ' +
+        'creation-factor='
   );
   var Repo := Context.Repo;
   var Config := Repo.Config;
@@ -588,6 +667,13 @@ begin
   var CoverSetting := Config.Get('format.coverletter', 'false').ToLower;
   if not Args.Has('cover-letter') and not Args.Has('no-cover-letter') then
     HasCover := (CoverSetting = 'true') or (CoverSetting = 'auto') and (Length(Commits) > 1);
+  for var Name in ['interdiff', 'range-diff'] do
+    if Args.Has(Name) and not HasCover and (Length(Commits) > 1) then
+      raise EPit.CreateFmt('--%s requires --cover-letter or single patch', [Name]);
+  if Args.Has('creation-factor') and not Args.Has('range-diff') then
+    raise EPit.Create('the option ''--creation-factor'' requires ''--range-diff''');
+  if not HasCover then
+    Settings.Compared := ComparisonText(Repo, Args, Commits, '  ');
   Settings.Total := Settings.StartNumber + Length(Commits) - 1;
   var NumberSetting := Config.Get('format.numbered', 'auto').ToLower;
   Settings.Numbered := Args.Has('numbered') or
@@ -738,7 +824,14 @@ begin
   begin
     Send(
       Settings.Version + PadNumber(0, 4) + '-cover-letter' + Settings.Suffix,
-      CoverLetter(Repo, Settings, Commits, References, Footer)
+      CoverLetter(
+        Repo,
+        Settings,
+        Commits,
+        References,
+        ComparisonText(Repo, Args, Commits, ''),
+        Footer
+      )
     );
     if Settings.Threading <> TThreading.None then
       References := References + [MessageIdOf(Settings, 'cover')];

@@ -20,12 +20,13 @@ const
       'stat-width= stat-name-width= stat-graph-width= stat-count= compact-summary numstat ' +
       'shortstat X|dirstat=? cumulative dirstat-by-file=? summary name-only name-status z ' +
       'full-index binary abbrev=? no-abbrev M|find-renames=? C|find-copies=? ' +
-      'find-copies-harder no-renames l= diff-filter= S= G= pickaxe-all pickaxe-regex O= R ' +
+      'find-copies-harder B|break-rewrites=? no-renames l= diff-filter= S= G= find-object= output= pickaxe-all pickaxe-regex O= R ' +
       'relative=? no-relative a|text ignore-cr-at-eol ignore-space-at-eol ' +
       'b|ignore-space-change w|ignore-all-space ignore-blank-lines I|ignore-matching-lines= ' +
       'inter-hunk-context= W|function-context exit-code quiet ext-diff ' +
       'no-ext-diff textconv no-textconv src-prefix= dst-prefix= no-prefix default-prefix ' +
       'minimal patience histogram diff-algorithm= indent-heuristic no-indent-heuristic color=? no-color ' +
+      'color-moved=? no-color-moved color-moved-ws= no-color-moved-ws ws-error-highlight= ' +
       'word-diff=? word-diff-regex= color-words=? check c cc ';
 
 type
@@ -37,6 +38,8 @@ type
     FLetters: string;
     FText: string;
     FPattern: TPattern;
+    // Zero without --find-object
+    FObject: TOid;
     // The pattern is for the lines that changed (`-G`)
     FInLines: Boolean;
     FShowsAll: Boolean;
@@ -85,9 +88,13 @@ uses
   Pit.Color,
   Pit.Diff,
   Pit.Files,
+  Pit.MovedLines,
   Pit.Platform,
+  Pit.Revisions,
+  Pit.Rewrites,
   Pit.Wild,
   Pit.WordDiff,
+  System.Classes,
   System.Generics.Collections,
   System.Generics.Defaults,
   System.SysUtils;
@@ -150,6 +157,26 @@ begin
   Result := Round(100 * Double.Parse('0.' + Text));
   if Result = 0 then
     Result := DefaultValue;
+end;
+
+// The value of --ws-error-highlight as the marks of the lines
+function ParseSpaceMarks(const Text: string): string;
+begin
+  Result := '';
+  for var Item in Text.Split([',']) do
+    case Item.ToLower of
+      'none': Result := '';
+      'default': Result := '+';
+      'all': Result := '+- ';
+      'new': Result := Result + '+';
+      'old': Result := Result + '-';
+      'context': Result := Result + ' ';
+    else
+      raise EPit.CreateError(
+        'unknown value after ws-error-highlight=' + Text.Substring(Text.IndexOf(Item)),
+        129
+      );
+    end;
 end;
 
 function ParseShowOptions(
@@ -234,6 +261,17 @@ begin
   begin
     Result.RenameScore := 0;
     Result.CopyScore := 0;
+  end;
+
+  if Args.Has('break-rewrites') then
+  begin
+    var Parts := Args.Get('break-rewrites').Split(['/']);
+    Result.BreakScore := 50;
+    Result.RewriteScore := 60;
+    if Length(Parts) > 0 then
+      Result.BreakScore := ParseScore(Parts[0], 50);
+    if Length(Parts) > 1 then
+      Result.RewriteScore := ParseScore(Parts[1], 60);
   end;
 
   // How lines are compared
@@ -323,7 +361,33 @@ begin
     Result.WordDiff := TWordDiff.Plain;
   if (Result.WordDiff = TWordDiff.Color) and (Choice = '') then
     Choice := 'always';
+  if Args.Has('output') and (Choice <> 'always') then
+    Choice := 'never';
   Result.Colors := TColors.Create(Config, WantsColor(Config, Command, Choice));
+
+  var Marks := Config.Get('diff.wserrorhighlight');
+  if Marks <> '' then
+    Result.SpaceMarks := ParseSpaceMarks(Marks);
+  if Args.Has('ws-error-highlight') then
+    Result.SpaceMarks := ParseSpaceMarks(Args.Get('ws-error-highlight'));
+  Result.MoveMode := ParseMoveMode(Config.Get('diff.colormoved', 'no'));
+  Result.MoveSpaces := ParseMoveSpaces(Config.Get('diff.colormovedws'));
+  case Args.LastOf('color-moved no-color-moved') of
+    'color-moved': Result.MoveMode := ParseMoveMode(Args.Get('color-moved'));
+    'no-color-moved': Result.MoveMode := TMoveMode.None;
+  end;
+  case Args.LastOf('color-moved-ws no-color-moved-ws') of
+    'color-moved-ws': Result.MoveSpaces := ParseMoveSpaces(Args.Get('color-moved-ws'));
+    'no-color-moved-ws': Result.MoveSpaces := [];
+  end;
+
+  if Args.Has('output') then
+  begin
+    var Path := Args.Get('output');
+    if not IsRooted(Path) and (Repo.WorkTree <> '') then
+      Path := JoinPath(Repo.WorkTree, Repo.Prefix + Path);
+    RedirectOutput(TFileStream.Create(Path, fmCreate), False);
+  end;
 
   if Args.Has('no-patch') and
       (Args.LastOf(
@@ -404,10 +468,12 @@ begin
         'unknown change class ''' + C + ''' in --diff-filter=' + FLetters,
         129
       );
-  if Args.Has('S') and Args.Has('G') then
+  if Ord(Args.Has('S')) + Ord(Args.Has('G')) + Ord(Args.Has('find-object')) > 1 then
     raise EPit.Create(
-      'options ''-G'', ''-S'' and ''--find-object'' cannot be used together'
+      'options ''-G'', ''-S'', and ''--find-object'' cannot be used together'
     );
+  if Args.Has('find-object') and not TryResolve(ARepo, Args.Get('find-object'), FObject) then
+    raise EPit.CreateError('unable to resolve ''' + Args.Get('find-object') + '''', 129);
   var IgnoreCase := Args.Has('regexp-ignore-case');
   if Args.Has('G') then
   begin
@@ -446,7 +512,7 @@ end;
 
 function TChangeFilter.IsSearch: Boolean;
 begin
-  Result := (FPattern <> nil) or (FLetters <> '');
+  Result := (FPattern <> nil) or (FLetters <> '') or not FObject.IsZero;
 end;
 
 function CountMatches(const Pattern: TPattern; const Text: string): Integer;
@@ -495,11 +561,12 @@ function TChangeFilter.Search(
   const ReadNew: TContentReader
 ): TArray<TChange>;
 begin
-  if FPattern = nil then
+  if (FPattern = nil) and FObject.IsZero then
     Exit(Changes);
   Result := [];
   for var Change in Changes do
-    if HasText(Change, ReadNew) then
+    if not FObject.IsZero and ((Change.OldId = FObject) or (Change.NewId = FObject)) or
+        FObject.IsZero and HasText(Change, ReadNew) then
       if FShowsAll then
         Exit(Changes)
       else
@@ -517,7 +584,8 @@ begin
   Result := [];
   for var Change in Changes do
     if not FLetters.Contains(Change.Status.ToLower) and
-        (not HasWanted or FLetters.Contains(Change.Status)) then
+        (not HasWanted or FLetters.Contains(Change.Status) or
+        Change.IsRewrite and FLetters.Contains('B')) then
       Result := Result + [Change];
   // All or none
   if FLetters.Contains('*') and (Length(Result) > 0) then
@@ -577,6 +645,17 @@ begin
   end;
   if FReversed then
     Result := ReverseChanges(Result);
+  var Whole := Result;
+  if FOptions.BreakScore > 0 then
+    Result := BreakRewrites(
+      FRepo,
+      Result,
+      FOptions.BreakScore,
+      FOptions.RewriteScore,
+      FOptions.CopyScore > 0,
+      ReadNew,
+      FOptions.ReadOld
+    );
   if FOptions.CopyScore > 0 then
   begin
     var More: TArray<TFileEntry> := [];
@@ -589,6 +668,15 @@ begin
   end
   else if FOptions.RenameScore > 0 then
     Result := DetectRenames(FRepo.Objects, Result, FOptions.RenameScore, True, nil, ReadNew);
+  if FOptions.BreakScore > 0 then
+    Result := JoinRewrites(
+      FRepo,
+      Whole,
+      Result,
+      FOptions.RewriteScore,
+      ReadNew,
+      FOptions.ReadOld
+    );
   Result := PassLetters(Sort(Search(Result, ReadNew)));
 end;
 

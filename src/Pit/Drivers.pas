@@ -409,19 +409,10 @@ begin
     var Process := ShellCommand(Command, Args);
     if Repo.WorkTree <> '' then
       Process.Dir(Repo.WorkTree);
-    var Status := Process.Env('GIT_DIFF_PATH_COUNTER', Counter.ToString)
-        .Env(
-          'GIT_DIFF_PATH_TOTAL',
-          Total.ToString
-        )
-        .Env('GIT_PREFIX', Repo.Prefix)
-        .Stdin(TStdio.Inherit)
-        .Stdout(TStdio.Inherit)
-        .Stderr(
-          TStdio.Inherit
-        )
-        .Status;
-    if not Status.Success then
+    Process.Env('GIT_DIFF_PATH_COUNTER', Counter.ToString);
+    Process.Env('GIT_DIFF_PATH_TOTAL', Total.ToString);
+    Process.Env('GIT_PREFIX', Repo.Prefix);
+    if RunShown(Process) <> 0 then
       raise EPit.CreateFmt('external diff died, stopping at %s', [Path]);
   finally
     for var Temp in Temps do

@@ -66,6 +66,8 @@ function ParseRevOptions(
 ): TRevOptions;
 // The condition of `--author`, `--grep` and so on, or nil
 function MessageFilter(const Repo: TRepo; const Args: TArgs): TFunc<TCommit, Boolean>;
+// Whether the names of `.mailmap` take the place of others
+function UsesMailmap(const Repo: TRepo; const Args: TArgs): Boolean;
 
 implementation
 
@@ -73,6 +75,7 @@ uses
   Pit.DateFormat,
   Pit.Files,
   Pit.Input,
+  Pit.MailMap,
   Pit.Pack,
   Pit.Regex,
   Pit.Revisions,
@@ -127,7 +130,8 @@ begin
   FRepo := ARepo;
   FKeepsObjects := KeepsObjects;
   FIgnoresMissing := Args.Has('ignore-missing');
-  if Args.Has('bisect') then
+  HasGroups := Args.Has('bisect');
+  if HasGroups then
     for var Item in FRepo.Refs.List('refs/bisect/') do
       AddName(Item.Name, not Item.Name.StartsWith('refs/bisect/bad'));
   ReadItems(Args);
@@ -271,8 +275,11 @@ begin
         Continue;
       var IsLeftOut := False;
       for var Text in Excluded do
-        IsLeftOut := IsLeftOut or WildMatch(Text, Ref.Name, False) or
-            (Prefix <> 'refs/') and WildMatch(Prefix + Text, Ref.Name, False);
+        // Patterns for branches and the like do not begin with the directory
+        if Prefix = 'refs/' then
+          IsLeftOut := IsLeftOut or WildMatch(Text, Ref.Name, False)
+        else
+          IsLeftOut := IsLeftOut or WildMatch(Prefix + Text, Ref.Name, False);
       if not IsLeftOut then
         AddName(Ref.Name, Item.IsNegated);
     end;
@@ -323,11 +330,21 @@ begin
           if Pattern.Matches(Line) then
             Exit(True);
       end;
+  var Map: TMailMap := nil;
+  if UsesMailmap(Repo, Args) then
+    Map := TMailMap.Create(Repo);
   Result :=
       function(Commit: TCommit): Boolean
       begin
-        var Author := Commit.Author.Substring(0, Commit.Author.LastIndexOf('>') + 1);
-        var Committer := Commit.Committer.Substring(0, Commit.Committer.LastIndexOf('>') + 1);
+        var Author := Commit.Author;
+        var Committer := Commit.Committer;
+        if Map <> nil then
+        begin
+          Author := Map.MapIdent(Author);
+          Committer := Map.MapIdent(Committer);
+        end;
+        Author := Author.Substring(0, Author.LastIndexOf('>') + 1);
+        Committer := Committer.Substring(0, Committer.LastIndexOf('>') + 1);
         Result := AnyIn(Authors, Author) and AnyIn(Committers, Committer);
         if not Result or (Length(Texts) = 0) then
           Exit;
@@ -348,6 +365,18 @@ begin
       end;
 end;
 
+function UsesMailmap(const Repo: TRepo; const Args: TArgs): Boolean;
+begin
+  if (TArgs.Command = 'rev-list') or (TArgs.Command = 'shortlog') then
+    Exit(False);
+  case Args.LastOf('mailmap no-mailmap') of
+    'mailmap': Result := True;
+    'no-mailmap': Result := False;
+  else
+    Result := Repo.Config.GetBool('log.mailmap', True);
+  end;
+end;
+
 function ParseRevOptions(
   const Repo: TRepo;
   const Args: TArgs;
@@ -358,6 +387,7 @@ begin
   Result := TRevOptions.Default;
   Result.Tips := Input.Tips;
   Result.Hidden := Input.Hidden;
+  Result.IsSymmetric := Input.IsSymmetric;
   case Args.LastOf('topo-order date-order author-date-order') of
     'topo-order': Result.Order := TRevOrder.Topological;
     'date-order': Result.Order := TRevOrder.TopologicalByDate;

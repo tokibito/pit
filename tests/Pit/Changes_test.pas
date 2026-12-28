@@ -13,7 +13,7 @@ uses
   System.SysUtils;
 
 const
-  DiffOptions: array[0..45] of string = (
+  DiffOptions: array[0..52] of string = (
     '-w',
     '-b',
     '--ignore-space-at-eol',
@@ -59,7 +59,14 @@ const
     '--stat=50,20',
     '--stat-graph-width=5 --stat-count=2',
     '--src-prefix=x/ --dst-prefix=y/',
-    '--shortstat'
+    '--shortstat',
+    '--color --color-moved',
+    '--color --color-moved=plain --color-moved-ws=ignore-all-space',
+    '--color --color-moved=dimmed-zebra --color-moved-ws=allow-indentation-change',
+    '--color --color-moved=blocks --ws-error-highlight=all',
+    '--color --ws-error-highlight=old,context',
+    '-B --stat --summary',
+    '-B1%/1% --raw'
   );
 
 [TestCase(1)]
@@ -107,6 +114,46 @@ begin
     annotate --date=short HEAD~1 -- f1
     blame --date=relative HEAD~1 -- f1
     blame --date=human HEAD~1 -- f1
+    '''
+  );
+end;
+
+// Large files that are written anew, moved and exchanged
+[Test]
+procedure BreaksRewrites;
+begin
+  var Reader := TReader.Create(1);
+  var Numbers: TFunc<Integer, Integer, string> :=
+      function(First, Last: Integer): string
+      begin
+        Result := '';
+        for var I := First to Last do
+          Result := Result + 'line ' + I.ToString + #10;
+      end;
+  Reader.Write('rewritten', Numbers(1, 200));
+  Reader.Write('half', Numbers(1000, 1200));
+  Reader.Write('small', Numbers(1, 20));
+  Reader.Write('x', Numbers(2000, 2100));
+  Reader.Write('y', Numbers(3000, 3100));
+  Reader.Git(['add', '.']);
+  Reader.Git(['commit', '-q', '-m', 'one']);
+  Reader.Write('rewritten', Numbers(500, 700));
+  Reader.Write('half', Numbers(1000, 1090) + Numbers(4000, 4120));
+  Reader.Write('small', Numbers(30, 50));
+  Reader.Write('copy', Numbers(1, 200));
+  Reader.Write('x', Numbers(3000, 3099));
+  Reader.Write('y', Numbers(2001, 2100));
+  Reader.Git(['add', '.']);
+  Reader.Check(
+    '''
+    diff --cached -B
+    diff --cached -B --raw
+    diff --cached -B -M --stat --summary
+    diff --cached -B1/1 --raw
+    diff --cached -B80%/90% --name-status
+    diff --cached -B -C --numstat
+    diff --cached -B --no-renames --diff-filter=B --raw
+    diff --cached -B -R --raw
     '''
   );
 end;

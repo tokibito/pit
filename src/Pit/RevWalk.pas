@@ -56,6 +56,8 @@ type
   TRevOptions = record
     Tips: TArray<TWalkTip>;
     Hidden: TArray<TOid>;
+    // Of `A...B`, for which the common commits were read already
+    IsSymmetric: Boolean;
     Order: TRevOrder;
     // Only the tips themselves
     NoWalk: Boolean;
@@ -95,6 +97,9 @@ type
     Follow: function(const Commit: TCommit; out Same: Boolean): TArray<TOid> of object;
     // More conditions, or nil
     Filter: TFunc<TCommit, Boolean>;
+    // Told about the hidden commits next to those that were looked at, and about others that git
+    // comes across, for which Passed is set. Can be nil
+    OnEdge: TProc<TOid, Boolean>;
     class function Default: TRevOptions; static;
     procedure AddTip(const Id: TOid; IsLeft: Boolean = False; const Source: string = '');
   end;
@@ -162,6 +167,13 @@ type
     FVisit: TFunc<TRevItem, Boolean>;
     FItems: TDictionary<TOid, TRevItem>;
     FHidden: THashSet<TOid>;
+    // The ones of them that a walk by time knows about so far. git looks at a merge with what it
+    // knows when it comes to it.
+    FKnown: THashSet<TOid>;
+    // Commits in the queue that are not known to be hidden
+    FOpen: THashSet<TOid>;
+    // Read already
+    FSeen: THashSet<TOid>;
     FNamed: THashSet<TOid>;
     // In the order in which they were reached
     FFound: TVec<TRevItem>;
@@ -170,9 +182,12 @@ type
     FSkipped: Integer;
     FShown: Integer;
     function IsLike(const Commit: TCommit; const Parent: TOid): Boolean;
+    function Counts(const Parent: TOid): Boolean;
+    function CountedParents(const Item: TRevItem): TArray<TOid>;
     procedure Simplify(const Item: TRevItem);
     // Whether the commit itself is shown
     function IsWanted(const Item: TRevItem): Boolean;
+    procedure Hide(const Id: TOid);
     procedure Collect(Stream: Boolean);
     procedure SpreadSides;
     procedure FindCopies;
@@ -217,6 +232,7 @@ begin
     if FOptions.Order = TRevOrder.ByDate then
       FOptions.Order := TRevOrder.Topological;
   end;
+  FOptions.FullHistory := FOptions.FullHistory or FOptions.AncestryPath;
   FLimits := (FOptions.Spec <> nil) or FOptions.ByDecoration or Assigned(FOptions.Follow);
   FOptions.SimplifyMerges := FOptions.SimplifyMerges and FLimits;
   // Without a common commit git does not look at the sides
@@ -231,6 +247,9 @@ destructor TWalker.Destroy;
 begin
   FItems.Free;
   FHidden.Free;
+  FKnown.Free;
+  FOpen.Free;
+  FSeen.Free;
   FNamed.Free;
   inherited Destroy;
 end;
@@ -243,6 +262,33 @@ begin
   if not Parent.IsZero then
     OldTree := FRepo.Objects.ReadCommit(Parent).Tree;
   Result := SameIn(FRepo, OldTree, Commit.Tree, FOptions.Spec);
+end;
+
+// The parents before any were replaced
+function Before(const Item: TRevItem): TArray<TOid>;
+begin
+  Result := Item.FOldParents;
+  if Length(Result) = 0 then
+    Result := Item.Parents;
+end;
+
+// Hidden commits only count for a merge when they were named
+function TWalker.Counts(const Parent: TOid): Boolean;
+begin
+  // With the full history the merges are looked at again in the end
+  var Known := FKnown;
+  if FOptions.FullHistory then
+    Known := FHidden;
+  Result := not Known.Contains(Parent) or TArray.Contains<TOid>(FOptions.Hidden, Parent);
+end;
+
+// The parents that make a commit a merge when parents are rewritten
+function TWalker.CountedParents(const Item: TRevItem): TArray<TOid>;
+begin
+  Result := [];
+  for var Parent in Before(Item) do
+    if not FHidden.Contains(Parent) or TArray.Contains<TOid>(FOptions.Hidden, Parent) then
+      Result := Result + [Parent];
 end;
 
 procedure TWalker.Simplify(const Item: TRevItem);
@@ -269,33 +315,36 @@ begin
     Exit;
   end;
   var Same := 0;
+  var Changes := False;
   for var I := 0 to High(Item.Parents) do
-    if IsLike(Commit, Item.Parents[I]) then
+  begin
+    var IsCounted := Counts(Item.Parents[I]);
+    if not IsLike(Commit, Item.Parents[I]) then
     begin
-      Inc(Same);
-      Item.FSameParents := Item.FSameParents + [Item.Parents[I]];
-      if not FOptions.FullHistory then
-      begin
-        // The history of a merge that took over one side is the history of that side
-        if not (FOptions.ShowPulls and (I > 0)) then
-          Item.FSame := True;
-        Item.Parents := [Item.Parents[I]];
-        Item.FOrderParents := Item.Parents;
-        Exit;
-      end;
-      if FOptions.ShowPulls and (I > 0) and (Same = 1) then
-        Item.FIsKept := True;
+      Changes := Changes or IsCounted;
+      Continue;
     end;
-  // Hidden parents do not count when there are others
-  Item.FSame := Same = Length(Item.Parents);
-end;
-
-// The parents before any were replaced
-function Before(const Item: TRevItem): TArray<TOid>;
-begin
-  Result := Item.FOldParents;
-  if Length(Result) = 0 then
-    Result := Item.Parents;
+    Inc(Same);
+    Item.FSameParents := Item.FSameParents + [Item.Parents[I]];
+    if not FOptions.FullHistory and IsCounted then
+    begin
+      // The history of a merge that took over one side is the history of that side
+      if not (FOptions.ShowPulls and (I > 0)) then
+        Item.FSame := True;
+      Item.Parents := [Item.Parents[I]];
+      Item.FOrderParents := Item.Parents;
+      Exit;
+    end;
+    if FOptions.ShowPulls and (I > 0) and (Same = 1) then
+      Item.FIsKept := True;
+  end;
+  var HasCounted := False;
+  for var Parent in Commit.Parents do
+    HasCounted := HasCounted or Counts(Parent);
+  if HasCounted then
+    Item.FSame := not Changes
+  else
+    Item.FSame := Same = Length(Item.Parents);
 end;
 
 function TWalker.IsWanted(const Item: TRevItem): Boolean;
@@ -317,7 +366,7 @@ begin
     Exit(False);
   if Item.FSame and not FOptions.Sparse and not Pull then
     // With its parents rewritten a merge shows how the lines are connected
-    if not (FOptions.Rewrite and (Length(Before(Item)) > 1)) then
+    if not (FOptions.Rewrite and (Length(CountedParents(Item)) > 1)) then
       Exit(False);
   if Assigned(FOptions.Filter) and not FOptions.Filter(Commit) then
     Exit(False);
@@ -325,16 +374,53 @@ begin
   Result := True;
 end;
 
+// Marks the parents of a commit, and what is below them as far as it was read
+procedure TWalker.Hide(const Id: TOid);
+begin
+  var Pending := TVec<TOid>.Create;
+  Pending.Add(Id);
+  while Pending.Count > 0 do
+    for var Parent in FRepo.Objects.ReadCommit(Pending.Pop).Parents do
+    begin
+      FOpen.Remove(Parent);
+      if FKnown.Add(Parent) and FSeen.Contains(Parent) then
+        Pending.Add(Parent);
+    end;
+end;
+
 procedure TWalker.Collect(Stream: Boolean);
 begin
-  FHidden := Reachable(FRepo.Objects, FOptions.Hidden);
+  if FHidden = nil then
+    FHidden := Reachable(FRepo.Objects, FOptions.Hidden);
+  FKnown := THashSet<TOid>.Create;
+  FOpen := THashSet<TOid>.Create;
+  FSeen := THashSet<TOid>.Create;
   var Rewrites := Stream and FOptions.Rewrite and FLimits;
   var Queue := TCommitQueue.Create;
+  // Hidden commits only matter for what is known when
+  var Follows := (Length(FOptions.Hidden) > 0) and not FOptions.NoWalk and
+      (FLimits or Assigned(FOptions.OnEdge));
+  var Push: TProc<TOid> :=
+      procedure(Id: TOid)
+      begin
+        if not Follows or not FHidden.Contains(Id) or not FSeen.Add(Id) then
+          Exit;
+        Queue.Push(FRepo.Objects.ReadCommit(Id));
+        if not FKnown.Contains(Id) then
+          FOpen.Add(Id);
+      end;
   var Add: TProc<TOid, TRevItem, Boolean, string> :=
       procedure(Id: TOid; Child: TRevItem; IsLeft: Boolean; Source: string)
       begin
         var Item: TRevItem;
-        if FHidden.Contains(Id) or FItems.TryGetValue(Id, Item) then
+        if FHidden.Contains(Id) then
+        begin
+          if (Child <> nil) and Assigned(FOptions.OnEdge) then
+            FOptions.OnEdge(Id, False);
+          Push(Id);
+          Exit;
+        end;
+        if FItems.TryGetValue(Id, Item) then
           Exit;
         Item := TRevItem.Create;
         Item.Commit := FRepo.Objects.ReadCommit(Id);
@@ -344,7 +430,11 @@ begin
         if FOptions.Order = TRevOrder.AsGiven then
           FFound.Add(Item)
         else
+        begin
           Queue.Push(Item.Commit);
+          if Follows then
+            FOpen.Add(Id);
+        end;
       end;
   var Visit: TProc<TRevItem> :=
       procedure(Item: TRevItem)
@@ -356,11 +446,47 @@ begin
         for var Parent in Item.Parents do
           Add(Parent, Item, Item.IsLeft, Item.Source);
       end;
+  if Follows then
+    for var Id in FOptions.Hidden do
+    begin
+      FKnown.Add(Id);
+      Push(Id);
+    end;
+  if Follows then
+    for var Id in FOptions.Hidden do
+      Hide(Id);
+  if Follows and FOptions.IsSymmetric then
+    for var Id in FHidden do
+    begin
+      FKnown.Add(Id);
+      FOpen.Remove(Id);
+    end;
   for var Tip in FOptions.Tips do
     Add(Tip.Id, nil, Tip.IsLeft, Tip.Source);
-  while Queue.Count > 0 do
+  while (Queue.Count > 0) and (not Follows or (FOpen.Count > 0)) do
   begin
-    var Item := FItems[Queue.Pop.Id];
+    var Commit := Queue.Pop;
+    FOpen.Remove(Commit.Id);
+    if FHidden.Contains(Commit.Id) then
+    begin
+      var Parents := Commit.Parents;
+      if FKnown.Contains(Commit.Id) then
+        Hide(Commit.Id)
+      else
+      begin
+        // It looks like the others until its child is reached
+        var Early := TRevItem.Create;
+        Early.Commit := Commit;
+        Simplify(Early);
+        Parents := Early.Parents;
+        if Assigned(FOptions.OnEdge) then
+          FOptions.OnEdge(Commit.Id, True);
+      end;
+      for var Parent in Parents do
+        Push(Parent);
+      Continue;
+    end;
+    var Item := FItems[Commit.Id];
     if FOptions.NoWalk then
       Item.Parents := Item.Commit.Parents
     else
@@ -435,10 +561,7 @@ begin
     begin
       if Length(Item.Commit.Parents) > 1 then
         Continue;
-      var Name := PatchIdOf(FRepo, Item.Commit);
-      // Nothing has changed
-      if Name.IsZero then
-        Continue;
+      var Name := PatchIdOf(FRepo, Item.Commit, FOptions.Spec);
       var Old: TArray<TRevItem>;
       if not Known.TryGetValue(Name, Old) then
         Old := [];
@@ -567,16 +690,25 @@ begin
       Item.FSameParents := SameParents;
       if Length(Parents) > 1 then
         Parents := WithoutAncestors(Item, Parents);
+      Item.FOldParents := Item.Parents;
       Item.Parents := Parents;
-      if Length(Parents) > 0 then
+      // Hidden parents do not count here either
+      var Counted: TArray<TOid> := [];
+      for var Parent in Parents do
+        if Counts(Parent) then
+          Counted := Counted + [Parent];
+      if Length(Counted) = 0 then
+        Counted := Parents;
+      // It is only compared again when it has lost some
+      if (Length(Parents) > 0) and (Length(Parents) < Length(Item.FOldParents)) then
       begin
         Item.FSame := True;
-        for var Parent in Parents do
+        for var Parent in Counted do
           Item.FSame := Item.FSame and TArray.Contains<TOid>(SameParents, Parent);
       end;
       var Target := Item.Commit.Id;
-      if Item.FSame and (Length(Parents) = 1) then
-        Target := Parents[0];
+      if Item.FSame and (Length(Counted) = 1) then
+        Target := Counted[0];
       Simple.Add(Item.Commit.Id, Target);
     end;
     var Kept := TVec<TRevItem>.Create;
@@ -618,15 +750,21 @@ begin
   begin
     var Id := Parent;
     var Other: TRevItem;
-    while FItems.TryGetValue(Id, Other) and Other.FSame and not FOptions.Sparse and
-        (Length(Before(Other)) <= 1) do
-      if Length(Before(Other)) = 0 then
-      begin
-        Id := TOid.Zero;
-        Break;
-      end
+    while FItems.TryGetValue(Id, Other) and Other.FSame and not FOptions.Sparse do
+    begin
+      var Next := Before(Other);
+      if Length(Next) > 1 then
+        Next := CountedParents(Other);
+      if Length(Next) = 1 then
+        Id := Next[0]
       else
-        Id := Before(Other)[0];
+      begin
+        // The history ends there, or it is a merge
+        if Length(Before(Other)) = 0 then
+          Id := TOid.Zero;
+        Break;
+      end;
+    end;
     if not Id.IsZero and not TArray.Contains<TOid>(Parents, Id) then
       Parents := Parents + [Id];
   end;
@@ -764,6 +902,16 @@ begin
       Collect(True);
     Exit;
   end;
+  if FOptions.AncestryPath and FLimits then
+  begin
+    // What is not on the path is hidden before the history is made simpler
+    FLimits := False;
+    Collect(False);
+    KeepPaths;
+    FLimits := True;
+    FItems.Clear;
+    FFound := TVec<TRevItem>.Create;
+  end;
   Collect(False);
   if FOptions.NoWalk then
     for var Item in FFound.ToArray do
@@ -771,7 +919,7 @@ begin
   SpreadSides;
   if FOptions.CherryPick or FOptions.CherryMark then
     FindCopies;
-  if FOptions.AncestryPath then
+  if FOptions.AncestryPath and not FLimits then
     KeepPaths;
   var Sorted := TVec<TRevItem>.Create;
   Sorted.AddRange(Sort(FFound.ToArray, FOptions.Order));

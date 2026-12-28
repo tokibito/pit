@@ -90,6 +90,8 @@ type
     FChildren: TDictionary<TOid, TArray<TOid>>;
     // And the one it starts from
     FFirst: TOid;
+    // Told about the lines of an origin as soon as they are known, or nil
+    FOnFound: TProc<TArray<TBlock>>;
     function OriginOf(const Commit: TCommit; const Path: string; const Blob: TOid): TOrigin;
     // The file in the parent, which can have another name there; nil when there is none
     function FindIn(const Origin: TOrigin; const Parent: TCommit): TOrigin;
@@ -107,8 +109,6 @@ type
     constructor Create(const ARepo: TRepo);
     destructor Destroy; override;
     procedure Run(const Final: TOrigin; const Ranges: TArray<TLineRange>);
-    // Joins blocks that follow each other
-    function Result_: TArray<TBlock>;
   end;
 
 constructor TBlamer.Create(const ARepo: TRepo);
@@ -491,6 +491,37 @@ begin
   end;
 end;
 
+// By their lines, with those that follow each other as one
+function JoinBlocks(const Blocks: TArray<TBlock>): TArray<TBlock>;
+begin
+  var Sorted := Copy(Blocks);
+  TArray.Sort<TBlock>(
+    Sorted,
+    TComparer<TBlock>.Construct(
+      function(const X, Y: TBlock): Integer
+      begin
+        Result := X.Start - Y.Start;
+      end
+    )
+  );
+  Result := [];
+  for var Block in Sorted do
+  begin
+    if Length(Result) > 0 then
+    begin
+      var Last := Result[High(Result)];
+      if (Last.Origin = Block.Origin) and (Last.Start + Last.Count = Block.Start) and
+          (Last.Source + Last.Count = Block.Source) and (Last.IsIgnored = Block.IsIgnored) and
+          (Last.IsUnknown = Block.IsUnknown) then
+      begin
+        Inc(Result[High(Result)].Count, Block.Count);
+        Continue;
+      end;
+    end;
+    Result := Result + [Block];
+  end;
+end;
+
 procedure TBlamer.Investigate(const Origin: TOrigin);
 begin
   var IsLast := False;
@@ -538,9 +569,15 @@ begin
     if FCopyLevel > 0 then
       PassCopied(Origin, Parents);
   end;
+  var Found: TArray<TBlock> := [];
   for var I := 0 to High(FBlocks) do
-    if FBlocks[I].Origin = Origin then
+    if (FBlocks[I].Origin = Origin) and not FBlocks[I].IsDone then
+    begin
       FBlocks[I].IsDone := True;
+      Found := Found + [FBlocks[I]];
+    end;
+  if Assigned(FOnFound) then
+    FOnFound(JoinBlocks(Found));
 end;
 
 procedure TBlamer.Run(const Final: TOrigin; const Ranges: TArray<TLineRange>);
@@ -578,36 +615,6 @@ begin
   end;
 end;
 
-function TBlamer.Result_: TArray<TBlock>;
-begin
-  var Sorted := Copy(FBlocks);
-  TArray.Sort<TBlock>(
-    Sorted,
-    TComparer<TBlock>.Construct(
-      function(const X, Y: TBlock): Integer
-      begin
-        Result := X.Start - Y.Start;
-      end
-    )
-  );
-  Result := [];
-  for var Block in Sorted do
-  begin
-    if Length(Result) > 0 then
-    begin
-      var Last := Result[High(Result)];
-      if (Last.Origin = Block.Origin) and (Last.Start + Last.Count = Block.Start) and
-          (Last.Source + Last.Count = Block.Source) and (Last.IsIgnored = Block.IsIgnored) and
-          (Last.IsUnknown = Block.IsUnknown) then
-      begin
-        Inc(Result[High(Result)].Count, Block.Count);
-        Continue;
-      end;
-    end;
-    Result := Result + [Block];
-  end;
-end;
-
 { Output }
 
 type
@@ -627,6 +634,7 @@ type
     function IdOf(const Origin: TOrigin): string;
     procedure ShowPorcelain(const Blocks: TArray<TBlock>);
     procedure ShowText(const Blocks: TArray<TBlock>);
+    procedure ShowPrevious(const Origin: TOrigin);
     procedure ShowDetails(const Origin: TOrigin);
   end;
 
@@ -686,6 +694,11 @@ begin
     Result := Origin.Commit.Id.ToHex;
 end;
 
+procedure TBlameOutput.ShowPrevious(const Origin: TOrigin);
+begin
+  EmitLine('previous ' + IdOf(Origin.Previous) + ' ' + QuotePath(Origin.Previous.Path));
+end;
+
 procedure TBlameOutput.ShowDetails(const Origin: TOrigin);
 begin
   for var IsAuthor := True downto False do
@@ -710,7 +723,7 @@ begin
   if Origin.IsBoundary and not FArgs.Has('root') then
     EmitLine('boundary');
   if Origin.Previous <> nil then
-    EmitLine('previous ' + IdOf(Origin.Previous) + ' ' + QuotePath(Origin.Previous.Path));
+    ShowPrevious(Origin);
 end;
 
 procedure TBlameOutput.ShowPorcelain(const Blocks: TArray<TBlock>);
@@ -893,8 +906,6 @@ function RunBlameWith(const Context: TContext; IsAnnotate: Boolean): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, BlameFlags);
   var Repo := Context.Repo;
-  if Args.Has('incremental') then
-    raise EPit.CreateError('unknown option `incremental''', 129);
   StartPager(Repo.Config, 'blame');
   // `REV... FILE`, `REV... -- FILE` or `FILE REV`
   var Names := Args.Free;
@@ -1115,11 +1126,35 @@ begin
     Range.Stop := Final.Lines.Count;
     Ranges := [Range];
   end;
+  if Args.Has('incremental') then
+  begin
+    var Known := THashSet<string>.Create;
+    Blamer.FOnFound :=
+        procedure(Blocks: TArray<TBlock>)
+        begin
+          for var Block in Blocks do
+          begin
+            var Id := Output.IdOf(Block.Origin);
+            EmitLine(
+              Id + ' ' + (Block.Source + 1).ToString + ' ' + (Block.Start + 1).ToString + ' ' +
+                  Block.Count.ToString
+            );
+            if Known.Add(Id) then
+              Output.ShowDetails(Block.Origin)
+            else if Block.Origin.Previous <> nil then
+              Output.ShowPrevious(Block.Origin);
+            EmitLine('filename ' + QuotePath(Block.Origin.Path));
+          end;
+          FlushOutput;
+        end;
+    Blamer.Run(Final, JoinRanges(Ranges));
+    Exit(0);
+  end;
   Blamer.Run(Final, JoinRanges(Ranges));
   if Args.Has('porcelain') or Args.Has('line-porcelain') then
-    Output.ShowPorcelain(Blamer.Result_)
+    Output.ShowPorcelain(JoinBlocks(Blamer.FBlocks))
   else
-    Output.ShowText(Blamer.Result_);
+    Output.ShowText(JoinBlocks(Blamer.FBlocks));
   Result := 0;
 end;
 

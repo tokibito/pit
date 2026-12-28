@@ -43,6 +43,8 @@ type
     TabSize: Integer;
     // The references of the notes to show after the message
     NotesRefs: TArray<string>;
+    // Else `%N` stays as it is
+    KnowsNotes: Boolean;
     // For SignatureText
     ShowSignature: Boolean;
     class function Default: TFormatOptions; static;
@@ -52,6 +54,8 @@ type
   TCommitContext = record
     // `<`, `>`, `=`, `+` or `-`; #0 for none
     Mark: Char;
+    // What `%m` shows
+    Side: Char;
     // More names after the one of the commit
     Links: TArray<TOid>;
     Source: string;
@@ -184,11 +188,13 @@ begin
   Result.Name := 'medium';
   Result.Decorate := 'no';
   Result.TabSize := -1;
+  Result.KnowsNotes := True;
 end;
 
 class function TCommitContext.None: TCommitContext;
 begin
   Result := System.Default(TCommitContext);
+  Result.Side := '>';
 end;
 
 constructor TCommitFormat.Create(
@@ -716,11 +722,7 @@ begin
   case C of
     '%': Text := '%';
     'n': Text := NewLine;
-    'm':
-      if Details.Mark = #0 then
-        Text := '>'
-      else
-        Text := Details.Mark;
+    'm': Text := Details.Side;
     'H': Text := Paint(Commit.Id.ToHex);
     'h': Text := Paint(ShortId(Commit.Id));
     'T': Text := Commit.Tree.ToHex;
@@ -744,7 +746,11 @@ begin
         if Line.StartsWith('encoding ') then
           Text := Line.Substring(9);
     'S': Text := Details.Source;
-    'N': Text := NotesReader.Plain(Commit.Id);
+    'N':
+      if FOptions.KnowsNotes then
+        Text := NotesReader.Plain(Commit.Id)
+      else
+        Result := False;
     'd', 'D':
       if C = 'D' then
         Text := ExpandDecoration(Commit, 'prefix=,suffix=')
@@ -1145,9 +1151,15 @@ begin
   begin
     Result := FColors.Paint('diff.commit', Title) + Names + ' ';
     if Details.LogName <> '' then
-      Result := Result + Details.ShortLogName + ': ' + Details.LogMessage + NewLine
-    else
-      Result := Result + Commit.Subject + NewLine;
+      Exit(Result + Details.ShortLogName + ': ' + Details.LogMessage + NewLine);
+    Result := Result + Commit.Subject + NewLine;
+    if Length(FOptions.NotesRefs) > 0 then
+    begin
+      // The heading comes at once
+      var Notes := NotesReader.Describe(Commit.Id);
+      if Notes <> '' then
+        Result := Result + Notes.Substring(1) + NewLine;
+    end;
     Exit;
   end;
   Result := FColors.Paint('diff.commit', 'commit ' + Title) + Names + NewLine;
@@ -1195,7 +1207,7 @@ begin
   else if Commit.Message.Trim <> '' then
     Result := Result +
         IndentText(ExpandTabs(MessageOf(Commit).TrimRight([#10, ' ', #9])) + NewLine, '    ');
-  if (Length(FOptions.NotesRefs) > 0) and (FName <> 'short') then
+  if Length(FOptions.NotesRefs) > 0 then
     Result := Result + NotesReader.Describe(Commit.Id);
 end;
 

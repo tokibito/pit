@@ -231,6 +231,7 @@ begin
     var Limit := Min(Options.Candidates, MaxCandidates);
     var HasLightweight := False;
     var IsFull := False;
+    var Chosen := 0;
     var Queue := TCommitQueue.Create;
     Queue.Push(Repo.Objects.ReadCommit(Id));
     Seen.Add(Id);
@@ -259,14 +260,32 @@ begin
             Mark := Mark or (Int64(1) shl Item.Bit);
           end
           else
+          begin
+            // The nearest one so far is taken, and only its depth is counted on
             IsFull := True;
+            for var I := 1 to High(Found) do
+              if Found[I].Depth < Found[Chosen].Depth then
+                Chosen := I;
+          end;
+        if IsFull and ((Mark shr Found[Chosen].Bit) and 1 <> 0) then
+        begin
+          var IsDone := True;
+          for var Other in InQueue.Keys.ToArray do
+          begin
+            var OtherMark: Int64;
+            IsDone := IsDone and Marks.TryGetValue(Other, OtherMark) and
+                ((OtherMark shr Found[Chosen].Bit) and 1 <> 0);
+          end;
+          if IsDone then
+            Break;
+        end;
         Inc(Visited);
         for var I := 0 to High(Found) do
           if (Mark shr Found[I].Bit) and 1 = 0 then
             Inc(Found[I].Depth);
         // What all candidates reach does not change their depths any more
         var Everything := (Int64(1) shl Length(Found)) - 1;
-        if (IsFull or (Length(Found) = Limit)) and (Mark = Everything) then
+        if not IsFull and (Length(Found) = Limit) and (Mark = Everything) then
         begin
           var IsDone := True;
           for var Other in InQueue.Keys.ToArray do
@@ -320,9 +339,12 @@ begin
       );
     end;
     var Best := Found[0];
-    for var Item in Found do
-      if Item.Depth < Best.Depth then
-        Best := Item;
+    if IsFull then
+      Best := Found[Chosen]
+    else
+      for var Item in Found do
+        if Item.Depth < Best.Depth then
+          Best := Item;
     Result := WithSuffix(Repo, Best.Name.Name, Best.Depth, Id, Options.Abbrev);
   finally
     Names.Free;

@@ -63,6 +63,26 @@ const
       rev-list --branches=b* --not --tags
       rev-list --exclude=refs/heads/b* --all
       rev-list --format=%s main -3
+      rev-list main ^v0 -- d
+      rev-list --boundary b0 b1 b2 ^v0 -- a
+      rev-list --full-history --parents main ^v1 -- a
+      rev-list --simplify-merges --parents main ^v0 -- a d
+      rev-list --ancestry-path v0..main -- d
+      rev-list --first-parent main ^v1 -- d
+      rev-list --cherry-pick --left-right main...b0 -- d
+      rev-list --objects main ^b1
+      rev-list --objects main ^v1 -- d
+      rev-list --objects-edge b0 b1 ^main
+      rev-list --objects --in-commit-order main -3
+      rev-list --bisect main ^v0
+      rev-list --bisect-vars main b0 b1
+      rev-list --not v0 --not main
+      rev-list --exclude=v0 --tags --not main
+      show-branch
+      show-branch --topo-order --all
+      describe --tags main
+      describe --tags --candidates=1 b1
+      name-rev main~1 b0~2 b1
       ''';
   Logs = '''
       log
@@ -103,6 +123,15 @@ const
       show main b1 --stat
       show main:
       whatchanged -3
+      show --remerge-diff main
+      show --remerge-diff --stat main~1
+      log -m --oneline -- d
+      log -B -p --stat --summary
+      log --left-right --format=%m%s main...b1
+      log --cherry-mark --format=%m%s main...b1
+      shortlog main
+      shortlog -s --no-merges --all -- d
+      reflog
       ''';
 
 [TestCase(1)]
@@ -179,6 +208,7 @@ begin
       blame --date=short -b main -- FILE
       blame main~3..main -- FILE
       blame --reverse main~4..main -- FILE
+      blame --incremental main -- FILE
       blame --ignore-rev main~1 main -- FILE
       annotate main -- FILE
       '''.Replace('FILE', Name)
@@ -264,6 +294,97 @@ begin
     log -g --grep-reflog=commit --oneline
     log -g -p -1
     log -g --graph
+    '''
+  );
+end;
+
+// Notes, names of .mailmap, descriptions and the magic of paths in the commands that show commits
+[TestCase(False)]
+[TestCase(True)]
+procedure ConnectsCommands(Sha256: Boolean);
+begin
+  var Reader := TReader.Create(1, Sha256);
+  var Commit: TProc<string> :=
+      procedure(Message: string)
+      begin
+        Reader.Git(['add', '.']);
+        Reader.Git(['commit', '-q', '-m', Message]);
+        Reader.Sandbox.Tick(100);
+      end;
+  Reader.Write('f', '1'#10);
+  Reader.Write('src/A.c', 'A'#10);
+  Reader.Write('src/sub/b.c', 'b'#10);
+  Reader.Write('src/t.txt', 't'#10);
+  Commit('one');
+  Reader.Git(['tag', '-a', 'v1', '-m', 'v1']);
+  Reader.Write('src/A.c', 'A'#10'B'#10);
+  Commit('two'#10#10'Reviewed-by: Zed <z@z>');
+  Reader.Git(['tag', 'light']);
+  Reader.Git(['checkout', '-q', '-b', 'side', 'HEAD~1']);
+  Reader.Write('s', 's'#10);
+  Reader.Write('f', '1'#10'side'#10);
+  Commit('side');
+  Reader.Git(['checkout', '-q', '-']);
+  Reader.Write('src/sub/b.c', 'b'#10'z'#10);
+  Reader.Write('f', '1'#10'main'#10);
+  Commit('three');
+  Reader.Sandbox.Git('r', ['merge', 'side']);
+  Reader.Write('f', '1'#10'both'#10);
+  Commit('merged');
+  Reader.Git(['notes', 'add', '-m', 'first note', 'HEAD~1']);
+  Reader.Git(['notes', '--ref=other', 'add', '-m', 'other note', 'HEAD~1']);
+  Reader.Git(['notes', '--ref=third', 'add', '-m', 'third'#10'lines', 'HEAD']);
+  Reader.Write('.mailmap', 'Proper Name <proper@x> <test@example.com>'#10);
+  Reader.Write('.gitattributes', '*.txt text'#10'*.c x'#10);
+  Commit('names');
+  Reader.Git(['config', 'alias.last', 'log -1 --oneline']);
+  Reader.Git(['config', 'alias.short', '!git status -s']);
+  Reader.Check(
+    '''
+    log
+    log --notes=other
+    log --notes --notes=other
+    log --notes=other --no-notes --notes=third
+    log --oneline --notes
+    log --pretty=short --notes
+    log --format='%h %N'
+    log --format='%h %N' --no-notes
+    log --graph --notes --oneline --all
+    -c notes.displayRef=refs/notes/* log
+    show HEAD~1
+    show -s --notes=third HEAD~1
+    log --no-mailmap
+    -c log.mailmap=false log
+    log --author=Proper --oneline
+    log --author=Proper --oneline --no-mailmap
+    shortlog -se HEAD
+    blame -e f
+    log --format='%(describe)|%(describe:tags,abbrev=4)|%(describe:match=w*)|%(describe:bogus)'
+    log --oneline -- ':(glob)src/*.c'
+    log --oneline -- ':(icase)SRC/a.C'
+    log --oneline -- ':!f' ':^src'
+    log --oneline -- ':(attr:x)'
+    diff v1 HEAD --stat -- . ':!src/sub'
+    grep -n . -- ':(glob)src/*.c'
+    grep -n . HEAD -- ':(exclude)*.c' src
+    --icase-pathspecs grep -n . -- SRC
+    ls-files --eol -- ':(attr:text)'
+    last
+    short
+    show --remerge-diff HEAD~1
+    -c merge.conflictStyle=diff3 log --remerge-diff --oneline -2
+    show --remerge-diff --oneline HEAD~1 -- src
+    show --oneline -m HEAD~1 -- s
+    show --oneline HEAD~1 -- s
+    log --oneline --find-object=HEAD:f --all
+    show-branch --reflog=3
+    show-branch --reflog=2,1 --list side
+    reflog show side
+    format-patch --stdout --cover-letter -v2 --range-diff=side light~1..light
+    format-patch --stdout --interdiff=side -1 light
+    range-diff --notes=other HEAD~2..HEAD light~1..light
+    cat-file --filters HEAD:src/t.txt
+    cat-file --textconv HEAD:f
     '''
   );
 end;

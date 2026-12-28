@@ -625,6 +625,33 @@ begin
 end;
 
 [Test]
+procedure RemovesWhatHasChangedItsKind;
+begin
+  TPair.Create.Script(
+    '''
+    write src 'a\n'
+    write k 'k\n'
+    git add .
+    git commit -m one
+    rm src
+    write src/n 'n\n'
+    git rm -- src
+    git status --short
+    git rm -f src k
+    git status --short
+    git rm -f k src
+    git status --short
+    git reset -q --hard
+    write new '1\n'
+    git add -N new
+    git rm new
+    git rm --cached new
+    git status --short
+    '''
+  );
+end;
+
+[Test]
 procedure RespectsTheLockOfTheIndex;
 begin
   var Box := TSandbox.Create;

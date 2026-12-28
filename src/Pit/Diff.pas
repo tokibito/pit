@@ -63,6 +63,8 @@ type
     Hunks: TArray<THunk>;
     // The hunks that are only shown together with others; empty when there are none
     Minor: TArray<Boolean>;
+    // Everything old goes, and everything new comes
+    procedure ReplaceAll;
     function Added: Integer;
     function Deleted: Integer;
   end;
@@ -184,6 +186,15 @@ begin
 end;
 
 { TTextDiff }
+
+procedure TTextDiff.ReplaceAll;
+begin
+  var Hunk := Default(THunk);
+  Hunk.OldCount := OldLines.Count;
+  Hunk.NewCount := NewLines.Count;
+  Hunks := [Hunk];
+  Minor := [];
+end;
 
 function TTextDiff.Added: Integer;
 begin

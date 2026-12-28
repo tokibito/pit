@@ -10,9 +10,11 @@ uses
   Pit.Color,
   Pit.Diff,
   Pit.Drivers,
+  Pit.MovedLines,
   Pit.Oid,
   Pit.Repo,
   Pit.WordDiff,
+  System.Generics.Collections,
   System.SysUtils;
 
 type
@@ -38,6 +40,8 @@ type
     // Percent; 0 looks for no copies. AllSources also takes files that did not change
     CopyScore: Integer;
     AllSources: Boolean;
+    // Percent for `-B`; 0 to not look for files that were written anew
+    BreakScore, RewriteScore: Integer;
     // How the lines are compared. HasAlgorithm when the user chose one
     Settings: TDiffSettings;
     HasAlgorithm: Boolean;
@@ -54,6 +58,15 @@ type
     Relative: string;
     // nil for no colors
     Colors: TColors;
+    // Whose errors of white space get a color: `+`, `-` and a space
+    SpaceMarks: string;
+    // nil when lines that were moved look as others
+    Moves: TMovedLines;
+    MoveMode: TMoveMode;
+    // More lines for the headers of patches by path, or nil. Such a path has a header even without
+    // a change.
+    Remarks: TDictionary<string, TArray<string>>;
+    MoveSpaces: TMoveSpaces;
     // Show errors of white space and nothing else. The errors that were found
     Check: Boolean;
     // Show the contents of binary files, or take them for text
@@ -105,7 +118,7 @@ function LoadContents(
 procedure ShowChanges(
   const Repo: TRepo;
   const Changes: TArray<TChange>;
-  const Options: TShowOptions;
+  const Given: TShowOptions;
   const ReadNew: TContentReader = nil;
   // Shows the patch of an unmerged path
   const Combined: TProc<TChange> = nil
@@ -146,9 +159,6 @@ function ShownId(const Repo: TRepo; const Options: TShowOptions; const Id: TOid)
 // `a/{b => c}/d`
 function RenameText(const OldPath, NewPath: string): string;
 
-// ` 2 files changed, 1 insertion(+)`
-procedure EmitTotals(Files, Added, Deleted: Integer);
-
 implementation
 
 uses
@@ -168,6 +178,7 @@ begin
   Result.RenameScore := DefaultRenameScore;
   Result.OldPrefix := 'a/';
   Result.NewPrefix := 'b/';
+  Result.SpaceMarks := '+';
 end;
 
 function TShowOptions.Paint(const Slot, Text: string): string;
@@ -277,6 +288,15 @@ begin
         if Start <> '' then
           Target.AddText(ColorReset);
       end;
+  var AddPlain: TProc<string> :=
+      procedure(Text: string)
+      begin
+        if Text = '' then
+          Exit;
+        Target.AddText(Color);
+        Target.Add(FromLossless(Text, Utf8));
+        Target.AddText(ColorReset);
+      end;
   var Trailing := Rules.TrailingSize(Line);
   var Rest := Copy(Line, 1, Length(Line) - Trailing);
   // The indentation up to its last tab
@@ -314,7 +334,7 @@ begin
       Inc(At, Spaces);
     end;
   end;
-  Add(Color, Copy(Rest, At, Length(Rest)));
+  AddPlain(Copy(Rest, At, Length(Rest)));
   Add(ErrorColor, Copy(Line, Length(Line) - Trailing + 1, Trailing));
 end;
 
@@ -343,32 +363,51 @@ begin
       Color := Options.Colors.Start('diff.context');
     end;
   end;
+  var LineColor := Color;
   for var I := First to Stop - 1 do
   begin
     var Text := Lines.LineBytes(I);
     var IsCut := Lines.NoNewLine and (I = Lines.Count - 1);
+    if Options.Moves <> nil then
+    begin
+      if not Options.Moves.IsReady then
+      begin
+        Options.Moves.Add(Mark, ToLossless(Text, Lines.Utf8).TrimRight([#10]));
+        if IsCut then
+          Options.Moves.Add('\', '');
+        Continue;
+      end;
+      Color := LineColor;
+      var Slot := Options.Moves.Take;
+      if Slot <> '' then
+        Color := Options.Colors.Start(Slot);
+      if IsCut then
+        Options.Moves.Take;
+    end;
     if (ColorEnd = '') and not IsCut then
     begin
       Target.AddByte(Ord(Mark));
       Target.Add(Text);
       Continue;
     end;
-    if (ErrorColor <> '') and (Mark = '+') and (BlankEnd >= 0) then
+    if (ErrorColor <> '') and Options.SpaceMarks.Contains(Mark) and (BlankEnd >= 0) then
     begin
-      if I >= BlankEnd then
-        Target.AddText(ErrorColor + Mark + ColorReset)
+      if (Mark = '+') and (I >= BlankEnd) then
+        AddPainted(Target, ErrorColor + Mark, ColorReset, Text)
       else
+      begin
         Target.AddText(Color + Mark + ColorReset);
-      AddWithErrors(
-        Target,
-        Color,
-        ErrorColor,
-        ToLossless(Text, Lines.Utf8).TrimRight([#10]),
-        Rules,
-        Lines.Utf8
-      );
-      if not IsCut then
-        Target.AddByte(10);
+        AddWithErrors(
+          Target,
+          Color,
+          ErrorColor,
+          ToLossless(Text, Lines.Utf8).TrimRight([#10]),
+          Rules,
+          Lines.Utf8
+        );
+        if not IsCut then
+          Target.AddByte(10);
+      end;
     end
     else
       AddPainted(Target, Color + Mark, ColorEnd, Text);
@@ -412,11 +451,17 @@ begin
   if HasColor then
   begin
     Rules := TSpaceRules.Parse(WhitespaceRulesOf(Repo, Path));
-    if Rules.AtFileEnd then
+    // Everything is new after an empty file
+    if Rules.AtFileEnd and (Diff.OldLines.Count > 0) then
       BlankEnd := NewBlanksAtEnd(Diff);
   end;
   for var Group in GroupHunks(Diff, Options.Context, Options.Between, Options.WholeFunctions) do
   begin
+    if Options.Moves <> nil then
+      if Options.Moves.IsReady then
+        Options.Moves.Take
+      else
+        Options.Moves.Add('@', '');
     var Header := Options.Paint('diff.frag', GroupHeader(Group));
     Target.AddText(Header);
     var Heading := HeadingBefore(Diff.OldLines, Group.OldStart, Diff.FindHeading);
@@ -610,7 +655,13 @@ begin
         'diff --git ' + QuotePath(Options.OldPrefix + OldPath) + ' ' +
             QuotePath(Options.NewPrefix + NewPath)
       ];
-  if Change.OldMode = 0 then
+  var Remarks: TArray<string>;
+  if (Options.Remarks <> nil) and Options.Remarks.TryGetValue(Change.Path, Remarks) then
+    Header := Header + Remarks;
+  if Change.NewMode + Change.OldMode = 0 then
+  begin
+  end
+  else if Change.OldMode = 0 then
     Header := Header + ['new file mode ' + IntToOctal(Change.NewMode)]
   else if Change.NewMode = 0 then
     Header := Header + ['deleted file mode ' + IntToOctal(Change.OldMode)]
@@ -642,6 +693,8 @@ begin
         for var Line in Header do
           EmitLine(Options.Paint('diff.meta', Line));
       end;
+  if Change.IsRewrite then
+    Header := Header + ['dissimilarity index ' + Change.Score.ToString + '%'];
   if Change.OldId = Change.NewId then
   begin
     EmitHeader();
@@ -686,6 +739,8 @@ begin
     Exit;
   end;
   var Diff := CompareTexts(Old, New, SettingsFor(Options, Contents.Driver));
+  if Change.IsRewrite then
+    Diff.ReplaceAll;
   Diff.FindHeading := Contents.Driver.Heading;
   var Target := TByteBuilder.Create;
   WriteHunks(Repo, Target, Diff, Change.Path, Options, Contents.Driver);
@@ -1048,11 +1103,15 @@ begin
           );
       end;
       'M', 'T':
+      begin
+        if Change.IsRewrite then
+          EmitLine(' rewrite ' + Name + ' (' + Change.Score.ToString + '%)');
         if Change.OldMode <> Change.NewMode then
           EmitLine(
             ' mode change ' + IntToOctal(Change.OldMode) + ' => ' + IntToOctal(Change.NewMode) +
                 ' ' + Name
           );
+      end;
     end;
   end;
 end;
@@ -1060,7 +1119,7 @@ end;
 function StatusText(const Change: TChange): string;
 begin
   Result := Change.Status;
-  if (Change.Status = 'R') or (Change.Status = 'C') then
+  if (Change.Status = 'R') or (Change.Status = 'C') or Change.IsRewrite then
     Result := Result + PadNumber(Change.Score, 3);
 end;
 
@@ -1126,7 +1185,7 @@ begin
     var OldId := Change.OldId;
     var NewId := Change.NewId;
     var IsUnknown := (Change.OldId <> Change.NewId) and (Change.Status <> 'R') and
-        (Change.Status <> 'C') and not (IsRead and (Change.Status = 'A')) and
+        (Change.Status <> 'C') and not Change.IsKnown and not (IsRead and (Change.Status = 'A')) and
         not (Assigned(Options.KnownId) and Options.KnownId(Change.Path));
     if IsUnknown and Assigned(ReadNew) then
       NewId := TOid.Zero;
@@ -1211,11 +1270,16 @@ end;
 procedure ShowChanges(
   const Repo: TRepo;
   const Changes: TArray<TChange>;
-  const Options: TShowOptions;
+  const Given: TShowOptions;
   const ReadNew: TContentReader;
   const Combined: TProc<TChange>
 );
 begin
+  var Options := Given;
+  if Options.MoveMode <> TMoveMode.None then
+    if (Options.Colors <> nil) and Options.Colors.Enabled and
+        (Options.WordDiff = TWordDiff.None) then
+      Options.Moves := TMovedLines.Create(Options.MoveMode, Options.MoveSpaces);
   // These two leave out everything else
   if Options.NameOnly or Options.NameStatus then
   begin
@@ -1282,6 +1346,8 @@ begin
           Loaded[I].New,
           SettingsFor(Options, Loaded[I].Driver)
         );
+        if Changes[I].IsRewrite then
+          Diff.ReplaceAll;
         if Length(Diff.Minor) = 0 then
         begin
           Item.Added := Diff.Added;
@@ -1338,15 +1404,54 @@ begin
         Emit(#0)
       else
         EmitLine('');
+    if Options.Moves <> nil then
+    begin
+      // All lines are compared before the first one is shown
+      BeginCapture;
+      try
+        for var I := 0 to High(Changes) do
+          if Changes[I].Status <> 'U' then
+            ShowPatch(Repo, Changes[I], Loaded[I], Options);
+      finally
+        EndCapture;
+      end;
+      Options.Moves.Find;
+    end;
+    var Bare: TArray<string> := [];
+    if Options.Remarks <> nil then
+    begin
+      Bare := Options.Remarks.Keys.ToArray;
+      TArray.Sort<string>(Bare);
+    end;
+    // Headers of paths without a change come before the change of the path
+    var ShowBare: TProc<string> :=
+        procedure(Stop: string)
+        begin
+          while (Length(Bare) > 0) and ((Stop = '') or (Bare[0] < Stop)) do
+          begin
+            var Change := Default(TChange);
+            Change.Status := 'M';
+            Change.Path := Bare[0];
+            Change.OldPath := Bare[0];
+            ShowOnePatch(Repo, Change, Default(TContents), Options);
+            Bare := Copy(Bare, 1, Length(Bare));
+          end;
+          if (Length(Bare) > 0) and (Bare[0] = Stop) then
+            Bare := Copy(Bare, 1, Length(Bare));
+        end;
     for var I := 0 to High(Changes) do
       if not Assigned(Combined) then
+      begin
+        ShowBare(Changes[I].Path);
         ShowPatch(Repo, Changes[I], Loaded[I], Options)
+      end
       else if Changes[I].Status = 'U' then
         Combined(Changes[I])
       else if (I = 0) or (Changes[I - 1].Status <> 'U') or
           (Changes[I - 1].Path <> Changes[I].Path) then
         // The patch of an unmerged path already has the difference to our version
         ShowPatch(Repo, Changes[I], Loaded[I], Options);
+    ShowBare('');
   end;
 end;
 

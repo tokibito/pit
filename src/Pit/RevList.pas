@@ -42,6 +42,10 @@ type
     FAbbrevSize: Integer;
     // Also lists trees and files
     FObjects: Boolean;
+    // The hidden commits next to the others, whose contents the reader of the list knows
+    FEdges: TVec<TOid>;
+    // More hidden commits, which are not shown
+    FPassed: TVec<TOid>;
     function IdText(const Id: TOid): string;
     function TextOfItem(const Item: TRevItem): string;
     procedure ShowOne(const Item: TRevItem);
@@ -91,8 +95,9 @@ function TRevLister.TextOfItem(const Item: TRevItem): string;
 begin
   var Mark := MarkOf(Item, FArgs);
   Result := '';
+  var Time := '';
   if FArgs.Has('timestamp') then
-    Result := Item.Commit.Time.ToString + ' ';
+    Time := Item.Commit.Time.ToString + ' ';
   if (Mark <> #0) and (FGraph = nil) then
     Result := Result + Mark;
   Result := Result + IdText(Item.Commit.Id);
@@ -107,29 +112,28 @@ begin
     var Data := TextOf(FRepo.Objects.Read(Item.Commit.Id).Data);
     var Body := Data.IndexOf(#10#10);
     Exit(
-      Result + NewLine + Data.Substring(0, Body + 2) +
+      Time + Result + NewLine + Data.Substring(0, Body + 2) +
           IndentText(Data.Substring(Body + 2), '    ') + #0
     );
   end;
   if FFormat = nil then
-    Exit;
+    Exit(Time + Result);
   var Details := TCommitContext.None;
+  Details.Side := SideOf(Item, FArgs);
   if FFormat.IsUser then
   begin
     // The template comes after the name
     var Text := Chomp(FFormat.Show(Item.Commit, Details));
     if FArgs.LastOf('commit-header no-commit-header') = 'no-commit-header' then
       Exit(Text);
-    Exit('commit ' + Result + NewLine + Text);
+    Exit(Time + 'commit ' + Result + NewLine + Text);
   end;
   if FFormat.IsOneLine then
-    Exit(Result + ' ' + Item.Commit.Subject);
+    Exit(Time + Result + ' ' + Item.Commit.Subject);
   // The formats of the log begin with the line `commit ID`
   var Text := FFormat.Show(Item.Commit, Details);
   Text := Text.Substring(Text.IndexOf(NewLine) + 1);
-  if FArgs.LastOf('commit-header no-commit-header') = 'no-commit-header' then
-    Exit(Text);
-  Result := 'commit ' + Result + NewLine + Text;
+  Result := Time + 'commit ' + Result + NewLine + Text;
 end;
 
 procedure TRevLister.ShowOne(const Item: TRevItem);
@@ -209,35 +213,46 @@ begin
         end;
     var Best := -1;
     var ShowsAll := FArgs.Has('bisect-all');
-    // From old to new, the simple ones first
-    for var Pass := 1 to 3 do
-      for var I := High(Commits) downto 0 do
+    var ParentsOf: TFunc<Integer, TArray<Integer>> :=
+        function(Index: Integer): TArray<Integer>
+        begin
+          Result := [];
+          for var Parent in Commits[Index].Parents do
+          begin
+            var At: Integer;
+            if InSet.TryGetValue(Parent, At) then
+              Result := Result + [At];
+          end;
+        end;
+    // From old to new: first those without parents, then merges, which need a walk each, and then
+    // the others, each after its parent. The first one in the middle is taken.
+    for var I := High(Commits) downto 0 do
+      if Length(ParentsOf(I)) = 0 then
+        Weights[I] := 1;
+    for var I := High(Commits) downto 0 do
+      if (Length(ParentsOf(I)) > 1) and ((Best < 0) or ShowsAll) then
       begin
-        if ((Best >= 0) and not ShowsAll) or (Weights[I] > 0) then
-          Continue;
-        var Parents: TArray<Integer> := [];
-        for var Parent in Commits[I].Parents do
-        begin
-          var At: Integer;
-          if InSet.TryGetValue(Parent, At) then
-            Parents := Parents + [At];
-        end;
-        if (Pass = 1) and (Length(Parents) = 0) then
-        begin
-          Weights[I] := 1;
-          Continue;
-        end;
-        if Pass = 1 then
-          Continue;
-        if (Pass = 2) and (Length(Parents) < 2) then
-          Continue;
-        if (Length(Parents) = 1) and (Weights[Parents[0]] > 0) then
-          Weights[I] := Weights[Parents[0]] + 1
-        else
-          Weights[I] := WeightOf(I);
+        Weights[I] := WeightOf(I);
         if Abs(2 * Weights[I] - Count) <= 1 then
           Best := I;
       end;
+    var IsDone := False;
+    while not IsDone and ((Best < 0) or ShowsAll) do
+    begin
+      IsDone := True;
+      for var I := High(Commits) downto 0 do
+      begin
+        if (Weights[I] > 0) or ((Best >= 0) and not ShowsAll) then
+          Continue;
+        var Parent := ParentsOf(I)[0];
+        if Weights[Parent] = 0 then
+          Continue;
+        IsDone := False;
+        Weights[I] := Weights[Parent] + 1;
+        if Abs(2 * Weights[I] - Count) <= 1 then
+          Best := I;
+      end;
+    end;
     var Distance: TFunc<Integer, Integer> :=
         function(Index: Integer): Integer
         begin
@@ -344,23 +359,8 @@ begin
               Add(Entry.Id, Below);
           end;
         end;
-    if Length(FInput.Hidden) > 0 then
-    begin
-      // What the commits at the border have is known to the reader of the list
-      var Border := THashSet<TOid>.Create;
-      var Reached := Reachable(FRepo.Objects, FInput.Hidden);
-      try
-        for var Commit in Commits do
-          for var Parent in Commit.Parents do
-            if Reached.Contains(Parent) then
-              Border.Add(Parent);
-        for var Id in Border.ToArray do
-          AddTree(FRepo.Objects.ReadCommit(Id).Tree, '', False);
-      finally
-        Border.Free;
-        Reached.Free;
-      end;
-    end;
+    for var Id in FEdges.ToArray + FPassed.ToArray do
+      AddTree(FRepo.Objects.ReadCommit(Id).Tree, '', False);
     for var Item in FInput.Objects do
       if FRepo.Objects.Read(Item.Id).Kind = TObjectKind.Tree then
         AddTree(Item.Id, Item.Source, True)
@@ -422,6 +422,8 @@ begin
   Result := 0;
   if FInput.IsEmpty and (Length(FInput.Objects) = 0) and not FArgs.Has('ignore-missing') then
     raise EPit.CreateError('usage: pit rev-list [<options>] <commit>... [--] [<path>...]', 129);
+  if FArgs.Has('notes') then
+    raise EPit.Create('rev-list does not support display of notes');
   var Walk := ParseRevOptions(FRepo, FArgs, FInput, FSpec);
   var Bisects := FArgs.Has('bisect') or FArgs.Has('bisect-vars') or FArgs.Has('bisect-all');
   if FArgs.LastOf('graph no-graph') = 'graph' then
@@ -441,6 +443,17 @@ begin
   var IsPlain := not Bisects and not FObjects and not FArgs.Has('count') and
       not FArgs.Has('disk-usage') and not FArgs.Has('quiet');
   var Found := TVec<TRevItem>.Create;
+  FEdges := TVec<TOid>.Create;
+  FPassed := TVec<TOid>.Create;
+  if FObjects then
+    Walk.OnEdge :=
+        procedure(Id: TOid; Passed: Boolean)
+        begin
+          if Passed then
+            FPassed.Add(Id)
+          else if not TArray.Contains<TOid>(FEdges.ToArray, Id) then
+            FEdges.Add(Id);
+        end;
   WalkRevisions(
     FRepo,
     Walk,
@@ -500,17 +513,8 @@ begin
   if FArgs.Has('quiet') then
     Exit;
   if FArgs.Has('objects-edge') or FArgs.Has('objects-edge-aggressive') then
-  begin
-    // The hidden commits next to the shown ones
-    var Known := THashSet<TOid>.Create;
-    for var Commit in Commits do
-      Known.Add(Commit.Id);
-    for var Commit in Commits do
-      for var Parent in Commit.Parents do
-        if Known.Add(Parent) then
-          EmitLine('-' + IdText(Parent));
-    Known.Free;
-  end;
+    for var Id in FEdges.ToArray do
+      EmitLine('-' + IdText(Id));
   for var I := 0 to Found.Count - 1 do
   begin
     ShowOne(Found[I]);

@@ -59,6 +59,8 @@ type
     FCommits: TDictionary<TOid, TCommit>;
     FTrees: TDictionary<TOid, TArray<TTreeEntry>>;
     FLoose: TDictionary<Integer, TArray<TOid>>;
+    // What was written since KeepInMemory, or nil
+    FMemory: TDictionary<TOid, TRawObject>;
     function LoosePath(const Id: TOid): string;
     function GetPacks: TArray<TPack>;
     procedure StoreLoose(const Id: TOid; Kind: TObjectKind; const Data: TBytes);
@@ -68,6 +70,8 @@ type
   public
     constructor Create(const ADirectory: string);
     destructor Destroy; override;
+    // From now on objects are not stored, but this object can read them
+    procedure KeepInMemory;
     // Forgets which packs there are
     procedure Reload;
     function Exists(const Id: TOid): Boolean;
@@ -383,6 +387,7 @@ destructor TObjectStore.Destroy;
 begin
   FCommits.Free;
   FTrees.Free;
+  FMemory.Free;
   FLoose.Free;
   inherited Destroy;
 end;
@@ -468,8 +473,16 @@ begin
   Result := -1;
 end;
 
+procedure TObjectStore.KeepInMemory;
+begin
+  if FMemory = nil then
+    FMemory := TDictionary<TOid, TRawObject>.Create;
+end;
+
 function TObjectStore.Exists(const Id: TOid): Boolean;
 begin
+  if (FMemory <> nil) and FMemory.ContainsKey(Id) then
+    Exit(True);
   var Pack: TPack;
   Result := (FindPacked(Id, Pack) >= 0) or FileExists(LoosePath(Id));
 end;
@@ -526,6 +539,8 @@ end;
 
 function TObjectStore.TryRead(const Id: TOid; out Item: TRawObject): Boolean;
 begin
+  if (FMemory <> nil) and FMemory.TryGetValue(Id, Item) then
+    Exit(True);
   var Pack: TPack;
   var Position := FindPacked(Id, Pack);
   if Position >= 0 then
@@ -569,6 +584,13 @@ function TObjectStore.TryHead(const Id: TOid; out Kind: TObjectKind; out Size: I
 begin
   Kind := TObjectKind.Unknown;
   Size := 0;
+  var Item: TRawObject;
+  if (FMemory <> nil) and FMemory.TryGetValue(Id, Item) then
+  begin
+    Kind := Item.Kind;
+    Size := Length(Item.Data);
+    Exit(True);
+  end;
   var Pack: TPack;
   var Position := FindPacked(Id, Pack);
   if Position >= 0 then
@@ -591,8 +613,17 @@ end;
 function TObjectStore.Write(Kind: TObjectKind; const Data: TBytes): TOid;
 begin
   Result := HashObject(Kind, Data);
-  if not Exists(Result) then
+  if Exists(Result) then
+    Exit;
+  if FMemory = nil then
+  begin
     StoreLoose(Result, Kind, Data);
+    Exit;
+  end;
+  var Item := Default(TRawObject);
+  Item.Kind := Kind;
+  Item.Data := Data;
+  FMemory.Add(Result, Item);
 end;
 
 function TObjectStore.WriteLoose(Kind: TObjectKind; const Data: TBytes): TOid;

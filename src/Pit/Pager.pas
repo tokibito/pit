@@ -7,9 +7,10 @@ interface
 uses
   Pit.Config;
 
-// Starts the pager for a command, unless `pager.COMMAND` is off. By default the command has none
-// when ByDefault is not set. Does nothing when the output is no terminal or a pager runs.
-procedure StartPager(const Config: TConfig; const Command: string; ByDefault: Boolean = True);
+// Whether the output is a terminal, without a pager yet
+function CanPage: Boolean;
+// Starts the pager for a command, unless `pager.COMMAND` is off. Does nothing when CanPage is false.
+procedure StartPager(const Config: TConfig; const Command: string);
 // Waits until the user leaves the pager
 procedure FinishPager;
 
@@ -31,11 +32,16 @@ uses
 var
   Child: TChildProcess;
 
-procedure StartPager(const Config: TConfig; const Command: string; ByDefault: Boolean);
+function CanPage: Boolean;
 begin
-  if PagerRuns or NoPager or not TConsole.IsTerminal(TStandardStream.Output) then
+  Result := not PagerRuns and not NoPager and TConsole.IsTerminal(TStandardStream.Output);
+end;
+
+procedure StartPager(const Config: TConfig; const Command: string);
+begin
+  if not CanPage then
     Exit;
-  var IsWanted := ByDefault;
+  var IsWanted := True;
   var Text := '';
   var Setting := Config.Get('pager.' + Command.ToLower);
   if Setting <> '' then
@@ -47,12 +53,13 @@ begin
     end;
   if not IsWanted and not ForcePager then
     Exit;
-  if Text = '' then
-    Text := EnvVar('GIT_PAGER');
-  if (Text = '') and not Config.TryGet('core.pager', Text) then
+  // This one goes before the program of the setting
+  if HasEnvVar('GIT_PAGER') then
+    Text := EnvVar('GIT_PAGER')
+  else if (Text = '') and not Config.TryGet('core.pager', Text) then
   begin
     Text := EnvVar('PAGER');
-    if Text = '' then
+    if (Text = '') and not HasEnvVar('PAGER') then
     begin
       if FindProgram('less') = '' then
         Exit;

@@ -7,6 +7,7 @@ interface
 uses
   Pit.Base,
   Pit.Oid,
+  Pit.Output,
   Pit.Repo,
   System.Generics.Collections,
   System.SysUtils;
@@ -61,12 +62,17 @@ type
     FNotes: TArray<TNotes>;
   public
     constructor Create(const ARepo: TRepo; const Refs: TArray<string>);
+    property Refs: TArray<string> read FRefs;
     // As `log` shows them after a message: an empty line, `Notes:` and the indented text for each
     // reference. An empty string when there are none.
     function Describe(const Id: TOid): string;
     // Only the texts, as `%N` shows them
     function Plain(const Id: TOid): string;
   end;
+
+// The notes that `--notes` and `--no-notes` ask for, or nil for none. The later options undo the
+// ones before `--no-notes`.
+function NotesFrom(const Repo: TRepo; const Args: TArgs; ByDefault: Boolean): TNotesReader;
 
 implementation
 
@@ -317,6 +323,21 @@ begin
       Text := Text + NewLine;
     Result := Result + Text;
   end;
+end;
+
+function NotesFrom(const Repo: TRepo; const Args: TArgs; ByDefault: Boolean): TNotesReader;
+begin
+  var Wanted := Args.GetSince('notes', 'no-notes');
+  var Refs: TArray<string> := [];
+  for var Name in Wanted do
+    if Name <> '' then
+      Refs := Refs + [Name];
+  var ShowDefault := Length(Refs) < Length(Wanted);
+  if Length(Wanted) = 0 then
+    ShowDefault := ByDefault and not Args.Has('no-notes');
+  if not ShowDefault and (Length(Refs) = 0) then
+    Exit(nil);
+  Result := TNotesReader.Create(Repo, DisplayedNotesRefs(Repo, ShowDefault, Refs));
 end;
 
 end.

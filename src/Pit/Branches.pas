@@ -38,9 +38,11 @@ uses
   Pit.Format,
   Pit.History,
   Pit.Index,
+  Pit.Log,
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
+  Pit.Pager,
   Pit.PathSpec,
   Pit.RefList,
   Pit.RefLogs,
@@ -1086,6 +1088,7 @@ begin
   end;
   if (Length(Names) = 0) or Args.Has('list') or HasRefFilter(Args) then
   begin
+    StartPager(Repo.Config, 'branch');
     ListBranches(Repo, Args);
     Exit;
   end;
@@ -1135,6 +1138,7 @@ begin
   if (Length(Names) = 0) or Args.Has('list') or HasRefFilter(Args) or
       Args.Has('n') or Args.Has('format') then
   begin
+    StartPager(Repo.Config, 'tag');
     for var Item in SelectRefs(Repo, Args, Repo.Refs.List('refs/tags/'), 'tag.sort') do
     begin
       var Name := ShortRefName(Item.Name);
@@ -1229,33 +1233,9 @@ begin
     end;
   if Verb <> 'show' then
     Exit(RunLogVerb(Context, Verb, Arguments));
-  var Args := TArgs.Create(Arguments, 'n|max-count= #');
-  var Repo := Context.Repo;
-  var Names := Args.All;
-  Result := 0;
-  var Name := 'HEAD';
-  if Length(Names) > 0 then
-    Name := Names[0];
-  var Full := FullRefName(Repo, Name);
-  if Full = '' then
-    raise UnknownRevision(Name);
-  var Entries := Repo.Refs.ReadLog(Full);
-  var Limit := Args.GetInt('max-count', Args.GetInt('#', MaxInt));
-  var Shown := 0;
-  for var I := High(Entries) downto 0 do
-  begin
-    var Number := High(Entries) - I;
-    if Shown >= Limit then
-      Break;
-    // An entry for a branch that went away has no commit
-    if Entries[I].NewId.IsZero then
-      Continue;
-    Inc(Shown);
-    EmitLine(
-      Repo.Objects.Abbreviate(Entries[I].NewId) + ' ' + Name + '@{' + Number.ToString + '}: ' +
-          Entries[I].Message
-    );
-  end;
+  // The same as a log of a certain form
+  Context.Arguments := ['-g', '--abbrev-commit', '--pretty=oneline'] + Arguments;
+  Result := RunLog(Context);
 end;
 
 procedure RegisterBranches;

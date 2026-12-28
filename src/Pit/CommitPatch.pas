@@ -58,8 +58,12 @@ type
 
 // The IDs of the patches in a text
 function PatchIds(const Data: TBytes; Mode: TPatchIdMode): TArray<TPatchId>;
-// Zero for a commit without changes
-function PatchIdOf(const Repo: TRepo; const Commit: TCommit): TOid;
+// Of the changes at the paths. Zero when there are none
+function PatchIdOf(
+  const Repo: TRepo;
+  const Commit: TCommit;
+  const Spec: TPathSpec = nil
+): TOid;
 
 implementation
 
@@ -126,13 +130,6 @@ begin
       (Length(DiffTrees(Repo.Objects, OldTree, NewTree, PathFilterOf(Spec))) = 0);
 end;
 
-function SideData(const Repo: TRepo; Mode: Integer; const Id: TOid): TBytes;
-begin
-  Result := [];
-  if (Mode <> 0) and (Mode <> ModeSubmodule) and not Id.IsZero then
-    Result := Repo.Objects.ReadBlob(Id);
-end;
-
 function ChangesText(
   const Repo: TRepo;
   const Changes: TArray<TChange>;
@@ -140,46 +137,14 @@ function ChangesText(
   Binary: Boolean
 ): TBytes;
 begin
-  if not Binary or not Options.Patch then
-  begin
-    BeginCapture;
-    ShowChanges(Repo, Changes, Options);
-    Exit(EndCapture);
-  end;
-  var Target := TByteBuilder.Create;
-  var Rest := Options;
-  Rest.Patch := False;
-  if Rest.HasAny then
-  begin
-    Target.Add(ChangesText(Repo, Changes, Rest));
-    if Target.Size > 0 then
-      Target.AddText(NewLine);
-  end;
-  var OnlyPatch := TShowOptions.Default;
-  OnlyPatch.Patch := True;
-  OnlyPatch.Context := Options.Context;
-  OnlyPatch.FullIndex := Options.FullIndex;
-  for var Change in Changes do
-  begin
-    var Old := SideData(Repo, Change.OldMode, Change.OldId);
-    var New := SideData(Repo, Change.NewMode, Change.NewId);
-    if (Change.OldId = Change.NewId) or not IsBinary(Old) and not IsBinary(New) then
+  var Shown := Options;
+  Shown.Binary := Shown.Binary or Binary;
+  Result := Capture(
+    procedure
     begin
-      Target.Add(ChangesText(Repo, [Change], OnlyPatch));
-      Continue;
-    end;
-    var Full := OnlyPatch;
-    Full.FullIndex := True;
-    // The last line only says that the files differ
-    var Lines := Chomp(TextOf(ChangesText(Repo, [Change], Full))).Split([NewLine]);
-    if Lines[High(Lines)].StartsWith('Binary files ') then
-      Target.AddText(
-        string.Join(NewLine, Copy(Lines, 0, High(Lines))) + NewLine + BinaryPatchText(Old, New)
-      )
-    else
-      Target.AddText(string.Join(NewLine, Lines) + NewLine);
-  end;
-  Result := Target.ToBytes;
+      ShowChanges(Repo, Changes, Shown);
+    end
+  );
 end;
 
 { Patch IDs }
@@ -364,13 +329,13 @@ begin
   Result := Found.ToArray;
 end;
 
-function PatchIdOf(const Repo: TRepo; const Commit: TCommit): TOid;
+function PatchIdOf(const Repo: TRepo; const Commit: TCommit; const Spec: TPathSpec): TOid;
 begin
   var Options := TShowOptions.Default;
   Options.Patch := True;
   Options.FullIndex := True;
   var Found := PatchIds(
-    ChangesText(Repo, ChangesOf(Repo, Commit), Options),
+    ChangesText(Repo, ChangesOf(Repo, Commit, Spec), Options),
     TPatchIdMode.Stable
   );
   if Length(Found) = 0 then

@@ -5,13 +5,16 @@ unit Pit.RangeDiff;
 interface
 
 uses
+  Pit.NotesStore,
   Pit.Repo,
   System.SysUtils;
 
-// How two versions of a series differ, as range-diff shows it. The ranges are `A..B`
+// How two versions of a series differ, as range-diff shows it. The ranges are `A..B`. Notes can be
+// nil.
 function RangeDiffText(
   const Repo: TRepo;
   const OldRange, NewRange: string;
+  const Notes: TNotesReader;
   CreationFactor: Integer;
   WithPatches, OnlyLeft, OnlyRight: Boolean
 ): TBytes;
@@ -33,6 +36,7 @@ uses
   Pit.Oid,
   Pit.Output,
   Pit.Pack,
+  Pit.Pager,
   Pit.Patch,
   Pit.PathSpec,
   Pit.Refs,
@@ -73,7 +77,11 @@ begin
         IntToOctal(Change.NewMode) + ')';
 end;
 
-function LoadPatch(const Repo: TRepo; const Commit: TCommit): TSeriesPatch;
+function LoadPatch(
+  const Repo: TRepo;
+  const Commit: TCommit;
+  const Notes: TNotesReader
+): TSeriesPatch;
 begin
   Result := TSeriesPatch.Create;
   Result.Commit := Commit;
@@ -89,6 +97,12 @@ begin
       Target.AddText(NewLine)
     else
       Target.AddText('    ' + Line.TrimRight + NewLine);
+  if (Notes <> nil) and (Notes.Describe(Commit.Id) <> '') then
+    for var Line in Chomp(Notes.Describe(Commit.Id)).Split([NewLine]) do
+      if Line.StartsWith('Notes') then
+        Target.AddText(NewLine + ' ## ' + Line.TrimRight([':']) + ' ##' + NewLine)
+      else
+        Target.AddText(Line.TrimRight + NewLine);
   var Head := Target.Size;
   var Options := TShowOptions.Default;
   Options.Patch := True;
@@ -127,7 +141,11 @@ begin
     Result.Key := ToLossless(Result.Text, False);
 end;
 
-function LoadSeries(const Repo: TRepo; const Range: string): TArray<TSeriesPatch>;
+function LoadSeries(
+  const Repo: TRepo;
+  const Range: string;
+  const Notes: TNotesReader
+): TArray<TSeriesPatch>;
 begin
   var Revisions := RevisionsOf(Repo, [Range]);
   var Walk := Default(TWalkOptions);
@@ -140,7 +158,7 @@ begin
       end;
   Result := [];
   for var Commit in WalkCommits(Repo.Objects, Revisions.Shown, Revisions.Hidden, Walk) do
-    Result := Result + [LoadPatch(Repo, Commit)];
+    Result := Result + [LoadPatch(Repo, Commit, Notes)];
 end;
 
 // How many lines the difference of the changes of two patches has
@@ -353,12 +371,13 @@ end;
 function RangeDiffText(
   const Repo: TRepo;
   const OldRange, NewRange: string;
+  const Notes: TNotesReader;
   CreationFactor: Integer;
   WithPatches, OnlyLeft, OnlyRight: Boolean
 ): TBytes;
 begin
-  var Old := LoadSeries(Repo, OldRange);
-  var New := LoadSeries(Repo, NewRange);
+  var Old := LoadSeries(Repo, OldRange, Notes);
+  var New := LoadSeries(Repo, NewRange, Notes);
   MatchSeries(Old, New, CreationFactor);
   var Target := TByteBuilder.Create;
   var Width := Length((1 + Max(Length(Old), Length(New))).ToString);
@@ -430,9 +449,11 @@ function RunRangeDiff(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'creation-factor= dual-color no-dual-color left-only right-only s|no-patch p|patch|u no-color'
+    'creation-factor= dual-color no-dual-color left-only right-only s|no-patch p|patch|u no-color ' +
+        'notes=? no-notes'
   );
   var Repo := Context.Repo;
+  StartPager(Repo.Config, 'range-diff');
   if Args.Has('left-only') and Args.Has('right-only') then
     raise EPit.Create('options ''--left-only'' and ''--right-only'' cannot be used together');
   var Names := Args.All;
@@ -472,6 +493,7 @@ begin
       Repo,
       OldRange,
       NewRange,
+      NotesFrom(Repo, Args, True),
       Args.GetInt('creation-factor', 60),
       not Args.Has('no-patch'),
       Args.Has('left-only'),

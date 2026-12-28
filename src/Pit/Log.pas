@@ -6,6 +6,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.Command,
   Pit.DiffOptions,
   Pit.Format,
   Pit.Graph,
@@ -19,6 +20,8 @@ uses
   Pit.RevWalk,
   System.SysUtils;
 
+function RunLog(const Context: TContext): Integer;
+
 procedure RegisterLog;
 
 type
@@ -31,7 +34,9 @@ type
     Separate,
     // `-c` and `--cc`
     Combined,
-    Dense
+    Dense,
+    // Against what merging the parents once more gives
+    Remerge
   );
 
   // Shows commits with their changes
@@ -44,6 +49,8 @@ type
     FHasChanges: Boolean;
     // The patch is one of a merge against all parents
     FIsMerged: Boolean;
+    // The changes of a merge against the result of merging again
+    procedure ShowRemerge(const Commit: TCommit);
     function DiffOf(
       const Commit: TCommit;
       const Parent: TOid;
@@ -84,6 +91,8 @@ type
 
 // `<`, `>`, `=`, `+` or `-` as the options ask for, or #0
 function MarkOf(const Item: TRevItem; const Args: TArgs): Char;
+// What `%m` shows
+function SideOf(const Item: TRevItem; const Args: TArgs): Char;
 function MergeStyleOf(const Repo: TRepo; const Args: TArgs; DefaultStyle: TMergeStyle): TMergeStyle;
 
 const
@@ -113,10 +122,10 @@ uses
   Pit.Changes,
   Pit.Color,
   Pit.Combined,
-  Pit.Command,
   Pit.DateFormat,
   Pit.Files,
   Pit.History,
+  Pit.Merge,
   Pit.NotesStore,
   Pit.Pack,
   Pit.Pager,
@@ -127,7 +136,7 @@ uses
   System.Generics.Collections;
 
 const
-  MergeFlags = ' m diff-merges= no-diff-merges ';
+  MergeFlags = ' m diff-merges= no-diff-merges remerge-diff ';
   LogFlags = DiffFlags + RevFlags + FormatFlags + MergeFlags +
       ' graph no-graph source follow no-follow L= g|walk-reflogs root r ' +
       'full-diff ';
@@ -217,11 +226,7 @@ begin
   else
     Settings.DecorateRefs := ['refs/', 'HEAD'];
 
-  Settings.UseMailmap := Config.GetBool('log.mailmap', True);
-  case Args.LastOf('mailmap no-mailmap') of
-    'mailmap': Settings.UseMailmap := True;
-    'no-mailmap': Settings.UseMailmap := False;
-  end;
+  Settings.UseMailmap := UsesMailmap(Repo, Args);
   case Args.LastOf('expand-tabs no-expand-tabs') of
     'expand-tabs':
       if not TryStrToInt(Args.Get('expand-tabs', '8') + '', Settings.TabSize) then
@@ -231,20 +236,11 @@ begin
           raise EPit.CreateFmt('''%s'': not a non-negative integer', [Args.Get('expand-tabs')]);
     'no-expand-tabs': Settings.TabSize := 0;
   end;
-  // The later options undo the ones before `--no-notes`
-  var ShowsDefault := (Args.LastOf('oneline pretty format') = '') and not Args.Has('no-notes');
-  var Extra: TArray<string> := [];
-  for var Name in Args.GetSince('notes', 'no-notes') do
-    if Name = '' then
-      ShowsDefault := True
-    else
-    begin
-      if Length(Extra) = 0 then
-        ShowsDefault := ShowsDefault and (Args.Get('notes') = '');
-      Extra := Extra + [Name];
-    end;
-  if ShowsDefault or (Length(Extra) > 0) then
-    Settings.NotesRefs := DisplayedNotesRefs(Repo, ShowsDefault, Extra);
+  // Without options a format that was asked for has no notes
+  var Notes := NotesFrom(Repo, Args, Args.LastOf('oneline pretty format') = '');
+  if Notes <> nil then
+    Settings.NotesRefs := Notes.Refs;
+  Settings.KnowsNotes := (Notes <> nil) or not Args.Has('no-notes');
   Settings.ShowSignature := Config.GetBool('log.showsignature', False);
   case Args.LastOf('show-signature no-show-signature') of
     'show-signature':
@@ -265,13 +261,14 @@ function MergeStyleOf(
 ): TMergeStyle;
 begin
   Result := DefaultStyle;
-  if Args.Has('first-parent') and (DefaultStyle = TMergeStyle.None) then
+  if Args.Has('first-parent') then
     Result := TMergeStyle.FirstParent;
-  var Last := Args.LastOf('m c cc diff-merges no-diff-merges');
+  var Last := Args.LastOf('m c cc diff-merges no-diff-merges remerge-diff');
   var Name := '';
   case Last of
     'c': Result := TMergeStyle.Combined;
     'cc': Result := TMergeStyle.Dense;
+    'remerge-diff': Result := TMergeStyle.Remerge;
     'no-diff-merges': Result := TMergeStyle.None;
     'diff-merges': Name := Args.Get('diff-merges');
     'm': Name := 'on';
@@ -287,6 +284,7 @@ begin
     'separate', 'on', 'm': Result := TMergeStyle.Separate;
     'c', 'combined': Result := TMergeStyle.Combined;
     'cc', 'dense-combined': Result := TMergeStyle.Dense;
+    'r', 'remerge': Result := TMergeStyle.Remerge;
   else
     raise EPit.CreateFmt('invalid value for ''%s'': ''%s''', ['--diff-merges', Name]);
   end;
@@ -433,6 +431,61 @@ begin
   FShown := False;
 end;
 
+procedure TCommitWriter.ShowRemerge(const Commit: TCommit);
+begin
+  // Nothing of it is stored
+  FRepo.Objects.KeepInMemory;
+  var LabelOf: TFunc<TOid, string> :=
+      function(Id: TOid): string
+      begin
+        Result := FRepo.Objects.Abbreviate(Id) + ' (' + FRepo.Objects.ReadCommit(Id).Subject + ')';
+      end;
+  var Merging := Default(TMergeOptions);
+  Merging.Labels.Ours := LabelOf(Commit.Parents[0]);
+  Merging.Labels.Theirs := LabelOf(Commit.Parents[1]);
+  Merging.Labels.Base := 'merged common ancestors';
+  var Bases := MergeBases(FRepo.Objects, Commit.Parents[0], Commit.Parents[1]);
+  if Length(Bases) = 1 then
+    Merging.Labels.Base := FRepo.Objects.Abbreviate(Bases[0])
+  else if Length(Bases) = 0 then
+    Merging.Labels.Base := 'empty tree';
+  if FRepo.Config.Get('merge.conflictstyle').ToLower.EndsWith('diff3') then
+    Merging.Style := TConflictStyle.Diff3;
+  var Merged := MergeCommits(FRepo.Objects, Commit.Parents[0], Commit.Parents[1], Merging);
+  var Shown := Options;
+  Shown.Remarks := TDictionary<string, TArray<string>>.Create;
+  for var I := 0 to High(Merged.Messages) do
+  begin
+    var Lines: TArray<string> := [];
+    for var Line in Chomp(Merged.Messages[I]).Split([NewLine]) do
+      if Line.StartsWith('CONFLICT') then
+        Lines := Lines + ['remerge ' + Line];
+    if (Length(Lines) > 0) and
+        ((Spec = nil) or Spec.IsEmpty or Spec.Matches(Merged.MessagePaths[I])) then
+      Shown.Remarks.Add(Merged.MessagePaths[I], Lines);
+  end;
+  var Changes := Filter.Apply(
+    FilterChanges(DiffTrees(FRepo.Objects, Merged.Tree, Commit.Tree), Spec),
+    Merged.Tree
+  );
+  if Filter.IsSearch then
+    for var Path in Shown.Remarks.Keys.ToArray do
+    begin
+      // Only with the changes that were found
+      var IsFound := False;
+      for var Change in Changes do
+        IsFound := IsFound or (Change.Path = Path);
+      if not IsFound then
+        Shown.Remarks.Remove(Path);
+    end;
+  if (Length(Changes) = 0) and (Shown.Remarks.Count = 0) then
+    Exit;
+  FHasChanges := True;
+  if Options.HasAny then
+    ShowChanges(FRepo, Changes, Shown);
+  Shown.Remarks.Free;
+end;
+
 function TCommitWriter.DiffOf(
   const Commit: TCommit;
   const Parent: TOid;
@@ -447,6 +500,11 @@ begin
   Result := Capture(
     procedure
     begin
+      if Style = TMergeStyle.Remerge then
+      begin
+        ShowRemerge(Commit);
+        Exit;
+      end;
       if Style in [TMergeStyle.Combined, TMergeStyle.Dense] then
       begin
         var Merged := Options;
@@ -656,6 +714,14 @@ begin
     end;
     Exit;
   end;
+  if (Merges = TMergeStyle.Remerge) and (Length(Commit.Parents) > 2) then
+  begin
+    FHasChanges := False;
+    ShowOne(Commit, Context, []);
+    if Options.HasAny then
+      EmitLine('diff: warning: Skipping remerge-diff for octopus merges.');
+    Exit(True);
+  end;
   FHasChanges := False;
   var Style := Merges;
   if not IsMerge then
@@ -683,6 +749,18 @@ begin
       Exit('>');
   if Args.Has('cherry-mark') or Args.Has('cherry') then
     Exit('+');
+end;
+
+function SideOf(const Item: TRevItem; const Args: TArgs): Char;
+begin
+  if Item.IsBoundary then
+    Result := '-'
+  else if (Args.Has('cherry-mark') or Args.Has('cherry')) and Item.IsCopy then
+    Result := '='
+  else if Item.IsLeft then
+    Result := '<'
+  else
+    Result := '>';
 end;
 
 // The conditions of `--grep-reflog`
@@ -825,7 +903,8 @@ function RunLogWith(const Context: TContext; IsRaw: Boolean): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, LogFlags);
   var Repo := Context.Repo;
-  StartPager(Repo.Config, 'log');
+  if not Args.Has('output') then
+    StartPager(Repo.Config, 'log');
   var Input := TRevInput.Create(Repo, Args);
   if Input.IsEmpty then
   begin
@@ -843,11 +922,14 @@ begin
   Writer.Options := ParseShowOptions(Repo, Args);
   if IsRaw and not Writer.Options.HasAny then
     Writer.Options.Raw := True;
-  if (Args.Has('c') or Args.Has('cc')) and not Writer.Options.HasAny and
+  if (Args.Has('c') or Args.Has('cc') or Args.Has('remerge-diff')) and not Writer.Options.HasAny and
       not Args.Has('no-patch') then
     Writer.Options.Patch := True;
   SwapPrefixes(Writer.Options, Args);
   Writer.Merges := MergeStyleOf(Repo, Args, TMergeStyle.None);
+  // Each parent of a merge matters then
+  if Writer.Merges in [TMergeStyle.Separate, TMergeStyle.Remerge] then
+    Walk.FullHistory := True;
   Writer.ShowsRoot := Repo.Config.GetBool('log.showroot', True) or Args.Has('root');
   Writer.Filter := TChangeFilter.Create(Repo, Args, Writer.Options);
   Writer.Format := FormatFrom(Repo, Args, Writer.Options);
@@ -924,6 +1006,7 @@ begin
       end
       else
         Details.Mark := Mark;
+      Details.Side := SideOf(Item, Args);
       if Args.Has('parents') then
         Details.Links := Item.Parents;
       if Args.Has('children') then
@@ -950,15 +1033,15 @@ function RunShow(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, LogFlags);
   var Repo := Context.Repo;
-  StartPager(Repo.Config, 'show');
+  if not Args.Has('output') then
+    StartPager(Repo.Config, 'show');
   var Input := TRevInput.Create(Repo, Args);
   if Length(Input.Names) = 0 then
     Input.AddName('HEAD');
   var Names := Input.Names;
   var Spec := TPathSpec.Create(Repo, Input.Paths);
-  var HasRange := False;
-  for var Name in Names do
-    HasRange := HasRange or Name.Contains('..') or Name.StartsWith('^');
+  // Without a common commit even `A...B` only stands for these two
+  var HasRange := Length(Input.Hidden) > 0;
   var Options := ParseShowOptions(Repo, Args);
   if not Options.HasAny and not Args.Has('no-patch') then
     Options.Patch := True;
@@ -969,12 +1052,28 @@ begin
   Writer.Filter := TChangeFilter.Create(Repo, Args, Options);
   Writer.Format := FormatFrom(Repo, Args, Options);
   Writer.Spec := Spec;
+  Writer.SkipsEmpty := not Spec.IsEmpty and (Writer.Merges = TMergeStyle.Separate);
   Result := 0;
   var ShowCommit: TFunc<TRevItem, Boolean> :=
       function(Item: TRevItem): Boolean
       begin
+        Result := False;
+        if not HasRange and not Spec.IsEmpty and (Writer.Merges <> TMergeStyle.Separate) then
+        begin
+          // Only what changes the paths. A merge does when it has files of no parent.
+          var Parents := Item.Commit.Parents;
+          if (Length(Parents) = 0) or (Writer.Merges = TMergeStyle.FirstParent) then
+            Parents := [Item.Commit.FirstParent];
+          var Same := 0;
+          for var Parent in Parents do
+            if SameIn(Repo, TreeOf(Repo, Parent), Item.Commit.Tree, Spec) then
+              Inc(Same);
+          if (Same = Length(Parents)) or (Same > 0) and (Writer.Merges <> TMergeStyle.Remerge) then
+            Exit;
+        end;
         var Details := TCommitContext.None;
         Details.Mark := MarkOf(Item, Args);
+        Details.Side := SideOf(Item, Args);
         Details.Source := Item.Source;
         Details.ShowsSource := Args.Has('source');
         Result := Writer.Show(Item.Commit, Details);
@@ -987,7 +1086,23 @@ begin
   var IsFirst := True;
   // Commits are shown only once
   var Known: TArray<TOid> := [];
+  // `A...B` stands for the two commits
+  var Singles: TArray<string> := [];
+  var Lefts: TArray<string> := [];
   for var Name in Names do
+    if Name.Contains('...') then
+    begin
+      for var Tip in Input.Tips do
+        if Tip.Source = Name then
+        begin
+          Singles := Singles + [Tip.Id.ToHex];
+          if Tip.IsLeft then
+            Lefts := Lefts + [Tip.Id.ToHex];
+        end;
+    end
+    else
+      Singles := Singles + [Name];
+  for var Name in Singles do
   begin
     var Id := Resolve(Repo, Name);
     while True do
@@ -1032,6 +1147,7 @@ begin
             var Shown := TRevItem.Create;
             Shown.Commit := Repo.Objects.ReadCommit(Id);
             Shown.Source := Name;
+            Shown.IsLeft := TArray.Contains<string>(Lefts, Name);
             ShowCommit(Shown);
           end;
       else

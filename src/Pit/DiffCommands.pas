@@ -614,11 +614,13 @@ begin
         129
       );
     end;
-    StartPager(Repo.Config, 'diff');
+    if not Args.Has('output') then
+      StartPager(Repo.Config, 'diff');
     Exit(DiffNoIndex(Context, Args, Repo));
   end;
   var Repo := Context.Repo;
-  StartPager(Repo.Config, 'diff');
+  if not Args.Has('output') then
+    StartPager(Repo.Config, 'diff');
   var Options := ParseShowOptions(Repo, Args);
   Options.ExternalDiff := not Args.Has('no-ext-diff');
   Options.AllCombined := Args.LastOf('c cc') = 'c';

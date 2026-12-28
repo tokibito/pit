@@ -52,6 +52,8 @@ type
     // The paths in Tree that have conflicts, or that are only there because of one
     Conflicted: TArray<string>;
     Messages: TArray<string>;
+    // The path each of them is about
+    MessagePaths: TArray<string>;
     // A conflict that belongs to no path
     HasOther: Boolean;
     function IsClean: Boolean;
@@ -1410,6 +1412,7 @@ begin
   TArray.Sort<string>(Spoken);
   for var Path in Spoken do
     Result.Messages := Result.Messages + [FMessages[Path]];
+  Result.MessagePaths := Spoken;
 end;
 
 function MergeTrees(

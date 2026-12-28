@@ -191,7 +191,7 @@ begin
           begin
             var Item := Default(TLostLine);
             Item.Text := Diff.OldLines.LineBytes(I);
-            Item.Key := Diff.OldLines.Items[I];
+            Item.Key := Chomp(Diff.OldLines.LineText(I));
             Item.Parents := 1 shl P;
             Lost := Lost + [Item];
           end;
@@ -325,7 +325,8 @@ begin
         else
           AddPainted(Target, Options.Colors.Start(Slot) + Marks, Options.Colors.Stop, Text);
         if (Length(Text) = 0) or (Text[High(Text)] <> 10) then
-          Target.AddText(#10'\ No newline at end of file'#10);
+          // This format does not tell that the file has no line break at its end
+          Target.AddText(NewLine);
       end;
   var I := 0;
   while I < Starts.Count do

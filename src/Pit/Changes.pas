@@ -26,8 +26,11 @@ type
     OldPath: string;
     OldMode, NewMode: Integer;
     OldId, NewId: TOid;
-    // Percent of a rename
+    // Percent of a rename. A change (`M`) with a score is a file that was written anew
     Score: Integer;
+    // The contents were compared, so that NewId is the one of a file in the work tree
+    IsKnown: Boolean;
+    function IsRewrite: Boolean;
   end;
 
 const
@@ -88,6 +91,12 @@ function Similarity(const A, B: TBytes): Integer;
 
 // The bytes that were removed from the old and added to the new contents
 function DamageOf(const Old, New: TBytes): Int64;
+type
+  TExtent = record
+    Removed, Added: Int64;
+  end;
+// Both numbers
+function ExtentOf(const Old, New: TBytes): TExtent;
 
 const
   MaxSimilarity = 60000;
@@ -448,18 +457,30 @@ begin
   Result := CompareChunks(MakeChunks(A), MakeChunks(B));
 end;
 
+function TChange.IsRewrite: Boolean;
+begin
+  Result := (Status = 'M') and (Score > 0);
+end;
+
 function DamageOf(const Old, New: TBytes): Int64;
+begin
+  var Extent := ExtentOf(Old, New);
+  Result := Extent.Removed + Extent.Added;
+end;
+
+function ExtentOf(const Old, New: TBytes): TExtent;
 begin
   var A := MakeChunks(Old);
   var B := MakeChunks(New);
-  Result := Length(Old);
+  Result := Default(TExtent);
+  Result.Removed := Length(Old);
   for var Pair in B.Bytes do
   begin
     var Other: Integer;
     if not A.Bytes.TryGetValue(Pair.Key, Other) then
       Other := 0;
-    Dec(Result, Min(Pair.Value, Other));
-    Inc(Result, Max(Pair.Value - Other, 0));
+    Dec(Result.Removed, Min(Pair.Value, Other));
+    Inc(Result.Added, Max(Pair.Value - Other, 0));
   end;
 end;
 

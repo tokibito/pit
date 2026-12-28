@@ -202,6 +202,12 @@ begin
     'diff.new': Result := 'green';
     'diff.commit': Result := 'yellow';
     'diff.whitespace': Result := 'normal red';
+    'diff.oldmoved': Result := 'bold magenta';
+    'diff.oldmovedalternative': Result := 'bold blue';
+    'diff.newmoved': Result := 'bold cyan';
+    'diff.newmovedalternative': Result := 'bold yellow';
+    'diff.oldmoveddimmed', 'diff.newmoveddimmed': Result := 'dim';
+    'diff.oldmovedalternativedimmed', 'diff.newmovedalternativedimmed': Result := 'dim italic';
     'decorate.branch': Result := 'bold green';
     'decorate.remotebranch': Result := 'bold red';
     'decorate.tag': Result := 'bold yellow';

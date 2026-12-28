@@ -159,10 +159,7 @@ begin
         if Equal <= 0 then
           raise EPit.CreateFmt('invalid config format: %s', [Value]);
         var Variable := Value.Substring(Equal + 1);
-        var Known := False;
-        for var Item in GetEnvironmentVariables do
-          Known := Known or (Item.Name = Variable);
-        if not Known then
+        if not HasEnvVar(Variable) then
           raise EPit.CreateFmt(
             'missing environment variable ''%s'' for configuration ''%s''',
             [Variable, Value.Substring(0, Equal)]
@@ -274,6 +271,29 @@ begin
   end;
 end;
 
+// `--paginate` and `pager.NAME`, which also can be the name of an alias
+procedure UsePagerSetting(const Context: TContext; const Name: string);
+begin
+  // Those that make a repository do not look at the one that is here
+  if (Name = 'init') or (Name = 'clone') then
+    Exit;
+  var Config := SettingsOf(Context);
+  var Text: string;
+  var IsOn := True;
+  if ForcePager then
+    StartPager(Config, Name)
+  else if not Name.Contains('.') and Config.TryGet('pager.' + Name, Text) then
+  begin
+    // It depends on what these commands show
+    if (Name = 'branch') or (Name = 'tag') or (Name = 'config') then
+      Exit;
+    if ParseConfigBool(Text, IsOn) and not IsOn then
+      NoPager := True
+    else
+      StartPager(Config, Name);
+  end;
+end;
+
 // `!` starts a command line of the shell, which runs at the top of the work tree
 function RunShellAlias(
   const Context: TContext;
@@ -296,14 +316,7 @@ begin
   for var Name in ['GIT_DIR', 'GIT_WORK_TREE'] do
     if EnvVar(Name) <> '' then
       SetEnvironmentVariable(Name, AbsolutePath(Context.FullPath(EnvVar(Name))));
-  FlushOutput;
-  var Status := ShellCommand(Line, Arguments)
-      .Dir(Folder)
-      .Stdin(TStdio.Inherit)
-      .Stdout(TStdio.Inherit)
-      .Stderr(TStdio.Inherit)
-      .Status;
-  Result := Integer(Status.Code);
+  Result := RunShown(ShellCommand(Line, Arguments).Dir(Folder));
 end;
 
 function RunNamed(
@@ -316,6 +329,8 @@ begin
   var Rest := Copy(Arguments, 1, Length(Arguments));
   if Name = 'help' then
     Exit(ShowHelp(Context, Rest));
+  if CanPage then
+    UsePagerSetting(Context, Name);
   var Proc: TCommandProc;
   if FindCommand(Name, Proc) then
   begin

@@ -393,6 +393,25 @@ begin
       end;
 end;
 
+// What the index remembers about the file, for --debug
+procedure EmitState(const Entry: TIndexEntry);
+const
+  Second = 1000000000;
+begin
+  var Flags := Int64(Entry.Stage) shl 12;
+  if Entry.AssumeValid then
+    Flags := Flags or $8000;
+  if Entry.IntentToAdd then
+    Flags := Flags or $20004000;
+  EmitLine(Format('  ctime: %d:%d', [Entry.ChangedSeconds, Entry.ChangedNanos]));
+  EmitLine(Format('  mtime: %d:%d', [Entry.Modified div Second, Entry.Modified mod Second]));
+  EmitLine(Format('  dev: %d'#9'ino: %d', [Entry.Device, Entry.Inode]));
+  EmitLine(Format('  uid: %d'#9'gid: %d', [Entry.User, Entry.Group]));
+  EmitLine(
+    '  size: ' + Entry.Size.ToString + #9'flags: ' + IntToHex(Flags, 1).ToLower
+  );
+end;
+
 function RunLsFiles(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -400,7 +419,7 @@ begin
     's|stage c|cached o|others u|unmerged d|deleted m|modified i|ignored k|killed ' +
         'exclude-standard z t v directory no-empty-directory empty-directory error-unmatch ' +
         'full-name deduplicate eol abbrev=? exclude|x= exclude-from|X= exclude-per-directory= ' +
-        'with-tree= format= sparse'
+        'with-tree= format= sparse debug'
   );
   var Repo := Context.Repo;
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
@@ -630,6 +649,8 @@ begin
               end
             ) + Stop
           );
+          if Args.Has('debug') then
+            EmitState(Entry);
           Continue;
         end;
         var Line := Tag(Letter);
@@ -648,6 +669,8 @@ begin
           Line := Line + Eol(Entry.Path, InIndex);
         end;
         Emit(Line + Name(Entry.Path) + Stop);
+        if Args.Has('debug') then
+          EmitState(Entry);
       end;
     end;
   finally

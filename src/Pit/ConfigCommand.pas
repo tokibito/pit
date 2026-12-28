@@ -18,6 +18,7 @@ uses
   Pit.Input,
   Pit.Oid,
   Pit.Output,
+  Pit.Pager,
   Pit.Platform,
   Pit.Repo,
   Pit.Revisions,
@@ -719,6 +720,16 @@ begin
           129
         );
       end;
+  if CanPage and
+      TArray.Contains<string>(['list', 'get-all', 'get-regexp', 'get-urlmatch'], Action) then
+  begin
+    var Settings := TConfig.Create;
+    if FRepo <> nil then
+      Settings := FRepo.Config
+    else
+      Settings.LoadAll('');
+    StartPager(Settings, 'config');
+  end;
   case Action of
     'list':
     begin

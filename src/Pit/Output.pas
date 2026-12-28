@@ -6,6 +6,7 @@ interface
 
 uses
   Pit.Base,
+  Puy.Process,
   System.Classes,
   System.Generics.Collections,
   System.SysUtils;
@@ -19,6 +20,9 @@ function Capture(const Proc: TProc): TBytes;
 // Keeps what is written from now on for EndCapture, which returns it. They can be nested.
 procedure BeginCapture;
 function EndCapture: TBytes;
+// Runs a program whose output belongs to the one of pit, also when that is captured or goes to the
+// pager. Returns its exit code
+function RunShown(const Command: TCommand): Integer;
 // Everything goes to the stream from now on, such as the input of a pager; nil for the output again
 procedure RedirectOutput(const Target: TStream; WithErrors: Boolean);
 // To the error output, after what was written to the standard output
@@ -132,6 +136,17 @@ begin
   finally
     Result := EndCapture;
   end;
+end;
+
+function RunShown(const Command: TCommand): Integer;
+begin
+  FlushOutput;
+  Command.Stdin(TStdio.Inherit).Stderr(TStdio.Inherit);
+  if (Redirected = nil) and (Length(Outer) = 0) then
+    Exit(Integer(Command.Stdout(TStdio.Inherit).Status.Code));
+  var Output := Command.Output(False);
+  EmitBytes(Output.Stdout);
+  Result := Integer(Output.Status.Code);
 end;
 
 procedure RedirectOutput(const Target: TStream; WithErrors: Boolean);

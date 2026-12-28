@@ -8,7 +8,6 @@ uses
   Pit.Base,
   Pit.Objects,
   Pit.Repo,
-  Pit.RevArgs,
   System.Generics.Collections;
 
 type
@@ -56,8 +55,12 @@ uses
   Pit.MailMap,
   Pit.Oid,
   Pit.Output,
+  Pit.Pager,
   Pit.PathSpec,
+  Pit.RevArgs,
+  Pit.RevWalk,
   Pit.TrailerText,
+  Puy.Console,
   System.Math,
   System.SysUtils;
 
@@ -247,12 +250,8 @@ const
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'c|committer n|numbered s|summary e|email w=? group= format= pretty= all branches tags ' +
-        'merges no-merges first-parent max-count= # since= until='
+    RevFlags + ' date= committer|c n|numbered s|summary e|email w=? group= format= pretty= '
   );
-  for var Name in ['since', 'until'] do
-    if Args.Has(Name) then
-      raise EPit.CreateError('unknown option `' + Name + '''', 129);
   var Options := Default(TShortLogOptions);
   Options.Summary := Args.Has('summary');
   Options.ByNumber := Args.Has('numbered');
@@ -275,15 +274,18 @@ begin
       raise EPit.CreateError('wrap width is too small', 129);
   end;
   var Groups := Args.GetAll('group');
-  if Args.Has('committer') then
+  if Args.Has('c') then
     Groups := Groups + ['committer'];
   if Length(Groups) = 0 then
     Groups := ['author'];
 
   var Repo: TRepo := nil;
   var Log := TShortLog.Create;
-  if (Length(Args.All) = 0) and not Args.HasDashes and
-      not (Args.Has('all') or Args.Has('branches') or Args.Has('tags')) then
+  var HasRevisions := Args.HasDashes or Args.Has('stdin');
+  for var Item in Args.Items do
+    HasRevisions := HasRevisions or (Item.Name = '') or
+        TArray.Contains<string>(['all', 'branches', 'tags', 'remotes', 'glob'], Item.Name);
+  if not HasRevisions and not TConsole.IsTerminal(TStandardStream.Input) then
   begin
     // It also works without a repository
     var Map: TMailMap := nil;
@@ -299,27 +301,10 @@ begin
   end;
   Repo := Context.Repo;
   var Map := TMailMap.Create(Repo);
-  var Names: TArray<string>;
-  var Paths: TArray<string>;
-  SplitArguments(Repo, Args, Names, Paths);
-  for var Item in Repo.Refs.List do
-    if Args.Has('all') or Args.Has('branches') and Item.Name.StartsWith('refs/heads/') or
-        Args.Has('tags') and Item.Name.StartsWith('refs/tags/') then
-      Names := Names + [Item.Id.ToHex];
-  if Length(Names) = 0 then
-    Names := ['HEAD'];
-  var Revisions := RevisionsOf(Repo, Names);
-  var Walk := Default(TWalkOptions);
-  Walk.FirstParent := Args.Has('first-parent');
-  Walk.MaxCount := Args.GetInt('max-count', Args.GetInt('#', -1));
-  var Touches := TouchesPaths(Repo, TPathSpec.Create(Repo, Paths));
-  Walk.Filter :=
-      function(Commit: TCommit): Boolean
-      begin
-        Result := not (Args.Has('no-merges') and (Length(Commit.Parents) > 1)) and
-            not (Args.Has('merges') and (Length(Commit.Parents) < 2)) and
-            (not Assigned(Touches) or Touches(Commit));
-      end;
+  var Input := TRevInput.Create(Repo, Args);
+  if Input.IsEmpty then
+    Input.AddName('HEAD');
+  StartPager(Repo.Config, 'shortlog');
   var Format: TCommitFormat := nil;
   if Args.Has('format') or Args.Has('pretty') then
     Format := TCommitFormat.Create(
@@ -349,7 +334,17 @@ begin
           Result := Name + ' <' + Email + '>';
       end;
   // The oldest commits first
-  var Commits := WalkCommits(Repo.Objects, Revisions.Shown, Revisions.Hidden, Walk);
+  var Found := TVec<TCommit>.Create;
+  WalkRevisions(
+    Repo,
+    ParseRevOptions(Repo, Args, Input, TPathSpec.Create(Repo, Input.Paths)),
+    function(Item: TRevItem): Boolean
+    begin
+      Found.Add(Item.Commit);
+      Result := True;
+    end
+  );
+  var Commits := Found.ToArray;
   for var I := High(Commits) downto 0 do
   begin
     var Commit := Commits[I];

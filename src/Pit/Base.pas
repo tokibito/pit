@@ -111,6 +111,7 @@ implementation
 
 uses
   Puy.Bytes,
+  Puy.OS,
   System.Generics.Collections;
 
 { EPit }
@@ -438,7 +439,9 @@ end;
 
 function HasEnvVar(const Name: string): Boolean;
 begin
-  Result := GetEnvironmentVariable(Name) <> '';
+  Result := False;
+  for var Item in GetEnvironmentVariables do
+    Result := Result or (Item.Name = Name);
 end;
 
 function QuotePath(const Path: string; AlsoSpaces: Boolean): string;

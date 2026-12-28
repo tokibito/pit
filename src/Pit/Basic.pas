@@ -284,6 +284,9 @@ begin
         var Staged := not Head.TryGetValue(Path, Old) or (Old.Id <> Entry.Id) or
             (Old.Mode <> Entry.Mode);
         var Changed := State <> TWorkState.Same;
+        // Nothing is lost of a file that is only announced (`add -N`)
+        if Args.Has('cached') and Entry.IntentToAdd then
+          Continue;
         if Staged and Changed then
           Both := Both + #10'    ' + Path
         else if not Args.Has('cached') then
@@ -331,12 +334,27 @@ begin
         // One line for each version of an unmerged file
         for var I := 1 to Versions[Path] do
           EmitLine('rm ''' + Path + '''');
-      if Args.Has('dry-run') then
-        Continue;
-      Index.Remove(Path);
-      if not Args.Has('cached') then
-        Tree.Remove(Path);
     end;
+    var HasRemoved := False;
+    if not Args.Has('dry-run') then
+      for var Path in Paths.ToArray do
+      begin
+        var Entry: TIndexEntry;
+        var IsModule := Index.TryGet(Path, Entry) and (Entry.Mode = ModeSubmodule);
+        Index.Remove(Path);
+        if Args.Has('cached') then
+          Continue;
+        // A directory in the place of a file stays, and nothing changes when it is the first one
+        if not IsModule and IsDirectory(Repo.FullPath(Path)) and
+            (StateOf(Repo.FullPath(Path)).Kind = TFileKind.fkDirectory) then
+        begin
+          if not HasRemoved then
+            raise EPit.CreateFmt('git rm: ''%s'': Is a directory', [Path]);
+          Continue;
+        end;
+        Tree.Remove(Path);
+        HasRemoved := True;
+      end;
   finally
     Versions.Free;
   end;
