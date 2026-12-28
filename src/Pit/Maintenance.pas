@@ -15,6 +15,7 @@ uses
   Pit.Config,
   Pit.Files,
   Pit.History,
+  Pit.Hooks,
   Pit.Index,
   Pit.Objects,
   Pit.Oid,
@@ -310,6 +311,8 @@ begin
     if (Limit <= 0) or
         (Length(Repo.Objects.LooseIds) < Limit) and
         (Length(Repo.Objects.Packs) < 50) then
+      Exit;
+    if not RunPreAutoGc(Repo) then
       Exit;
   end;
   ExpireLogs(Repo);
