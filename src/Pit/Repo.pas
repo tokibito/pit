@@ -8,6 +8,7 @@ uses
   Pit.Base,
   Pit.Config,
   Pit.Files,
+  Pit.Index,
   Pit.Objects,
   Pit.Oid,
   Pit.Refs,
@@ -23,6 +24,8 @@ type
     FObjects: TObjectStore;
     FRefs: TRefStore;
     FBare: Boolean;
+    FIndexSettings: TIndexSettings;
+    function IndexSettings: TIndexSettings;
   public
     // Prefix is the current directory from the top of the work tree, with `/` at its end
     constructor Create(const AGitDir, AWorkTree, APrefix: string; const Overrides: TArray<string>);
@@ -125,8 +128,30 @@ begin
   );
 end;
 
+function TRepo.IndexSettings: TIndexSettings;
+begin
+  if FIndexSettings = nil then
+  begin
+    FIndexSettings := TIndexSettings.Create;
+    FIndexSettings.Objects := FObjects;
+    var IsLarge := FConfig.GetBool('feature.manyfiles', False);
+    FIndexSettings.SkipHash := FConfig.GetBool('index.skiphash', IsLarge);
+    if IsLarge then
+      FIndexSettings.Version := 4;
+    if FConfig.Get('index.version') <> '' then
+      FIndexSettings.Version := FConfig.GetInt('index.version', 2);
+    if EnvVar('GIT_INDEX_VERSION') <> '' then
+      FIndexSettings.Version := StrToIntDef(EnvVar('GIT_INDEX_VERSION'), 2);
+    FIndexSettings.FindsSkipped := FConfig.GetBool('core.sparsecheckout', False) and
+        not FConfig.GetBool('sparse.expectfilesoutsideofpatterns', False);
+  end;
+  Result := FIndexSettings;
+end;
+
 function TRepo.IndexPath: string;
 begin
+  // Whoever asks opens the index next
+  NextIndexSettings := IndexSettings;
   Result := EnvVar('GIT_INDEX_FILE');
   if Result = '' then
     Result := FGitDir + '/index';

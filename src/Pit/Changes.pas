@@ -345,9 +345,70 @@ function DiffTreeIndex(const Objects: TObjectStore; const Tree: TOid; const Inde
   TChange
 >;
 begin
+  // Only what is not known to be the same: directories whose cached tree is the one of Tree are
+  // left out on both sides
+  var Items := Index.Entries;
+  var At := 0;
+  var Old := TVec<TFileEntry>.Create;
+  var New := TVec<TFileEntry>.Create;
+  var AddNew: TProc :=
+      procedure
+      begin
+        var Item := Items[At];
+        Inc(At);
+        if (Item.Stage > 0) or Item.IntentToAdd then
+          Exit;
+        var Entry := Default(TFileEntry);
+        Entry.Path := Item.Path;
+        Entry.Mode := Item.Mode;
+        Entry.Id := Item.Id;
+        New.Add(Entry);
+      end;
+  var Compare: TProc<TCachedTree, TOid, string> := nil;
+  Compare :=
+      procedure(Node: TCachedTree; Id: TOid; Prefix: string)
+      begin
+        if (Node <> nil) and (Node.Count >= 0) and (Node.Id = Id) then
+        begin
+          Inc(At, Node.Count);
+          Exit;
+        end;
+        for var Entry in Objects.ReadTree(Id) do
+        begin
+          var Path := Prefix + Entry.Name;
+          if Entry.IsTree then
+            Path := Path + '/';
+          while (At < Length(Items)) and (Items[At].Path < Path) do
+            AddNew();
+          if Entry.IsTree then
+          begin
+            var Child: TCachedTree := nil;
+            if Node <> nil then
+              Child := Node.Find(Entry.Name);
+            Compare(Child, Entry.Id, Path);
+            Continue;
+          end;
+          if (At < Length(Items)) and (Items[At].Path = Path) and (Items[At].Stage = 0) and
+              (Items[At].Id = Entry.Id) and (Items[At].Mode = Entry.Mode) and
+              not Items[At].IntentToAdd then
+          begin
+            Inc(At);
+            Continue;
+          end;
+          var Item := Default(TFileEntry);
+          Item.Path := Path;
+          Item.Mode := Entry.Mode;
+          Item.Id := Entry.Id;
+          Old.Add(Item);
+        end;
+      end;
+  Compare(Index.Trees, Tree, '');
+  Compare := nil;
+  while At < Length(Items) do
+    AddNew();
   // Unmerged paths are not in the result: the caller shows them in its own way
   var Changes := TVec<TChange>.Create;
-  for var Change in DiffFiles(FlattenTree(Objects, Tree), IndexFiles(Index)) do
+  for var Change in DiffFiles(Old.ToArray, New.ToArray) do
     if not Index.IsUnmerged(Change.Path) then
       Changes.Add(Change);
   Result := Changes.ToArray;

@@ -216,12 +216,11 @@ end;
 
 function RunWriteTree(const Context: TContext): Integer;
 begin
-  EmitLine(
-    WriteTreeOf(
-      TIndex.Create(Context.Repo.IndexPath, Context.Repo.WorkTree),
-      Context.Repo.Objects
-    ).ToHex
-  );
+  var Index := TIndex.Create(Context.Repo.IndexPath, Context.Repo.WorkTree);
+  EmitLine(WriteTreeOf(Index, Context.Repo.Objects).ToHex);
+  // Keeps the names of the trees
+  if Index.HasNewTrees then
+    Index.SaveRefreshed;
   Result := 0;
 end;
 
@@ -346,7 +345,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     's|stage c|cached o|others u|unmerged d|deleted m|modified i|ignored exclude-standard z ' +
-        'error-unmatch full-name'
+        'error-unmatch full-name t v resolve-undo'
   );
   var Repo := Context.Repo;
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
@@ -385,12 +384,33 @@ begin
     TArray.Sort<string>(Found);
     for var Path in Found do
       if InScope(Path) then
+      begin
+        if Args.Has('t') or Args.Has('v') then
+          Emit('? ');
         Emit(Name(Path) + Stop);
+      end;
   end;
+  // H for cached, S for one that is not in the work tree, M for unmerged, and with -v in lowercase
+  // when changes are not looked for. A changed file has C, and a deleted one R.
+  var Tag: TFunc<TIndexEntry, string, string> :=
+      function(Entry: TIndexEntry; Letter: string): string
+      begin
+        if not (Args.Has('t') or Args.Has('v')) then
+          Exit('');
+        Result := Letter;
+        if (Letter = 'H') and Entry.SkipWorktree then
+          Result := 'S';
+        if (Entry.Stage > 0) and (Letter = 'H') then
+          Result := 'M';
+        if Args.Has('v') and Entry.AssumeValid then
+          Result := Result.ToLower;
+        Result := Result + ' ';
+      end;
   // An entry is listed once for each reason
   var ShowsStage := Args.Has('stage') or Args.Has('unmerged');
   var ShowsAll := Args.Has('cached') or ShowsStage or
-      not (Args.Has('others') or Args.Has('deleted') or Args.Has('modified'));
+      not (Args.Has('others') or Args.Has('deleted') or Args.Has('modified') or
+          Args.Has('resolve-undo'));
   var Changed := TDictionary<string, string>.Create;
   var Tree: TWorkTree := nil;
   try
@@ -419,17 +439,22 @@ begin
             (HashObject(TObjectKind.Blob, Tree.ReadContents(Entry.Path, State)) <> Entry.Id) then
           Status := 'M';
       end;
-      var Times := 0;
+      var Letters := '';
       if ShowsAll then
-        Inc(Times);
+        Letters := 'H';
       // Where a directory has taken the place the file is not deleted but modified
       if Args.Has('deleted') and (Status = 'D') and
           not IsDirectory(Repo.FullPath(Entry.Path)) then
-        Inc(Times);
+        Letters := Letters + 'R'
+      else if Args.Has('deleted') and Entry.AssumeValid and not Entry.SkipWorktree and
+          not StateOf(Repo.FullPath(Entry.Path)).Exists then
+        // Also when changes are not looked for
+        Letters := Letters + 'R';
       if Args.Has('modified') and (Status <> '') then
-        Inc(Times);
-      for var I := 1 to Times do
+        Letters := Letters + 'C';
+      for var Letter in Letters do
       begin
+        Emit(Tag(Entry, Letter));
         if ShowsStage then
           Emit(
             IntToOctal(Entry.Mode) + ' ' + Entry.Id.ToHex + ' ' + Entry.Stage.ToString + #9
@@ -440,6 +465,15 @@ begin
   finally
     Changed.Free;
   end;
+  if Args.Has('resolve-undo') then
+    for var Undo in Index.UndoEntries do
+      if InScope(Undo.Path) then
+        for var I := 0 to 2 do
+          if Undo.Modes[I] <> 0 then
+            Emit(
+              IntToOctal(Undo.Modes[I]) + ' ' + Undo.Ids[I].ToHex + ' ' + (I + 1).ToString + #9 +
+                  Name(Undo.Path) + Stop
+            );
   if Args.Has('error-unmatch') then
     Spec.CheckAllMatched;
   Result := 0;
@@ -447,7 +481,12 @@ end;
 
 function RunUpdateIndex(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'add remove cacheinfo refresh force-remove q');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'add remove cacheinfo refresh force-remove q really-refresh index-version= ' +
+        'show-index-version skip-worktree no-skip-worktree assume-unchanged no-assume-unchanged ' +
+        'unresolve clear-resolve-undo'
+  );
   var Repo := Context.Repo;
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Names := Args.All;
@@ -474,12 +513,41 @@ begin
     Index.Save;
     Exit(0);
   end;
+  if Args.Has('index-version') then
+  begin
+    var Version := Args.GetInt('index-version', 0);
+    if (Version < 2) or (Version > 4) then
+      raise EPit.CreateFmt('index-version %d not in range: 2..4', [Version]);
+    Index.Version := Version;
+  end;
+  if Args.Has('show-index-version') then
+    EmitLine(Index.Version.ToString);
+  if Args.Has('clear-resolve-undo') then
+    Index.ClearUndo;
   Repo.NeedWorkTree;
   var Tree := TWorkTree.Create(Repo);
   Result := 0;
   for var Name in Names do
   begin
     var Path := RepoPath(Repo, Name);
+    if Args.Has('unresolve') then
+    begin
+      Index.Unresolve(Path);
+      Continue;
+    end;
+    if Args.Has('skip-worktree') or Args.Has('no-skip-worktree') or
+        Args.Has('assume-unchanged') or Args.Has('no-assume-unchanged') then
+    begin
+      var Entry: TIndexEntry;
+      if not Index.TryGet(Path, Entry) then
+        raise EPit.Create('Unable to mark file ' + Path);
+      if Args.Has('skip-worktree') or Args.Has('no-skip-worktree') then
+        Entry.SkipWorktree := Args.Has('skip-worktree');
+      if Args.Has('assume-unchanged') or Args.Has('no-assume-unchanged') then
+        Entry.AssumeValid := Args.Has('assume-unchanged');
+      Index.Put(Entry);
+      Continue;
+    end;
     if Args.Has('force-remove') then
     begin
       Index.Remove(Path);
@@ -497,7 +565,15 @@ begin
       raise EPit.CreateError(Path + ': cannot add to the index - missing --add option?', 128);
     Index.Put(Tree.StoreFile(Path));
   end;
-  if Args.Has('refresh') then
+  if Args.Has('really-refresh') then
+    for var Entry in Index.Entries do
+      if Entry.AssumeValid then
+      begin
+        var Looked := Entry;
+        Looked.AssumeValid := False;
+        Index.Put(Looked);
+      end;
+  if Args.Has('refresh') or Args.Has('really-refresh') then
     for var Change in Tree.Changes(Index, nil, False) do
     begin
       EmitLine(Change.Path + ': needs update');

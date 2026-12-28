@@ -161,6 +161,12 @@ begin
   NewMode := 0;
   NewId := TOid.Zero;
   Refreshed := False;
+  if Entry.SkipWorktree or Entry.AssumeValid then
+  begin
+    NewMode := Entry.Mode;
+    NewId := Entry.Id;
+    Exit(TWorkState.Same);
+  end;
   var State := StateOf(FRepo.FullPath(Entry.Path));
   if Entry.Mode = ModeSubmodule then
   begin

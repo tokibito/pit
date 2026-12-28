@@ -238,6 +238,8 @@ begin
     FTree.ClearWay(Change.Path);
     FIndex.Put(FTree.WriteEntry(Change.Path, Change.NewMode, Change.NewId));
   end;
+  FIndex.MatchTrees(FRepo.Objects, NewTree);
+  FIndex.ClearUndo;
 end;
 
 procedure TCheckout.Force(const NewTree: TOid);
@@ -274,10 +276,14 @@ begin
     FTree.ClearWay(Item.Path);
     FIndex.Put(FTree.WriteEntry(Item.Path, Item.Mode, Item.Id));
   end;
+  FIndex.MatchTrees(FRepo.Objects, NewTree);
+  FIndex.ClearUndo;
 end;
 
 procedure TCheckout.ResetIndex(const NewTree: TOid);
 begin
+  for var Path in FIndex.UnmergedPaths do
+    FIndex.Remove(Path);
   var Files := FlattenTree(FRepo.Objects, NewTree);
   var Entries := TVec<TIndexEntry>.Create;
   for var Item in Files do
@@ -289,9 +295,14 @@ begin
     Entry.IntentToAdd := False;
     Entries.Add(Entry);
   end;
+  // Conflicts can still be brought back
+  var Undo := FIndex.UndoEntries;
   FIndex.Clear;
+  for var Item in Undo do
+    FIndex.AddUndo(Item);
   for var Entry in Entries.ToArray do
     FIndex.Put(Entry);
+  FIndex.MatchTrees(FRepo.Objects, NewTree);
 end;
 
 end.
