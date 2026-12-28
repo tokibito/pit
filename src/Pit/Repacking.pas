@@ -214,9 +214,7 @@ begin
     if Before < High(Int64) then
       for var Id in RecentOthers(Repo, Times, Known, Before) do
         Known.Add(Id);
-    var Ids := Repo.Objects.LooseIds;
-    SortOids(Ids);
-    for var Id in Ids do
+    for var Id in Repo.Objects.LooseIds do
     begin
       if Known.Contains(Id) then
         Continue;

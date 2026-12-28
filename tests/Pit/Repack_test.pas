@@ -18,6 +18,13 @@ begin
   Result := Outcome.Output;
 end;
 
+function SortedLines(const Text: string): string;
+begin
+  var Lines := Text.Split([#10]);
+  TArray.Sort<string>(Lines);
+  Result := string.Join(#10, Lines);
+end;
+
 // What there is: the loose objects, the packs with their sizes in objects, and other files
 function Inventory(const Box: TSandbox; const Side: string): string;
 begin
@@ -188,7 +195,11 @@ begin
   Age('g');
   Age('p');
   Orphan(Pair, 'gone2');
-  RunBoth(Pair, 'prune -n --expire=1.week.ago');
+  // git lists them in the order in which the file system has the files
+  Assert(
+    SortedLines(Pair.Sandbox.Git('g', ['prune', '-n', '--expire=1.week.ago']).Output) =
+        SortedLines(Pair.Sandbox.Pit('p', ['prune', '-n', '--expire=1.week.ago']).Output)
+  );
   RunBoth(Pair, 'gc');
   RunBoth(Pair, 'count-objects');
 end;
@@ -233,6 +244,9 @@ begin
     Succeeds(Box.Git('r', ['add', '.']));
     Succeeds(Box.Git('r', ['commit', '-q', '-m', 'c' + I.ToString]));
     Succeeds(Box.Git('r', ['repack', '-d', '-q']));
+    // The newest pack wins, by the second
+    if I in [2, 3] then
+      Sleep(1100);
     if I = 3 then
       // Objects that are in two packs
       Succeeds(Box.Git('r', ['repack', '-a', '-q']));

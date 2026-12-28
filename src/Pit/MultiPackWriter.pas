@@ -9,8 +9,8 @@ uses
   Pit.Repo,
   System.SysUtils;
 
-// Makes the index of all packs, or of those with the names (without extension). Preferred wins when several packs have an object, then the oldest one. Returns False when
-// there are no packs.
+// Makes the index of all packs, or of those with the names (without extension). Preferred wins when
+// several packs have an object, then the newest one. Returns False when there are no packs.
 function WriteMultiPack(const Repo: TRepo): Boolean; overload;
 function WriteMultiPack(
   const Repo: TRepo;
@@ -80,13 +80,15 @@ begin
     var Times: TArray<Int64> := [];
     for var I := 0 to High(Packs) do
     begin
-      var Time := StateOf(Packs[I].Path + '.pack').Modified;
+      // git compares seconds. Among equal ones it takes the first of the directory, which can be
+      // any; here it is the first by the name.
+      var Time := StateOf(Packs[I].Path + '.pack').Modified div 1000000000;
       if (Preferred <> '') and (NameOf(Packs[I].Path) = Preferred) then
-        Time := Low(Int64);
+        Time := High(Int64);
       Times := Times + [Time];
       Order := Order + [I];
       var At := High(Order);
-      while (At > 0) and (Times[Order[At - 1]] > Time) do
+      while (At > 0) and (Times[Order[At - 1]] < Time) do
       begin
         Exchange(Order, At - 1, At);
         Dec(At);
@@ -340,7 +342,7 @@ begin
   for var I := 0 to High(Uses_) do
   begin
     var Path := Repo.Objects.Directory + '/pack/' + Multi.PackNames[I];
-    Times := Times + [StateOf(Path + '.pack').Modified];
+    Times := Times + [StateOf(Path + '.pack').Modified div 1000000000];
     if (FindPack(Repo, Multi.PackNames[I]) = nil) or IsFile(Path + '.keep') or
         IsFile(Path + '.mtimes') then
       Continue;
