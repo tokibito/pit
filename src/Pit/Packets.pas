@@ -34,8 +34,9 @@ type
     // A pack, up to its end or the one of the source. The sender may leave the connection open and
     // wait for an answer.
     function ReadPack: TBytes;
-    // Joins what the first channel carries. Shows messages, and raises the errors of the third
-    function ReadSideBand(Quiet: Boolean): TBytes;
+    // Joins what the first channel carries. Shows messages, and raises the errors of the third.
+    // With ShowSize it also tells how much has come
+    function ReadSideBand(ShowSize: Boolean = False): TBytes;
   end;
 
   // Writes packets to a stream in larger pieces
@@ -70,6 +71,7 @@ uses
   Pit.Oid,
   Pit.Output,
   Puy.Console,
+  System.Diagnostics,
   System.Math;
 
 const
@@ -238,9 +240,50 @@ begin
   Pending := '';
 end;
 
-function TPacketReader.ReadSideBand(Quiet: Boolean): TBytes;
+type
+  // `Receiving objects: 1.50 MiB | 3.00 MiB/s`, on a line that is written again and again
+  TSizeMeter = record
+    Watch: TStopwatch;
+    Last: Int64;
+    class function Create: TSizeMeter; static;
+    procedure Show(const Size: Int64; IsLast: Boolean);
+  end;
+
+class function TSizeMeter.Create: TSizeMeter;
+begin
+  Result := Default(TSizeMeter);
+  Result.Watch := TStopwatch.StartNew;
+end;
+
+procedure TSizeMeter.Show(const Size: Int64; IsLast: Boolean);
+const
+  // Milliseconds between two lines, and before the first one
+  Pause = 500;
+  MiB = 1024 * 1024;
+begin
+  var Now := Watch.ElapsedMilliseconds;
+  if not IsLast and (Now - Last < Pause) or IsLast and (Last = 0) then
+    Exit;
+  Last := Now;
+  FlushOutput;
+  Write(
+    ErrOutput,
+    'Receiving objects: ',
+    Size / MiB:0:2,
+    ' MiB | ',
+    Size / MiB / Now * 1000:0:2,
+    ' MiB/s'
+  );
+  if IsLast then
+    WriteLn(ErrOutput, ', done.')
+  else
+    Write(ErrOutput, '   '#13);
+end;
+
+function TPacketReader.ReadSideBand(ShowSize: Boolean): TBytes;
 begin
   var Target := TByteBuilder.Create;
+  var Meter := TSizeMeter.Create;
   var Messages := Default(TRemoteMessages);
   while True do
   begin
@@ -250,10 +293,13 @@ begin
     if Length(Payload) = 0 then
       Continue;
     case Payload[0] of
-      1: Target.Add(Payload, 1, Length(Payload) - 1);
-      2:
-        if not Quiet then
-          Messages.Add(TextOf(Payload, 1, Length(Payload) - 1));
+      1:
+      begin
+        Target.Add(Payload, 1, Length(Payload) - 1);
+        if ShowSize then
+          Meter.Show(Target.Size, False);
+      end;
+      2: Messages.Add(TextOf(Payload, 1, Length(Payload) - 1));
       3:
       begin
         Messages.Finish;
@@ -264,6 +310,8 @@ begin
     end;
   end;
   Messages.Finish;
+  if ShowSize then
+    Meter.Show(Target.Size, True);
   Result := Target.ToBytes;
 end;
 

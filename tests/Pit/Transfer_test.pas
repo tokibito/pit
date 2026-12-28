@@ -673,6 +673,41 @@ begin
 end;
 
 [Test]
+procedure ServesOldVersions;
+begin
+  // git stores old versions as differences to newer ones, which this clone does not want. With
+  // these names and sizes a new difference to one of them would go round in a circle.
+  var Twin := TTwin.Create;
+  Twin.Run('git init -q src');
+  var Names: TArray<string> := ['f30', 'f29', 'f17', 'f18', 'f0', 'f5'];
+  for var I := 1 to Length(Names) do
+  begin
+    var Text := '';
+    for var K := 1 to 200 do
+    begin
+      Text := Text + 'line ' + (K * K * 7919 mod 100003).ToString + #10;
+      if K mod 30 = I * 3 then
+        Text := Text + 'v' + I.ToString + #10;
+      if K > 200 - I * 2 mod 11 then
+        Text := Text + 'x' + K.ToString + #10;
+    end;
+    if I > 1 then
+      Twin.Run('git -C src rm -q ' + Names[I - 2]);
+    for var Side in ['g', 'p'] do
+      Twin.Box.WriteFile(Side + '/src/' + Names[I - 1], Text);
+    Twin.Run('git -C src add .'#10'git -C src commit -q -m ' + I.ToString);
+  end;
+  Twin.Run(
+    '''
+    git -C src branch old main~2
+    git -C src repack -a -d -f -q
+    x clone -q --bare --single-branch -b old file://$ROOT/src c
+    state c
+    '''
+  );
+end;
+
+[Test]
 procedure KeepsBundles;
 begin
   Play(

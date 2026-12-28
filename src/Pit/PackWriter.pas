@@ -545,6 +545,12 @@ begin
           Break;
         if (Base.Depth >= FSettings.Depth) or (Limit < 8) or (Base.Size < Plan.Size div 32) then
           Continue;
+        // An old delta that was taken over may need this object itself
+        var Below := Base.Base;
+        while (Below <> nil) and (Below <> Plan) do
+          Below := Below.Base;
+        if Below = Plan then
+          Continue;
         if Contents[At] = nil then
           Contents[At] := FObjects.Read(Base.Id).Data;
         var Delta := MakeDelta(Contents[At], Data, Limit);
@@ -712,6 +718,13 @@ function WritePack(
   const Settings: TPackSettings
 ): TPackResult;
 begin
+  if Objects.Promisor <> nil then
+  begin
+    var Ids: TArray<TOid> := [];
+    for var Item in Items do
+      Ids := Ids + [Item.Id];
+    Objects.Prefetch(Ids);
+  end;
   Result := TPackBuilder.Create(Objects, Settings).Run(Items);
 end;
 

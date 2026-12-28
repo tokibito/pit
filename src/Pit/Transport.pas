@@ -439,7 +439,7 @@ begin
           while Reader.NextLine(Line) do
             if not ReadShallow(Line, Request) then
               raise EPit.CreateFmt('unexpected line in shallow-info: ''%s''', [Line]);
-        'packfile': Exit(Reader.ReadSideBand(Options.Quiet));
+        'packfile': Exit(Reader.ReadSideBand(Options.ShowProgress));
       else
         // One that this version does not know
         while Reader.NextLine(Line) do
@@ -547,7 +547,7 @@ begin
       Inc(InVain, Length(Fresh));
   end;
   if HasCapability('side-band-64k') then
-    Result := Reader.ReadSideBand(Options.Quiet)
+    Result := Reader.ReadSideBand(Options.ShowProgress)
   else
     Result := Reader.ReadRest;
 end;
@@ -621,7 +621,7 @@ begin
     Body.Raw(Request.Pack);
   var Reader := Exchange(ReceivePack, Body.ToBytes);
   if HasCapability('side-band-64k') then
-    Reader := TPacketReader.CreateFromBytes(Reader.ReadSideBand(False));
+    Reader := TPacketReader.CreateFromBytes(Reader.ReadSideBand);
   var Line: string;
   if not Reader.NextLine(Line) or not Line.StartsWith('unpack ') then
     raise EPit.Create('the remote end hung up unexpectedly');
