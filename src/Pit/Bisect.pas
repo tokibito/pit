@@ -386,7 +386,15 @@ begin
     else
       Mark(FGood, Ids[J], False);
   AddLog('git bisect start' + QuoteAll(Arguments));
-  Result := AutoNext;
+  try
+    Result := AutoNext;
+  except
+    on E: EPit do
+    begin
+      Note(E.Prefix + E.Message);
+      Result := 1;
+    end;
+  end;
   if (Result <> 0) and (Result <> CodeOnlySkipped) and (Result <> CodeBadBase) then
     // It could not even begin
     Clean;
@@ -837,7 +845,7 @@ begin
     Note('warning: bisecting only with a ' + FBad + ' commit');
   if TArray.Contains<TOid>(Goods, Bad) then
   begin
-    Note(Bad.ToHex + ' was both ' + FGood + ' and ' + FBad);
+    EmitLine(Bad.ToHex + ' was both ' + FGood + ' and ' + FBad);
     Exit(1);
   end;
   if not CheckBases(Bad, Goods, Result) then

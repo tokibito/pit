@@ -530,7 +530,7 @@ begin
   RememberConflicts(Repo, Settings.AutoUpdate);
   EmitLine('Automatic merge failed; fix conflicts and then commit the result.');
   if IsFile(Repo.GitPath(MergeAutoStash)) then
-    Note('When finished, apply stashed changes with `git stash pop`');
+    EmitLine('When finished, apply stashed changes with `git stash pop`');
   Result := 1;
 end;
 
@@ -540,12 +540,12 @@ function ConcludeMerge(
   const Settings: TMergeSettings;
   const Tree: TOid;
   const Parents: TArray<TOid>;
+  HasConflicts: Boolean;
   const Conflicted: TArray<string>
 ): Integer;
 begin
   var Head := Repo.HeadCommit;
   var OldTree := Repo.HeadTree;
-  var HasConflicts := Length(Conflicted) > 0;
   if Settings.Squash then
   begin
     if not HasConflicts and (Settings.Strategy <> 'ort') and not Settings.Quiet then
@@ -690,10 +690,9 @@ begin
   Options.Style := StyleOf(Repo);
   Options.Favor := Settings.Favor;
   var Merged := MergeCommits(Repo.Objects, Head, Id, Options);
-  var Conflicted: TArray<string> := [];
+  var HasConflicts := False;
   try
-    if ApplyMerge(Repo, Merged) then
-      Conflicted := Merged.Conflicted;
+    HasConflicts := ApplyMerge(Repo, Merged);
   except
     on E: EPit do
     begin
@@ -702,7 +701,14 @@ begin
       Exit(2);
     end;
   end;
-  Result := ConcludeMerge(Repo, Settings, Merged.Tree, [Head, Id], Conflicted);
+  Result := ConcludeMerge(
+    Repo,
+    Settings,
+    Merged.Tree,
+    [Head, Id],
+    HasConflicts,
+    Merged.Conflicted
+  );
 end;
 
 // The strategy octopus for one commit that changes other files than we do. Returns False and
@@ -733,7 +739,7 @@ begin
   Result := True;
   if Settings.Squash or Settings.NoCommit then
   begin
-    ConcludeMerge(Repo, Settings, Merged.Tree, [], []);
+    ConcludeMerge(Repo, Settings, Merged.Tree, [], False, []);
     Exit;
   end;
   var Data := BuildCommit(
@@ -781,7 +787,7 @@ begin
       TIndex.Create(Repo.IndexPath, Repo.WorkTree)
     ) do
       Names := Names + NewLine + '    ' + Change.Path;
-    Note(
+    EmitLine(
       'Error: Your local changes to the following files would be overwritten by merge' + Names
     );
     Note('Merge with strategy ' + Settings.Strategy + ' failed.');
@@ -799,7 +805,7 @@ begin
     Exit(2);
   end;
   if Settings.Strategy = 'ours' then
-    Exit(ConcludeMerge(Repo, Settings, Repo.HeadTree, [Head] + Settings.Ids, []));
+    Exit(ConcludeMerge(Repo, Settings, Repo.HeadTree, [Head] + Settings.Ids, False, []));
   var Octopus := MergeOctopus(Repo, Head, Settings.Ids, Settings.Names);
   if not Octopus.IsDone then
   begin
@@ -814,6 +820,7 @@ begin
     Settings,
     Octopus.Tree,
     Parents + Settings.Ids,
+    Length(Octopus.Conflicted) > 0,
     Octopus.Conflicted
   );
 end;
@@ -1014,7 +1021,6 @@ begin
     Ids := Ids + [Id];
   end;
   var Settings := Default(TMergeSettings);
-  Settings.Action := 'merge ' + string.Join(' ', Names);
   if (Length(Ids) > 1) and not Repo.HeadCommit.IsZero then
   begin
     // Only those are merged that nothing else has
@@ -1046,6 +1052,7 @@ begin
     Names := KeptNames.ToArray;
   end;
   Settings.Name := Names[0];
+  Settings.Action := 'merge ' + string.Join(' ', Names);
   Settings.Ids := Ids;
   Settings.Names := Names;
   Settings.Strategy := 'ort';

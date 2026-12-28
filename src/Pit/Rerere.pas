@@ -498,7 +498,14 @@ begin
       CompareTexts(ReadFile(PathOf(FOpen[Path], 'preimage')), ReadCurrent(Path)),
       3
     );
-    EmitBytes(Target.ToBytes);
+    for var Line in ToLossless(Target.ToBytes, False).TrimRight([#10]).Split([NewLine]) do
+    begin
+      var Text := Line;
+      // Without the heading
+      if Text.StartsWith('@@') then
+        Text := Text.Substring(0, Text.IndexOf('@@', 2) + 2);
+      EmitBytes(FromLossless(Text + NewLine, False));
+    end;
   end;
 end;
 

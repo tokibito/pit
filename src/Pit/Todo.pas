@@ -392,10 +392,8 @@ type
     // The labels of the commits, and which ones are taken
     FLabels: TDictionary<TOid, string>;
     FTaken: THashSet<string>;
-    // Commits that are left out, with their parents
-    FDropped: TDictionary<TOid, TOid>;
-    // The next commit that is not left out
-    function Through(const Id: TOid): TOid;
+    // Commits that are left out
+    FDropped: THashSet<TOid>;
     procedure LoadBranches;
     procedure AddRefs(const Id: TOid);
     procedure AddPick(const Commit: TCommit);
@@ -421,7 +419,7 @@ begin
   FBranches := TDictionary<TOid, string>.Create;
   FLabels := TDictionary<TOid, string>.Create;
   FTaken := THashSet<string>.Create;
-  FDropped := TDictionary<TOid, TOid>.Create;
+  FDropped := THashSet<TOid>.Create;
 end;
 
 destructor TTodoMaker.Destroy;
@@ -431,13 +429,6 @@ begin
   FTaken.Free;
   FDropped.Free;
   inherited Destroy;
-end;
-
-function TTodoMaker.Through(const Id: TOid): TOid;
-begin
-  Result := Id;
-  while FDropped.ContainsKey(Result) do
-    Result := FDropped[Result];
 end;
 
 procedure TTodoMaker.LoadBranches;
@@ -481,7 +472,7 @@ procedure TTodoMaker.AddPick(const Commit: TCommit);
 begin
   var Text := SubjectOf(FRepo, Commit);
   if IsEmptyCommit(FRepo, Commit) then
-    Text := Text + ' # empty';
+    Text := (Text + ' # empty').TrimLeft;
   FItems.Add(TTodoItem.ForCommit(TTodoVerb.Pick, Commit.Id, Text));
   AddRefs(Commit.Id);
 end;
@@ -549,7 +540,7 @@ begin
       if Length(Commit.Parents) > 1 then
         for var I := 1 to High(Commit.Parents) do
         begin
-          var Parent := Through(Commit.Parents[I]);
+          var Parent := Commit.Parents[I];
           if not Mine.ContainsKey(Parent) or FLabels.ContainsKey(Parent) then
             Continue;
           FLabels.Add(Parent, FreeLabel(MergedName(Commit.Subject)));
@@ -559,11 +550,11 @@ begin
     for var Tip in Tips.ToArray do
     begin
       var Line := TVec<TCommit>.Create;
-      var Id := Through(Tip);
+      var Id := Tip;
       while Mine.ContainsKey(Id) and Seen.Add(Id) do
       begin
         Line.Add(Mine[Id]);
-        Id := Through(Mine[Id].FirstParent);
+        Id := Mine[Id].FirstParent;
       end;
       if Line.Count = 0 then
         Continue;
@@ -576,7 +567,7 @@ begin
     for var Line in Lines.ToArray do
     begin
       FItems.Add(TTodoItem.Create(TTodoVerb.Comment));
-      var Start := Through(Line.Last.FirstParent);
+      var Start := Line.Last.FirstParent;
       var Name: string;
       if Start.IsZero then
         Name := '[new root]'
@@ -590,6 +581,13 @@ begin
       else
         Name := FRepo.Objects.Abbreviate(Start) + ' # ' +
             SubjectOf(FRepo, FRepo.Objects.ReadCommit(Start));
+      var Branch: string;
+      if FLabels.TryGetValue(Line[0].Id, Branch) then
+      begin
+        var Title := TTodoItem.Create(TTodoVerb.Comment);
+        Title.Line := '# Branch ' + Branch;
+        FItems.Add(Title);
+      end;
       FItems.Add(TTodoItem.Create(TTodoVerb.Reset, Name));
       for var I := Line.Count - 1 downto 0 do
       begin
@@ -600,7 +598,7 @@ begin
           for var P := 1 to High(Commit.Parents) do
           begin
             var Label_: string;
-            if not FLabels.TryGetValue(Through(Commit.Parents[P]), Label_) then
+            if not FLabels.TryGetValue(Commit.Parents[P], Label_) then
               Label_ := Commit.Parents[P].ToHex;
             Text := Text + Label_ + ' ';
           end;
@@ -613,7 +611,7 @@ begin
           FItems.Add(Item);
           AddRefs(Commit.Id);
         end
-        else
+        else if not FDropped.Contains(Commit.Id) then
           AddPick(Commit);
         var Mark: string;
         if FLabels.TryGetValue(Commit.Id, Mark) then
@@ -729,6 +727,7 @@ begin
     Hidden := [Upstream];
   var Commits := TVec<TCommit>.Create;
   var Known := THashSet<string>.Create;
+  var HasSkipped := False;
   try
     if FOptions.DropKnown and not Upstream.IsZero then
       for var Commit in WalkCommits(FRepo.Objects, [Upstream], [Head], Walk) do
@@ -743,26 +742,32 @@ begin
         Continue;
       end;
       if not FOptions.KeepEmpty and IsEmptyCommit(FRepo, Commit) then
-      begin
-        FDropped.Add(Commit.Id, Commit.FirstParent);
-        Continue;
-      end;
-      if (Known.Count > 0) and Known.Contains(PatchId(FRepo, Commit)) then
+        FDropped.Add(Commit.Id)
+      else if (Known.Count > 0) and Known.Contains(PatchId(FRepo, Commit)) then
       begin
         Note('warning: skipped previously applied commit ' + FRepo.Objects.Abbreviate(Commit.Id));
-        FDropped.Add(Commit.Id, Commit.FirstParent);
-        Continue;
+        HasSkipped := True;
+        FDropped.Add(Commit.Id);
       end;
+      // Merges may have to know where it was
+      if not FOptions.Merges and FDropped.Contains(Commit.Id) then
+        Continue;
       Commits.Add(Commit);
     end;
   finally
     Known.Free;
   end;
-  if FOptions.Merges and (Commits.Count > 0) then
+  if HasSkipped and FRepo.Config.GetBool('advice.skippedcherrypicks', True) then
+    Note(
+      'hint: use --reapply-cherry-picks to include skipped commits'#10 +
+          'hint: Disable this message with "git config advice.skippedCherryPicks false"'
+    );
+  if FOptions.Merges and (Commits.Count > FDropped.Count) then
     MakeWithMerges(Commits.ToArray, Upstream, Head)
   else
     for var Commit in Commits.ToArray do
-      AddPick(Commit);
+      if not FDropped.Contains(Commit.Id) then
+        AddPick(Commit);
   if FOptions.AutoSquash then
     Squash;
   if Length(FOptions.Execs) > 0 then

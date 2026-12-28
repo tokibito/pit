@@ -84,6 +84,7 @@ uses
   Pit.Revisions,
   Pit.WorkTree,
   Puy.Console,
+  System.Generics.Collections,
   System.Math,
   System.RegularExpressions,
   System.SysUtils;
@@ -230,7 +231,7 @@ begin
   Result := 'diff --git ' + OldName + ' ' + NewName + NewLine;
   // A name with a space is ended by a tab
   var Tail := '';
-  if Path.Contains(' ') and not OldName.StartsWith('"') then
+  if Path.Contains(' ') then
     Tail := #9;
   if Old.Mode = 0 then
   begin
@@ -1080,9 +1081,506 @@ begin
   Result := 0;
 end;
 
+{ The menu of `add -i` }
+
+type
+  TMenuItem = record
+    Path: string;
+    // `+1/-2`, or an empty string when there is no change
+    Staged, Unstaged: string;
+    IsBinary: Boolean;
+  end;
+
+  TMenu = class(TRefObject)
+  private
+    FContext: TContext;
+    FRepo: TRepo;
+    FPaths: TArray<string>;
+    // The tracked files with changes. OnlyStaged and OnlyUnstaged leave the others out
+    function Load(OnlyStaged, OnlyUnstaged: Boolean): TArray<TMenuItem>;
+    procedure Show(
+      const Items: TArray<TMenuItem>;
+      const Chosen: TArray<Boolean>;
+      WithCounts, WithKeys: Boolean
+    );
+    // Lets the user choose from a list. AtOnce ends it with the first answer
+    function Choose(
+      const Items: TArray<TMenuItem>;
+      const Prompt: string;
+      WithCounts, AtOnce: Boolean
+    ): TArray<string>;
+    procedure Status;
+    procedure Update;
+    procedure Revert;
+    procedure AddUntracked;
+    procedure Patch;
+    procedure Diff;
+    procedure TellCount(const Verb: string; Count: Integer);
+  public
+    constructor Create(const AContext: TContext; const Paths: TArray<string>);
+    procedure Run;
+  end;
+
+constructor TMenu.Create(const AContext: TContext; const Paths: TArray<string>);
+begin
+  inherited Create;
+  FContext := AContext;
+  FRepo := AContext.Repo;
+  FPaths := Paths;
+end;
+
+function CountText(const Old, New: TBytes; out IsBinaryFile: Boolean): string;
+begin
+  IsBinaryFile := IsBinary(Old) or IsBinary(New);
+  if IsBinaryFile then
+    Exit('binary');
+  var Difference := CompareTexts(Old, New);
+  Result := '+' + Difference.Added.ToString + '/-' + Difference.Deleted.ToString;
+end;
+
+function TMenu.Load(OnlyStaged, OnlyUnstaged: Boolean): TArray<TMenuItem>;
+begin
+  var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree);
+  var Files := TWorkTree.Create(FRepo);
+  var Spec := TPathSpec.Create(FRepo, FPaths);
+  var Items := TDictionary<string, TMenuItem>.Create;
+  try
+    var ReadSide: TFunc<Integer, TOid, TBytes> :=
+        function(Mode: Integer; Id: TOid): TBytes
+        begin
+          Result := [];
+          if (Mode <> 0) and (Mode <> ModeSubmodule) then
+            Result := FRepo.Objects.ReadBlob(Id);
+        end;
+    if not OnlyUnstaged then
+      for var Change in DiffTreeIndex(FRepo.Objects, FRepo.HeadTree, Index) do
+        if Spec.Matches(Change.Path) then
+        begin
+          var Item := Default(TMenuItem);
+          Item.Path := Change.Path;
+          Item.Staged := CountText(
+            ReadSide(Change.OldMode, Change.OldId),
+            ReadSide(Change.NewMode, Change.NewId),
+            Item.IsBinary
+          );
+          Items.AddOrSetValue(Change.Path, Item);
+        end;
+    for var Change in Files.Changes(Index, Spec, False) do
+    begin
+      var Item: TMenuItem;
+      if not Items.TryGetValue(Change.Path, Item) then
+      begin
+        if OnlyStaged then
+          Continue;
+        Item := Default(TMenuItem);
+        Item.Path := Change.Path;
+      end;
+      var New: TBytes := [];
+      if (Change.NewMode <> 0) and (Change.NewMode <> ModeSubmodule) then
+        New := Files.ReadContents(Change.Path, StateOf(FRepo.FullPath(Change.Path)));
+      Item.Unstaged := CountText(
+        ReadSide(Change.OldMode, Change.OldId),
+        New,
+        Item.IsBinary
+      );
+      Items.AddOrSetValue(Change.Path, Item);
+    end;
+    var Paths := Items.Keys.ToArray;
+    TArray.Sort<string>(Paths);
+    Result := [];
+    for var Path in Paths do
+      Result := Result + [Items[Path]];
+  finally
+    Items.Free;
+  end;
+end;
+
+// How many characters of a name are enough to choose it, or 0
+function KeyLength(const Names: TArray<string>; At: Integer): Integer;
+begin
+  var Name := Names[At];
+  if (Name = '') or (Pos(Name[1], '0123456789-*?, ') > 0) then
+    Exit(0);
+  for var Size := 1 to Length(Name) do
+  begin
+    var IsUnique := Name[Size] <> ' ';
+    for var I := 0 to High(Names) do
+      if (I <> At) and Names[I].StartsWith(Name.Substring(0, Size)) then
+        IsUnique := False;
+    if IsUnique then
+      Exit(Size);
+  end;
+  Result := 0;
+end;
+
+function WithKey(const Names: TArray<string>; At: Integer): string;
+begin
+  var Size := KeyLength(Names, At);
+  Result := Names[At];
+  if Size > 0 then
+    Result := '[' + Result.Substring(0, Size) + ']' + Result.Substring(Size);
+end;
+
+procedure TMenu.Show(
+  const Items: TArray<TMenuItem>;
+  const Chosen: TArray<Boolean>;
+  WithCounts, WithKeys: Boolean
+);
+begin
+  if Length(Items) = 0 then
+    Exit;
+  EmitLine('     ' + 'staged'.PadLeft(12) + ' ' + 'unstaged'.PadLeft(12) + ' path');
+  var Names: TArray<string> := [];
+  for var Item in Items do
+    Names := Names + [RelativeTo(FRepo.Prefix, Item.Path)];
+  for var I := 0 to High(Items) do
+  begin
+    var Mark := ' ';
+    if Chosen[I] then
+      Mark := '*';
+    var Line := Mark + (I + 1).ToString.PadLeft(2) + ': ';
+    if WithCounts then
+    begin
+      var Staged := Items[I].Staged;
+      if Staged = '' then
+        Staged := 'unchanged';
+      var Unstaged := Items[I].Unstaged;
+      if Unstaged = '' then
+        Unstaged := 'nothing';
+      Line := Line + Staged.PadLeft(12) + ' ' + Unstaged.PadLeft(12) + ' ';
+    end;
+    if WithKeys then
+      EmitLine(Line + WithKey(Names, I))
+    else
+      EmitLine(Line + Names[I]);
+  end;
+end;
+
+function TMenu.Choose(
+  const Items: TArray<TMenuItem>;
+  const Prompt: string;
+  WithCounts, AtOnce: Boolean
+): TArray<string>;
+begin
+  Result := [];
+  var Chosen: TArray<Boolean>;
+  SetLength(Chosen, Length(Items));
+  var Names: TArray<string> := [];
+  for var Item in Items do
+    Names := Names + [RelativeTo(FRepo.Prefix, Item.Path)];
+  while True do
+  begin
+    Show(Items, Chosen, WithCounts, True);
+    Emit(Prompt + '>> ');
+    var Line: string;
+    if not ReadAnswer(Line) then
+    begin
+      EmitLine('');
+      Break;
+    end;
+    Line := Line.Trim;
+    if Line = '' then
+      Break;
+    if Line = '?' then
+    begin
+      Emit(
+        'Prompt help:'#10'1          - select a single item'#10 +
+            '3-5        - select a range of items'#10 +
+            '2-3,6-9    - select multiple ranges'#10 +
+            'foo        - select item based on unique prefix'#10 +
+            '-...       - unselect specified items'#10 +
+            '*          - choose all items'#10'           - (empty) finish selecting'#10
+      );
+      Continue;
+    end;
+    var IsAll := False;
+    for var Item in Line.Split([' ', ',', #9]) do
+    begin
+      var Word := Item;
+      if Word = '' then
+        Continue;
+      var Wanted := not Word.StartsWith('-');
+      if not Wanted then
+        Word := Word.Substring(1);
+      var First := -1;
+      var Last := -1;
+      if Word = '*' then
+      begin
+        First := 0;
+        Last := High(Items);
+        IsAll := Wanted;
+      end
+      else
+      begin
+        var Ends := Word.Split(['-']);
+        if IsDigits(Ends[0]) and (Ends[0] <> '') and
+            ((Length(Ends) = 1) or
+            (Length(Ends) = 2) and ((Ends[1] = '') or IsDigits(Ends[1]))) then
+        begin
+          First := StrToIntDef(Ends[0], 0) - 1;
+          Last := First;
+          if Length(Ends) = 2 then
+            Last := StrToIntDef(Ends[1], Length(Items)) - 1;
+          if Last > High(Items) then
+            Last := High(Items);
+        end
+        else
+          for var I := 0 to High(Names) do
+            if (KeyLength(Names, I) > 0) and (Length(Word) >= KeyLength(Names, I)) and
+                Names[I].StartsWith(Word) then
+            begin
+              First := I;
+              Last := I;
+            end;
+      end;
+      if (First < 0) or (First > High(Items)) or (Last < First) then
+      begin
+        Note('Huh (' + Word + ')?');
+        Continue;
+      end;
+      for var I := First to Last do
+        Chosen[I] := Wanted;
+    end;
+    if IsAll or AtOnce then
+      Break;
+  end;
+  for var I := 0 to High(Items) do
+    if Chosen[I] then
+      Result := Result + [Items[I].Path];
+end;
+
+procedure TMenu.TellCount(const Verb: string; Count: Integer);
+begin
+  if Count = 1 then
+    EmitLine(Verb + ' 1 path')
+  else if Count > 0 then
+    EmitLine(Verb + ' ' + Count.ToString + ' paths');
+end;
+
+procedure TMenu.Status;
+begin
+  var Items := Load(False, False);
+  var None: TArray<Boolean>;
+  SetLength(None, Length(Items));
+  Show(Items, None, True, False);
+  EmitLine('');
+end;
+
+procedure TMenu.Update;
+begin
+  var Items := Load(False, True);
+  if Length(Items) > 0 then
+  begin
+    var Paths := Choose(Items, 'Update', True, False);
+    if Length(Paths) > 0 then
+    begin
+      var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree, True);
+      var Files := TWorkTree.Create(FRepo);
+      for var Path in Paths do
+      begin
+        var State := StateOf(FRepo.FullPath(Path));
+        if State.Exists and (State.Kind <> TFileKind.fkDirectory) then
+          Index.Put(Files.StoreFile(Path))
+        else
+          Index.Remove(Path);
+      end;
+      Index.Save;
+      TellCount('updated', Length(Paths));
+    end;
+  end;
+  EmitLine('');
+end;
+
+procedure TMenu.Revert;
+begin
+  var Items := Load(True, False);
+  if Length(Items) > 0 then
+  begin
+    var Paths := Choose(Items, 'Revert', True, False);
+    if Length(Paths) > 0 then
+    begin
+      var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree, True);
+      var Known := TDictionary<string, TFileEntry>.Create;
+      try
+        for var Item in FlattenTree(FRepo.Objects, FRepo.HeadTree) do
+          Known.Add(Item.Path, Item);
+        for var Path in Paths do
+        begin
+          var Entry: TFileEntry;
+          if Known.TryGetValue(Path, Entry) then
+            Index.Put(MakeEntry(Path, Entry.Mode, Entry.Id))
+          else
+          begin
+            Index.Remove(Path);
+            EmitLine('note: ' + Path + ' is untracked now.');
+          end;
+        end;
+      finally
+        Known.Free;
+      end;
+      Index.Save;
+      TellCount('reverted', Length(Paths));
+    end;
+  end;
+  EmitLine('');
+end;
+
+procedure TMenu.AddUntracked;
+begin
+  var Items: TArray<TMenuItem> := [];
+  var Files := TWorkTree.Create(FRepo);
+  for var Path in Files.Untracked(
+    TIndex.Create(FRepo.IndexPath, FRepo.WorkTree),
+    TPathSpec.Create(FRepo, FPaths),
+    TUntrackedMode.All
+  ) do
+    if not Path.EndsWith('/') then
+    begin
+      var Item := Default(TMenuItem);
+      Item.Path := Path;
+      Items := Items + [Item];
+    end;
+  if Length(Items) = 0 then
+    EmitLine('No untracked files.')
+  else
+  begin
+    var Paths := Choose(Items, 'Add untracked', False, False);
+    if Length(Paths) > 0 then
+    begin
+      var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree, True);
+      for var Path in Paths do
+        Index.Put(Files.StoreFile(Path));
+      Index.Save;
+      TellCount('added', Length(Paths));
+    end;
+  end;
+  EmitLine('');
+end;
+
+procedure TMenu.Patch;
+begin
+  var All := Load(False, True);
+  var Items: TArray<TMenuItem> := [];
+  for var Item in All do
+    if not Item.IsBinary then
+      Items := Items + [Item];
+  if Length(Items) = 0 then
+  begin
+    if Length(All) > 0 then
+      Note('Only binary files changed.')
+    else
+      Note('No changes.');
+    Exit;
+  end;
+  var Paths := Choose(Items, 'Patch update', True, False);
+  if Length(Paths) = 0 then
+    Exit;
+  for var I := 0 to High(Paths) do
+    // From the top of the work tree
+    Paths[I] := ':/' + Paths[I];
+  ChooseHunks(FRepo, TPatchPurpose.Stage, TOid.Zero, Paths);
+end;
+
+procedure TMenu.Diff;
+begin
+  var Items := Load(True, False);
+  if Length(Items) > 0 then
+  begin
+    var Paths := Choose(Items, 'Review diff', True, True);
+    if Length(Paths) > 0 then
+    begin
+      for var I := 0 to High(Paths) do
+        Paths[I] := ':/' + Paths[I];
+      var Proc: TCommandProc;
+      FindCommand('diff', Proc);
+      FContext.Arguments := ['-p', '--cached', '--'] + Paths;
+      Proc(FContext);
+    end;
+  end;
+  EmitLine('');
+end;
+
+procedure TMenu.Run;
+const
+  Commands: array[0..7] of string = (
+    'status',
+    'update',
+    'revert',
+    'add untracked',
+    'patch',
+    'diff',
+    'quit',
+    'help'
+  );
+begin
+  Status;
+  while True do
+  begin
+    EmitLine('*** Commands ***');
+    var Names: TArray<string> := [];
+    for var Name in Commands do
+      Names := Names + [Name];
+    for var I := 0 to High(Names) do
+    begin
+      Emit('  ' + (I + 1).ToString + ': ' + WithKey(Names, I));
+      if I mod 4 = 3 then
+        EmitLine('')
+      else
+        Emit(#9);
+    end;
+    Emit('What now> ');
+    var Line: string;
+    if not ReadAnswer(Line) then
+    begin
+      EmitLine('');
+      Break;
+    end;
+    Line := Line.Trim;
+    if Line = '' then
+      Continue;
+    if Line = '?' then
+    begin
+      Emit(
+        'Prompt help:'#10'1          - select a numbered item'#10 +
+            'foo        - select item based on unique prefix'#10 +
+            '           - (empty) select nothing'#10
+      );
+      Continue;
+    end;
+    var Choice := StrToIntDef(Line, 0) - 1;
+    if not IsDigits(Line) then
+      for var I := 0 to High(Names) do
+        if Names[I].StartsWith(Line) then
+          Choice := I;
+    case Choice of
+      0: Status;
+      1: Update;
+      2: Revert;
+      3: AddUntracked;
+      4: Patch;
+      5: Diff;
+      6: Break;
+      7:
+        Emit(
+          'status        - show paths with changes'#10 +
+              'update        - add working tree state to the staged set of changes'#10 +
+              'revert        - revert staged set of changes back to the HEAD version'#10 +
+              'patch         - pick hunks and update selectively'#10 +
+              'diff          - view diff between HEAD and index'#10 +
+              'add untracked - add contents of untracked files to the staged set of changes'#10
+        );
+    else
+      Note('Huh (' + Line + ')?');
+    end;
+  end;
+  EmitLine('Bye.');
+end;
+
 function RunAddInteractive(const Context: TContext; const Paths: TArray<string>): Integer;
 begin
-  Result := RunAddPatch(Context, Paths);
+  Context.Repo.NeedWorkTree;
+  TMenu.Create(Context, Paths).Run;
+  Result := 0;
 end;
 
 end.

@@ -995,7 +995,7 @@ begin
   if Repo.HeadCommit.IsZero or Index.HasConflicts or not MakeStash(Repo, Index, Options, Made) then
     Exit(TOid.Zero);
   Result := Made.Id;
-  Note('Created autostash: ' + Repo.Objects.Abbreviate(Result));
+  EmitLine('Created autostash: ' + Repo.Objects.Abbreviate(Result));
   TCheckout.Create(Repo, Index).Force(Repo.HeadTree);
   Index.Save;
 end;

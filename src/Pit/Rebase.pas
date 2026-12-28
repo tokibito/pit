@@ -64,6 +64,7 @@ type
     FRepo: TRepo;
     // How the log calls the command
     FAction: string;
+    FLastAction: string;
     FEmpty: TEmptyAction;
     FFavor: TFavor;
     FSignOff: Boolean;
@@ -138,7 +139,7 @@ type
 
   TStart = record
     Interactive: Boolean;
-    Quiet, Verbose: Boolean;
+    Quiet, Verbose, Stat: Boolean;
     Force: Boolean;
     AutoStash: Boolean;
     Reschedule: Boolean;
@@ -184,6 +185,36 @@ begin
   );
 end;
 
+procedure ShowStat(const Repo: TRepo; const OldTree, NewTree: TOid; Summary: Boolean);
+begin
+  var Options := TShowOptions.Default;
+  Options.Stat := True;
+  Options.Summary := Summary;
+  ShowChanges(
+    Repo,
+    DetectRenames(Repo.Objects, DiffTrees(Repo.Objects, OldTree, NewTree)),
+    Options
+  );
+end;
+
+// Something has to be there that a commit can be melted into
+function CheckFirst(const Items: TArray<TTodoItem>): Boolean;
+begin
+  Result := True;
+  for var Item in Items do
+  begin
+    if not Item.IsCommand then
+      Continue;
+    if not Item.IsMelt then
+      Break;
+    var Word := 'squash';
+    if Item.Verb = TTodoVerb.Fixup then
+      Word := 'fixup';
+    Note('error: cannot ''' + Word + ''' without a previous commit');
+    Result := False;
+  end;
+end;
+
 { TRebase }
 
 constructor TRebase.Create(const ARepo: TRepo; const AAction: string);
@@ -191,6 +222,7 @@ begin
   inherited Create;
   FRepo := ARepo;
   FAction := AAction;
+  FLastAction := AAction;
 end;
 
 function TRebase.PathOf(const Name: string): string;
@@ -416,7 +448,10 @@ begin
     if not Message.Contains(Line) then
       Details.Message := Message + NewLine + Line + NewLine;
   end;
-  Details.Action := FAction + ' (' + Word + ')';
+  // git calls a merge as what it did before
+  if Word <> '' then
+    FLastAction := FAction + ' (' + Word + ')';
+  Details.Action := FLastAction;
   Details.Verbose := Show;
   Details.ShowDate := InPlace or (Word = 'reword');
   MakeCommit(FRepo, Details);
@@ -680,7 +715,7 @@ begin
     begin
       var IsEdited := not Has('message-fixup') or (Item.Flag = '-c');
       var Message := Load('message-squash');
-      if Has('message-fixup') then
+      if Has('message-fixup') and (Item.Flag <> '-c') then
         Message := Load('message-fixup');
       if IsEdited then
         try
@@ -725,45 +760,47 @@ begin
               'If you wish to commit it anyway, use:'#10#10'    git commit --allow-empty'#10#10 +
               'Otherwise, please use ''git rebase --skip'''
         );
-        TStatus.Create(
-          FRepo,
-          nil,
-          True,
-          TUntrackedMode.Normal,
-          False
-        ).ShowLong(False);
+        var Text := CaptureOutput(
+          procedure
+          begin
+            TStatus.Create(
+              FRepo,
+              nil,
+              True,
+              TUntrackedMode.Normal,
+              False
+            ).ShowLong(False);
+          end
+        );
+        Note(Chomp(TextOf(Text)));
         Note(
           'Could not apply ' + FRepo.Objects.Abbreviate(Commit.Id) + '... ' + Item.Text
         );
         Exit(1);
       end;
     end;
-  var Message := Commit.Message;
-  var Failure := '';
+  MakePicked(Merged.Tree, Commit.Author, Commit.Message, Word, False, False, []);
   if Item.Verb = TTodoVerb.Reword then
+    // The commit is there with its old message when the editor fails
     try
-      Message := EditMessage(Message);
+      MakePicked(
+        Merged.Tree,
+        Commit.Author,
+        EditMessage(Commit.Message),
+        Word,
+        True,
+        True,
+        []
+      );
     except
       on E: EPit do
-        Failure := E.Prefix + E.Message;
+      begin
+        Note(E.Prefix + E.Message);
+        SaveStop(Commit, Commit.Message + NewLine);
+        Note('Could not apply ' + FRepo.Objects.Abbreviate(Commit.Id) + '... ' + Item.Text);
+        Exit(1);
+      end;
     end;
-  MakePicked(
-    Merged.Tree,
-    Commit.Author,
-    Message,
-    Word,
-    False,
-    (Item.Verb = TTodoVerb.Reword) and (Failure = ''),
-    []
-  );
-  if Failure <> '' then
-  begin
-    // The commit is there with its old message
-    Note(Failure);
-    SaveStop(Commit, Commit.Message + NewLine);
-    Note('Could not apply ' + FRepo.Objects.Abbreviate(Commit.Id) + '... ' + Item.Text);
-    Exit(1);
-  end;
   if Item.Verb = TTodoVerb.Edit then
     Exit(StopForEdit(Item, Commit));
   NoteRewritten(Commit.Id);
@@ -866,8 +903,9 @@ begin
     TCheckoutReason.ByMerge
   );
   Index.Save;
+  FLastAction := FAction + ' (reset): ''' + Name + '''';
   if Target <> FRepo.HeadCommit then
-    FRepo.Refs.UpdateDirect('HEAD', Target, FAction + ' (reset): ''' + Name + '''');
+    FRepo.Refs.UpdateDirect('HEAD', Target, FLastAction);
 end;
 
 function TRebase.RunMerge(const Item: TTodoItem): Integer;
@@ -930,11 +968,11 @@ begin
   begin
     Author := FRepo.AuthorIdent;
     if Title <> '' then
-      Message := Title + NewLine
+      Message := Title
     else if Length(Names) > 1 then
-      Message := 'Merge branches ''' + string.Join(' ', Names) + '''' + NewLine
+      Message := 'Merge branches ''' + string.Join(' ', Names) + ''''
     else
-      Message := 'Merge branch ''' + Names[0] + '''' + NewLine;
+      Message := 'Merge branch ''' + Names[0] + '''';
   end;
   var Tree: TOid;
   if Length(Heads) = 1 then
@@ -990,17 +1028,9 @@ begin
     end;
     Tree := Octopus.Tree;
   end;
+  MakePicked(Tree, Author, Message, '', False, False, Heads);
   if (Commit = nil) or (Item.Flag = '-c') then
-    Message := EditMessage(Message);
-  MakePicked(
-    Tree,
-    Author,
-    Message,
-    IfThen(Commit = nil, 'merge', 'pick'),
-    False,
-    False,
-    Heads
-  );
+    MakePicked(Tree, Author, EditMessage(Message), '', True, True, []);
   if Commit <> nil then
     NoteRewritten(Commit.Id);
 end;
@@ -1136,6 +1166,13 @@ begin
     FRepo.Refs.SetSymbolic('HEAD', Branch);
     FRepo.Refs.LogOnly('HEAD', Head, Head, FAction + ' (finish): returning to ' + Branch);
   end;
+  if Has('verbose') then
+    ShowStat(
+      FRepo,
+      FRepo.Objects.ReadCommit(TOid.Parse(Load('orig-head').Trim)).Tree,
+      FRepo.HeadTree,
+      False
+    );
   EndAutoStash(True);
   if not FQuiet then
     if Branch.StartsWith('refs/') then
@@ -1275,6 +1312,8 @@ end;
 function TRebase.Continue_: Integer;
 begin
   LoadTodo;
+  if (Load('done').Trim = '') and not CheckFirst(FTodo) then
+    raise EPit.CreateError('please fix this using ''git rebase --edit-todo''.');
   // Before the first command, for `Following`
   FAt := -1;
   if not CommitStaged then
@@ -1389,18 +1428,7 @@ begin
   for var Error in Errors do
     Note('error: ' + Error);
   if Result and IsStart then
-    for var Item in After do
-    begin
-      if not Item.IsCommand then
-        Continue;
-      if not Item.IsMelt then
-        Break;
-      var Word := 'squash';
-      if Item.Verb = TTodoVerb.Fixup then
-        Word := 'fixup';
-      Note('error: cannot ''' + Word + ''' without a previous commit');
-      Result := False;
-    end;
+    Result := CheckFirst(After);
   if not Result then
   begin
     if WithAdvice then
@@ -1568,7 +1596,23 @@ begin
       EmitLine(Name + ' is up to date, rebase forced.');
   end;
 
-  var Todo := MakeTodo(Repo, Start.Upstream, Start.Head, Start.Todo);
+  if Start.Stat and not Start.Root then
+  begin
+    // What the branch gets from the other side
+    var Bases := MergeBases(Repo.Objects, Start.Onto, Start.Head);
+    var BaseTree := EmptyTree;
+    if Length(Bases) > 0 then
+    begin
+      BaseTree := Repo.Objects.ReadCommit(Bases[0]).Tree;
+      if Start.Verbose then
+        EmitLine('Changes from ' + Bases[0].ToHex + ' to ' + Start.Onto.ToHex + ':');
+    end;
+    ShowStat(Repo, BaseTree, Repo.Objects.ReadCommit(Start.Onto).Tree, True);
+  end;
+  var Options := Start.Todo;
+  // As in git 2.43 it needs the list to be shown
+  Options.AutoSquash := Options.AutoSquash and Start.Interactive;
+  var Todo := MakeTodo(Repo, Start.Upstream, Start.Head, Options);
   var Rebase := TRebase.Create(Repo, Action);
   Rebase.FReschedule := Start.Reschedule;
   var Range := Repo.Objects.Abbreviate(Start.Onto) + ' (';
@@ -1619,6 +1663,11 @@ begin
       Rebase.Save('dropped', '');
     end;
     Todo := Edited;
+  end
+  else
+  begin
+    var Errors: TArray<string>;
+    Todo := ParseTodo(Repo, CleanTodo(FormatTodo(Repo, Todo)), Errors);
   end;
 
   // Commits that would stay as they are do not have to be made again
@@ -1724,7 +1773,7 @@ const
       'no-autostash root keep-base r|rebase-merges=? no-rebase-merges update-refs ' +
       'no-update-refs reschedule-failed-exec no-reschedule-failed-exec empty= keep-empty ' +
       'k no-keep-empty reapply-cherry-picks no-reapply-cherry-picks X|strategy-option= ' +
-      's|strategy= signoff n|no-stat no-verify no-fork-point no-gpg-sign ' +
+      's|strategy= signoff stat n|no-stat no-verify no-fork-point no-gpg-sign ' +
       'rerere-autoupdate no-rerere-autoupdate apply';
 
 function DoRebase(const Context: TContext; const Action: string): Integer;
@@ -1777,6 +1826,8 @@ begin
     Start.AutoUpdate := '--no-rerere-autoupdate';
   Start.SignOff := Args.Has('signoff');
   Start.Force := Args.Has('no-ff') or Start.SignOff;
+  Start.Stat := not Start.Quiet and not Args.Has('no-stat') and
+      (Args.Has('stat') or Start.Verbose or Config.GetBool('rebase.stat', False));
   Start.Reschedule := (Args.Has('reschedule-failed-exec') or
       Config.GetBool('rebase.reschedulefailedexec', False)) and
       not Args.Has('no-reschedule-failed-exec');
@@ -1791,7 +1842,7 @@ begin
       raise EPit.Create('options ''--keep-base'' and ''--root'' cannot be used together');
   end;
   Start.Todo.AutoSquash := (Args.Has('autosquash') or
-      Start.Interactive and Config.GetBool('rebase.autosquash', False)) and
+      Config.GetBool('rebase.autosquash', False)) and
       not Args.Has('no-autosquash');
   var MergesMode := Config.Get('rebase.rebasemerges', 'false').ToLower;
   if Args.Has('rebase-merges') then

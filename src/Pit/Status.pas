@@ -347,8 +347,10 @@ function TStatus.IsSplitting(const Folder: string): Boolean;
 begin
   if not IsFile(Folder + '/amend') or (Length(Staged) = 0) and (Length(Unstaged) = 0) then
     Exit(False);
-  // The commit that is to be changed was taken back, and not all of it is made again
-  Result := ReadText(Folder + '/amend').Trim <> FRepo.HeadCommit.ToHex;
+  // The commit that is to be changed was taken back
+  var Id: TOid;
+  Result := TOid.TryParse(ReadText(Folder + '/amend').Trim, Id) and
+      (FRepo.Objects.ReadCommit(Id).FirstParent = FRepo.HeadCommit);
 end;
 
 procedure TStatus.OperationLines;
@@ -463,7 +465,8 @@ procedure TStatus.ShowLong(ForCommit: Boolean);
 begin
   Header(ForCommit);
   var IsInitial := FRepo.HeadCommit.IsZero;
-  var IsPlain := CurrentOperation(FRepo) in [TOperation.None, TOperation.Rebasing];
+  var IsPlain := (CurrentOperation(FRepo) in [TOperation.None, TOperation.Rebasing]) and
+      not IsFile(FRepo.GitPath('MERGE_HEAD'));
   var UnstageHint := '  (use "git restore --staged <file>..." to unstage)';
   if IsInitial then
     UnstageHint := '  (use "git rm --cached <file>..." to unstage)';
