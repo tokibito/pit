@@ -33,6 +33,8 @@ type
     // Nil when all files are wanted
     FSparse: TSparse;
     FLeftDirty: TArray<string>;
+    // Paths that ApplySparse would have written if nothing had been there
+    FPresent: TArray<string>;
     FConflicts: TArray<string>;
     function IsWanted(const Path: string): Boolean;
     // Writes the file and its entry, or only the entry when it is not wanted in the work tree
@@ -126,6 +128,7 @@ end;
 procedure TCheckout.ApplySparse;
 begin
   FLeftDirty := [];
+  FPresent := [];
   if FRepo.Objects.Promisor <> nil then
   begin
     var Needed: TArray<TOid> := [];
@@ -142,6 +145,14 @@ begin
     var Entry := Item;
     if IsHere then
     begin
+      if (FTree.FileAbove(Entry.Path) <> '') or StateOf(FRepo.FullPath(Entry.Path)).Exists then
+      begin
+        // The user has something else there
+        FPresent := FPresent + [Entry.Path];
+        Entry.SkipWorktree := False;
+        FIndex.Put(Entry);
+        Continue;
+      end;
       FTree.ClearWay(Entry.Path);
       FIndex.Put(FTree.WriteEntry(Entry.Path, Entry.Mode, Entry.Id));
       Continue;
@@ -159,6 +170,12 @@ end;
 
 procedure TCheckout.WarnLeft;
 begin
+  if Length(FPresent) > 0 then
+    Note(
+      'warning: The following paths were already present and thus not updated despite sparse ' +
+          'patterns:'#10#9 + string.Join(#10#9, FPresent) +
+          #10#10'After fixing the above paths, you may want to run `git sparse-checkout reapply`.'
+    );
   if Length(FLeftDirty) > 0 then
     Note(
       'warning: The following paths are not up to date and were left despite sparse patterns:'#10#9 +

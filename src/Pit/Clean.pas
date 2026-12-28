@@ -176,7 +176,9 @@ begin
       Continue;
     end;
     var Entry_: TIndexEntry;
-    if FIndex.TryGet(Path, Entry_) and (Entry_.Mode = ModeSubmodule) or
+    // Also where a tracked file was: status shows only that the file is gone
+    if FIndex.TryGet(Path, Entry_) and
+        ((Entry_.Mode = ModeSubmodule) or FSpec.Matches(Path)) or
         not Repositories and IsRepository(FRepo.FullPath(Path)) then
       Continue;
     var IsWanted := FSpec.Matches(Path);

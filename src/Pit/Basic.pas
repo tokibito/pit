@@ -801,10 +801,15 @@ begin
       Index.MakeRoom(Files.Keys.ToArray);
       for var Item in Files.Values do
       begin
-        var Entry: TIndexEntry;
+        var Entry := Default(TIndexEntry);
         if not Index.TryGet(Item.Path, Entry) or (Entry.Id <> Item.Id) or
             (Entry.Mode <> Item.Mode) then
-          Index.Put(MakeEntry(Item.Path, Item.Mode, Item.Id));
+        begin
+          var IsOutside := Entry.SkipWorktree;
+          Entry := MakeEntry(Item.Path, Item.Mode, Item.Id);
+          Entry.SkipWorktree := IsOutside;
+          Index.Put(Entry);
+        end;
       end;
     finally
       Files.Free;

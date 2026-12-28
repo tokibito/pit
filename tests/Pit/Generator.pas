@@ -640,7 +640,7 @@ begin
       '* text eol=crlf'#10,
       '*.txt eol=crlf'#10'*.c -text'#10,
       '*.c ident'#10,
-      '*.txt merge=union'#10
+      '* -text'#10
     ]);
     FPair.Remember('mkdir -p .git/info; printf ' + QuoteForShell(Text) + ' > .git/info/attributes');
     for var Side in ['g', 'p'] do
@@ -864,7 +864,11 @@ begin
       FPair.Run(['reset', '--keep', Target]);
     end;
     14: FPair.Run(['reset', '--hard', '-q', Target]);
-    15: FPair.Run(['read-tree', '-m', '-u', 'HEAD', Target]);
+    15:
+    begin
+      FPair.Do_('status');
+      FPair.Run(['read-tree', '-m', '-u', 'HEAD', Target]);
+    end;
     16: FPair.Run(['read-tree', '--reset', '-u', Target]);
     17: FPair.Run(['checkout', '-B', 'fresh', Target]);
     18: FPair.Run(['merge', '--no-edit', Branch]);

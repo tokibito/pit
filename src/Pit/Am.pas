@@ -655,6 +655,9 @@ end;
 procedure TMailRun.Resolved(AllowEmpty: Boolean);
 begin
   LoadState;
+  // It has stopped before it has read the mail
+  if not IsFile(StatePath('final-commit')) then
+    raise EPit.Create('cannot resume: .git/rebase-apply/final-commit does not exist.');
   Say('Applying: ' + FirstLine(FMessage));
   var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree);
   if not Index.HasConflicts and

@@ -631,8 +631,8 @@ begin
       for var Item in FlattenTree(Repo.Objects, Options.Tree) do
       begin
         var Old: TIndexEntry;
-        // As above
-        if Index.TryGet(Item.Path, Old) and Old.SkipWorktree then
+        if Index.TryGet(Item.Path, Old) and Old.SkipWorktree and (Old.Id = Item.Id) and
+            (Old.Mode = Item.Mode) then
           Continue;
         if Spec.Matches(Item.Path) then
         begin

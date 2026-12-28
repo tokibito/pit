@@ -79,7 +79,8 @@ uses
   Pit.Pack,
   Pit.Regex,
   Pit.Revisions,
-  Pit.Wild;
+  Pit.Wild,
+  Pit.Worktrees;
 
 const
   // What the standard input may have
@@ -285,6 +286,10 @@ begin
     end;
     if (Item.Name = 'all') and not FRepo.HeadCommit.IsZero then
       AddName('HEAD', Item.IsNegated);
+    if Item.Name = 'all' then
+      for var Info in ListWorktrees(FRepo) do
+        if not Info.IsCurrent and not Info.Head.IsZero then
+          AddName(Info.RefName('HEAD'), Item.IsNegated);
     Excluded := [];
   end;
   Paths := Paths + Args.AfterDashes;
