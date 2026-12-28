@@ -912,8 +912,16 @@ begin
     if Key <> '' then
       Tls.ClientPrivateKeyPem := ReadText(Key);
   end;
-  if HttpValue(FConfig, FBase, 'sslversion').ToLower = 'tlsv1.3' then
-    Tls.MinVersion := TTlsVersion.Tls13;
+  // The oldest version to accept. The library has none below 1.2, which is safer than asked for
+  case HttpValue(FConfig, FBase, 'sslversion').ToLower of
+    '', 'default', 'tlsv1', 'tlsv1.0', 'tlsv1.1', 'tlsv1.2': ;
+    'tlsv1.3': Tls.MinVersion := TTlsVersion.Tls13;
+  else
+    raise EPit.CreateFmt(
+      'unsupported ssl version %s',
+      [HttpValue(FConfig, FBase, 'sslversion')]
+    );
+  end;
   FClient.TlsOptions := Tls;
 
   // Lines of the form of Netscape: domain, subdomains, path, secure, expiry, name, value
