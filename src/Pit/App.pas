@@ -13,6 +13,7 @@ function RunPit(const Arguments: TArray<string>): Integer;
 implementation
 
 uses
+  Pit.Am,
   Pit.Apply,
   Pit.Base,
   Pit.Basic,
@@ -29,6 +30,7 @@ uses
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.RangeDiff,
   Pit.Remotes,
   Pit.ShortLog,
   System.SysUtils;
@@ -43,6 +45,8 @@ begin
   RegisterPlumbing;
   RegisterApply;
   RegisterMail;
+  RegisterAm;
+  RegisterRangeDiff;
   RegisterFormatPatch;
   RegisterMailMap;
   RegisterShortLog;

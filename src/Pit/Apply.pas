@@ -39,6 +39,8 @@ type
     // The patches were turned around
     Reversed: Boolean;
     Whitespace: TWhitespaceAction;
+    // Another index than the one of the repository, with Cached
+    IndexPath: string;
     // The first one that matches decides
     Rules: TArray<TPathRule>;
     // How messages call the patch
@@ -56,6 +58,12 @@ function ApplyPatches(
   const Patches: TArray<TFilePatch>;
   const Options: TApplyOptions
 ): Integer;
+
+// The patches of files the rules do not leave out
+function SelectPatches(
+  const Patches: TArray<TFilePatch>;
+  const Rules: TArray<TPathRule>
+): TArray<TFilePatch>;
 
 // Reads the value of --whitespace. False when there is no such action
 function ParseWhitespaceAction(const Text: string; out Action: TWhitespaceAction): Boolean;
@@ -383,7 +391,7 @@ begin
     Same :=
         function(const X, Y: string): Boolean
         begin
-          Result := JoinSpaces(Chomp(X)) = JoinSpaces(Chomp(Y));
+          Result := JoinSpaces(X.TrimRight([#10, #13])) = JoinSpaces(Y.TrimRight([#10, #13]));
         end;
   var At := -1;
   while True do
@@ -474,6 +482,19 @@ begin
     Result.Offset := -Result.Offset;
 end;
 
+// A file that already has CR LF at the ends of its lines can get more of them
+function RulesFor(const Item: TFilePatch; const Rules: TSpaceRules): TSpaceRules;
+begin
+  Result := Rules;
+  for var Hunk in Item.Hunks do
+    for var Entry in Hunk.Lines do
+      if (Entry.Kind <> '+') and Entry.Text.EndsWith(#13#10) then
+      begin
+        Result.KeepReturn := True;
+        Exit;
+      end;
+end;
+
 { TSpaceReport }
 
 const
@@ -523,6 +544,8 @@ begin
   if FOptions.Whitespace = TWhitespaceAction.Ignore then
     Exit;
   for var Item in Patches do
+  begin
+    var Rules := RulesFor(Item, FRules);
     for var Hunk in Item.Hunks do
       for var Entry in Hunk.Lines do
       begin
@@ -531,13 +554,14 @@ begin
             (Entry.Kind = ' ') and
             (FOptions.Reversed or (FOptions.Whitespace <> TWhitespaceAction.Fix)) then
           Continue;
-        var Problem := SpaceErrors(Entry.Text, FRules);
+        var Problem := SpaceErrors(Entry.Text, Rules);
         if Problem = '' then
           Continue;
         Show(Entry.Number, Problem, Entry.Text);
         if Entry.Kind = '+' then
           Inc(FFixed);
       end;
+  end;
 end;
 
 procedure TSpaceReport.CheckEnd(const Hunk: TPatchHunk);
@@ -682,7 +706,9 @@ begin
   if Repo <> nil then
   begin
     Setting := Repo.Config.Get('core.whitespace');
-    if UsesIndex then
+    if Options.IndexPath <> '' then
+      FIndex := TIndex.Create(Options.IndexPath, '', True)
+    else if UsesIndex then
       FIndex := TIndex.Create(Repo.IndexPath, Repo.WorkTree, not Options.CheckOnly);
     if Repo.WorkTree <> '' then
       FTree := TWorkTree.Create(Repo);
@@ -936,7 +962,7 @@ begin
   for var I := 0 to High(Item.Hunks) do
   begin
     var Hunk := Item.Hunks[I];
-    var Applied := ApplyHunk(Image, Taken, Hunk, FOptions, FRules);
+    var Applied := ApplyHunk(Image, Taken, Hunk, FOptions, RulesFor(Item, FRules));
     if Applied.Found then
     begin
       if Applied.IsAtEnd then
@@ -1476,6 +1502,17 @@ begin
     HasInclude := HasInclude or not Rule.Excluded;
   end;
   Result := not HasInclude;
+end;
+
+function SelectPatches(
+  const Patches: TArray<TFilePatch>;
+  const Rules: TArray<TPathRule>
+): TArray<TFilePatch>;
+begin
+  Result := [];
+  for var Item in Patches do
+    if IsWanted(Rules, Item.Name) then
+      Result := Result + [Item];
 end;
 
 function RunApply(const Context: TContext): Integer;

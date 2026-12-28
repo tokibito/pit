@@ -29,6 +29,8 @@ type
     constructor Create;
     destructor Destroy; override;
     procedure Add(const Group, Subject: string);
+    // Before the others of the group, for commits from new to old
+    procedure Insert(const Group, Subject: string);
     function Text(const Options: TShortLogOptions): string;
   end;
 
@@ -77,6 +79,15 @@ begin
     FGroups.Add(Group, Items);
   end;
   Items.Add(Subject);
+end;
+
+procedure TShortLog.Insert(const Group, Subject: string);
+begin
+  Add(Group, Subject);
+  var Items := FGroups[Group];
+  for var I := Items.Count - 1 downto 1 do
+    Items[I] := Items[I - 1];
+  Items[0] := Subject;
 end;
 
 function CleanLogSubject(const Subject: string): string;

@@ -913,7 +913,7 @@ begin
       begin
         Result := '';
         var Number := '';
-        for var C in NameOf(Name) + '/' do
+        for var C in Name + '/' do
           if CharInSet(C, ['0'..'9']) then
             Number := Number + C
           else
