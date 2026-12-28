@@ -29,6 +29,7 @@ uses
   Pit.Plumbing,
   Pit.Remotes,
   Pit.Repo,
+  Pit.Signing,
   Pit.Trailers,
   System.SysUtils;
 
@@ -43,6 +44,7 @@ begin
   RegisterAttributes;
   RegisterHooks;
   RegisterTrailers;
+  RegisterSigning;
 end;
 
 function UsageText: string;

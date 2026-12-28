@@ -35,6 +35,8 @@ type
       Abbreviate, IsoDates, Decorate: Boolean
     );
     destructor Destroy; override;
+    // What gpg says about the signature is shown before the commit (`--show-signature`)
+    ShowSignature: Boolean;
     // The commit with a line break at the end. Prefix is shown before its name
     function Show(const Commit: TCommit; const Prefix: string = ''): string;
     // Whether a line break goes between commits and not after each one
@@ -54,6 +56,7 @@ uses
   Pit.Dates,
   Pit.Pack,
   Pit.Refs,
+  Pit.Signing,
   System.SysUtils;
 
 function CleanMessage(const Text: string; StripComments: Boolean): string;
@@ -255,6 +258,23 @@ begin
         Result := Result + string.Join(' ', Names);
       end;
       's': Result := Result + Commit.Subject;
+      'G':
+      begin
+        var Check := CheckCommit(FRepo, Commit.Id);
+        var Part := FTemplate[I];
+        Inc(I);
+        case Part of
+          'G': Result := Result + Check.Output;
+          '?': Result := Result + Check.Status;
+          'S': Result := Result + Check.Signer;
+          'K': Result := Result + Check.Key;
+          'F': Result := Result + Check.Fingerprint;
+          'P': Result := Result + Check.PrimaryFingerprint;
+          'T': Result := Result + TrustName(Check.Trust);
+        else
+          Result := Result + '%G' + Part;
+        end;
+      end;
       'b': Result := Result + BodyOf(Commit.Message);
       'B': Result := Result + Commit.Message;
       'd', 'D':
@@ -303,9 +323,12 @@ end;
 
 function TCommitFormat.Show(const Commit: TCommit; const Prefix: string): string;
 begin
+  var Signature := '';
+  if ShowSignature then
+    Signature := CheckCommit(FRepo, Commit.Id).Shown;
   if FName = 'user' then
   begin
-    Result := Expand(Commit);
+    Result := Signature + Expand(Commit);
     if not FSeparated then
       Result := Result + NewLine;
     Exit;
@@ -314,8 +337,8 @@ begin
   if FDecorate and FNames.TryGetValue(Commit.Id, Names) then
     Names := ' (' + Names + ')';
   if FName = 'oneline' then
-    Exit(Prefix + IdText(Commit.Id) + Names + ' ' + Commit.Subject + NewLine);
-  Result := 'commit ' + Prefix + IdText(Commit.Id) + Names + NewLine;
+    Exit(Prefix + IdText(Commit.Id) + Names + ' ' + Signature + Commit.Subject + NewLine);
+  Result := 'commit ' + Prefix + IdText(Commit.Id) + Names + NewLine + Signature;
   if FName = 'raw' then
   begin
     Result := Result + 'tree ' + Commit.Tree.ToHex + NewLine;

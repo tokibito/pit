@@ -9,6 +9,8 @@ function ParseDate(const Text: string): string;
 // The current time, or the one of the environment variable when it is set
 function DateFrom(const Variable: string): string;
 function OffsetMinutes(const Zone: string): Integer;
+// The offset of this computer at the time
+function LocalZone(const Seconds: Int64): string;
 // `Thu Apr 7 22:13:13 2005 +0200`
 function FormatDefaultDate(const Seconds: Int64; const Zone: string): string;
 // `2005-04-07 22:13:13 +0200`

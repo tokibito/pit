@@ -338,6 +338,8 @@ begin
       Result.Before := string.Join(NewLine, Head) + NewLine;
   end;
   var Tail := Copy(Lines, Stop, Length(Lines));
+  if (Stop = 0) and (Text.Trim = '') then
+    Tail := [];
   if Length(Tail) > 0 then
     Result.After := string.Join(NewLine, Tail) + NewLine;
   for var Line in Copy(Lines, Start, Stop - Start) do

@@ -1296,7 +1296,7 @@ const
   LogFlags = ShowFlags + 'n|max-count= skip= # oneline pretty=? format= abbrev-commit ' +
       'no-abbrev-commit reverse merges no-merges first-parent all branches tags date= decorate=? ' +
       'no-decorate topo-order date-order count author= grep= since= until= parents ' +
-      'not';
+      'not show-signature no-show-signature';
 
 function FormatFrom(const Repo: TRepo; const Args: TArgs): TCommitFormat;
 begin
@@ -1319,6 +1319,8 @@ begin
     Dates.StartsWith('iso'),
     Args.Has('decorate') and (Args.Get('decorate') <> 'no')
   );
+  Result.ShowSignature := Args.Has('show-signature') or not Args.Has('no-show-signature') and
+      Repo.Config.GetBool('log.showsignature', False);
 end;
 
 // Whether options name references to start from

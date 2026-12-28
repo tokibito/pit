@@ -43,7 +43,9 @@ uses
   Pit.RefList,
   Pit.Refs,
   Pit.Revisions,
+  Pit.Signing,
   Pit.Status,
+  Pit.Trailers,
   Pit.Wild,
   Pit.WorkTree,
   System.Generics.Collections,
@@ -1076,11 +1078,21 @@ function RunTag(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'l|list a|annotate m|message= F|file= d|delete f|force n=?' + RefListFlags
+    'l|list a|annotate m|message= F|file= d|delete f|force n=? s|sign no-sign ' +
+        'u|local-user= v|verify e|edit cleanup=' + RefListFlags
   );
   var Repo := Context.Repo;
   var Names := Args.All;
   Result := 0;
+  if Args.Has('verify') then
+  begin
+    if Args.Has('format') then
+      raise EPit.CreateError('unknown option `format''', 129);
+    for var Name in Names do
+      if not VerifyTag(Repo, Name, True, False) then
+        Result := 1;
+    Exit;
+  end;
   if Args.Has('delete') then
   begin
     for var Name in Names do
@@ -1135,7 +1147,11 @@ begin
   var Exists := Repo.Refs.TryRead(Full, OldId);
   if Exists and not Args.Has('force') then
     raise EPit.CreateFmt('tag ''%s'' already exists', [Names[0]]);
-  if Args.Has('annotate') or Args.Has('message') or Args.Has('file') then
+  var IsAnnotated := Args.Has('annotate') or Args.Has('message') or Args.Has('file');
+  var IsSigned := Args.Has('sign') or Args.Has('local-user') or
+      not Args.Has('no-sign') and (Repo.Config.GetBool('tag.gpgsign', False) or
+      IsAnnotated and Repo.Config.GetBool('tag.forcesignannotated', False));
+  if IsAnnotated or IsSigned then
   begin
     var Message := '';
     for var Text in Args.GetAll('message') do
@@ -1145,22 +1161,35 @@ begin
       Message := Message + Chomp(Text) + NewLine;
     end;
     if Args.Has('file') then
-      Message := ReadText(Context.FullPath(Args.Get('file')))
-    else if not Args.Has('message') then
-      Message := EditText(Repo, Repo.GitPath('TAG_EDITMSG'), '');
-    Message := CleanMessage(Message, not Args.Has('message') and not Args.Has('file'));
+      Message := ReadText(Context.FullPath(Args.Get('file')));
+    var Edited := Args.Has('edit') or not Args.Has('message') and not Args.Has('file');
+    var Comment := CommentChar(Repo.Config, Message);
+    if Edited then
+    begin
+      var Hint := NewLine + 'Write a message for tag:'#10'  ' + Names[0] +
+          #10'Lines starting with ''' + Comment + ''' will be ignored.'#10;
+      if Args.Get('cleanup') = 'whitespace' then
+        Hint := Hint.Replace('ignored.', 'kept; you may remove them yourself if you want to.');
+      // The hint is only for an empty message
+      if Message = '' then
+        Message := NewLine + CommentLines(Hint, Comment)
+      else
+        Message := Chomp(Message);
+      Message := EditText(Repo, Repo.GitPath('TAG_EDITMSG'), Message);
+    end;
+    Message := CleanUp(Message, ParseCleanup(Args.Get('cleanup'), True), Comment);
     if (Message = '') and not Args.Has('message') then
       raise EPit.Create('no tag message?');
     var Kind: TObjectKind;
     var Size: Integer;
     Repo.Objects.TryHead(Id, Kind, Size);
-    Id := Repo.Objects.Write(
-      TObjectKind.Tag,
-      BytesOf(
-        'object ' + Id.ToHex + #10'type ' + KindNames[Kind] + #10'tag ' + Names[0] +
-            #10'tagger ' + Repo.CommitterIdent + #10#10 + Message
-      )
+    var Data := BytesOf(
+      'object ' + Id.ToHex + #10'type ' + KindNames[Kind] + #10'tag ' + Names[0] +
+          #10'tagger ' + Repo.CommitterIdent + #10#10 + Message
     );
+    if IsSigned then
+      Data := SignTag(Repo, Data, Args.Get('local-user'));
+    Id := Repo.Objects.Write(TObjectKind.Tag, Data);
   end;
   if Args.Has('force') then
     Repo.Refs.Update(Full, Id, '')
