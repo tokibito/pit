@@ -214,13 +214,7 @@ begin
   begin
     for var Entry in Fresh.ToArray do
       Index.Put(Entry);
-    try
-      Index.Save;
-    except
-      // Only a cache: another process may hold the lock, or the directory may be read-only
-      on Exception do
-        Fresh.Clear;
-    end;
+    Index.SaveRefreshed;
   end;
   Result := Found.ToArray;
 end;

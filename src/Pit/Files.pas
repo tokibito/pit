@@ -55,15 +55,22 @@ procedure MakeLink(const Target, Path: string);
 function ReadLink(const Path: string): string;
 
 type
-  // Holds PATH.lock while a file is replaced, as git does
+  // Holds PATH.lock, as git does. What the new contents of the file are based on has to be read
+  // while the lock is held: what another process writes between the two would be lost.
   TLockFile = class(TRefObject)
   private
     FPath: string;
     FHeld: Boolean;
   public
-    constructor Create(const Path: string);
+    // Tries again for Timeout milliseconds while another process has the lock; without end when
+    // it is negative
+    constructor Create(const Path: string; Timeout: Integer = 0);
     destructor Destroy; override;
-    procedure Commit(const Contents: TBytes);
+    // Replaces the file, which gives the lock back. Returns the state of the new file, whose ctime
+    // still changes.
+    function Commit(const Contents: TBytes): TFileState;
+    // Replaces the file and keeps the lock
+    procedure Replace(const Contents: TBytes);
     procedure Release;
   end;
 
@@ -71,6 +78,7 @@ implementation
 
 uses
   Puy.OS,
+  Puy.Random,
   System.Classes,
   System.IOUtils;
 
@@ -244,23 +252,47 @@ end;
 
 { TLockFile }
 
-constructor TLockFile.Create(const Path: string);
+constructor TLockFile.Create(const Path: string; Timeout: Integer);
+const
+  MaxMissing = 10;
 begin
   inherited Create;
   FPath := Path;
-  MakeDirectories(ParentOf(Path));
-  try
-    // One step with the check, so that only one process gets the lock
-    TFile.Open(Path + '.lock', TFileMode.fmCreateNew).Close;
-  except
-    on E: EInOutError do
-    begin
-      if E.ErrorKind = TIOErrorKind.ekAlreadyExists then
-        raise EPit.CreateFmt('Unable to create ''%s.lock'': File exists.', [Path]);
-      raise;
+  var Waited := 0;
+  var Missing := 0;
+  var Random: TRandom := nil;
+  while not FHeld do
+  begin
+    MakeDirectories(ParentOf(Path));
+    try
+      // One step with the check, so that only one process gets the lock
+      TFile.Open(Path + '.lock', TFileMode.fmCreateNew).Close;
+      FHeld := True;
+    except
+      on E: EInOutError do
+        if E.ErrorKind = TIOErrorKind.ekAlreadyExists then
+        begin
+          if (Timeout >= 0) and (Waited >= Timeout) then
+            raise EPit.CreateFmt('Unable to create ''%s.lock'': File exists.', [Path]);
+        end
+        else
+        begin
+          // Another process may have removed the directory while it was empty
+          Inc(Missing);
+          if (E.ErrorKind <> TIOErrorKind.ekNotFound) or (Missing > MaxMissing) then
+            raise;
+        end;
     end;
+    if FHeld then
+      Break;
+    // Different times, so that processes that wait do not stay in step
+    if Random = nil then
+      Random := TRandom.Create;
+    var Pause := Random.Next(1, 10);
+    Sleep(Cardinal(Pause));
+    if Timeout >= 0 then
+      Inc(Waited, Pause);
   end;
-  FHeld := True;
 end;
 
 destructor TLockFile.Destroy;
@@ -269,11 +301,18 @@ begin
   inherited Destroy;
 end;
 
-procedure TLockFile.Commit(const Contents: TBytes);
+function TLockFile.Commit(const Contents: TBytes): TFileState;
 begin
   TFile.WriteAllBytes(FPath + '.lock', Contents);
+  // Once it has its name, another process can already have replaced it
+  Result := StateOf(FPath + '.lock');
   TFileSystem.Host.Rename(FPath + '.lock', FPath);
   FHeld := False;
+end;
+
+procedure TLockFile.Replace(const Contents: TBytes);
+begin
+  WriteFile(FPath, Contents);
 end;
 
 procedure TLockFile.Release;

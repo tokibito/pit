@@ -225,7 +225,7 @@ function RunReadTree(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, 'empty');
   var Repo := Context.Repo;
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   Index.Clear;
   for var Name in Args.Free do
   begin
@@ -445,7 +445,7 @@ function RunUpdateIndex(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, 'add remove cacheinfo refresh force-remove q');
   var Repo := Context.Repo;
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Names := Args.All;
   if Args.Has('cacheinfo') then
   begin
@@ -620,9 +620,10 @@ begin
   var OldAt := 2;
   if Args.Has('d') then
     OldAt := 1;
-  if Length(Names) > OldAt then
+  var HasExpected := Length(Names) > OldAt;
+  var Expected := TOid.Zero;
+  if HasExpected then
   begin
-    var Expected := TOid.Zero;
     if Names[OldAt].Trim(['0']) <> '' then
       Expected := Resolve(Repo, Names[OldAt]);
     if Expected <> Current then
@@ -631,8 +632,17 @@ begin
         [Name, Name, Current.ToHex, Expected.ToHex]
       );
   end;
+  // The value is checked again once the reference is locked
   if Args.Has('d') then
-    Repo.Refs.Delete(Repo.Refs.FinalName(Name))
+    if HasExpected then
+      Repo.Refs.DeleteFrom(Repo.Refs.FinalName(Name), Expected)
+    else
+      Repo.Refs.Delete(Repo.Refs.FinalName(Name))
+  else if HasExpected then
+    if Args.Has('no-deref') then
+      Repo.Refs.UpdateDirectFrom(Name, Expected, Resolve(Repo, Names[1]), Args.Get('m'))
+    else
+      Repo.Refs.UpdateFrom(Name, Expected, Resolve(Repo, Names[1]), Args.Get('m'))
   else if Args.Has('no-deref') then
     Repo.Refs.UpdateDirect(Name, Resolve(Repo, Names[1]), Args.Get('m'))
   else

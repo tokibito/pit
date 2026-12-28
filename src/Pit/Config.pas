@@ -376,13 +376,20 @@ begin
     Result := Text.Split([NewLine]);
 end;
 
-procedure SaveLines(const Path: string; const Lines: TArray<string>);
+// Taken before the lines are loaded, so that no change of another process is lost
+function LockConfig(const Path: string): TLockFile;
+const
+  Timeout = 1000;
 begin
-  MakeDirectories(ParentOf(Path));
+  Result := TLockFile.Create(Path, Timeout);
+end;
+
+procedure SaveLines(const Lock: TLockFile; const Lines: TArray<string>);
+begin
   if Length(Lines) = 0 then
-    WriteText(Path, '')
+    Lock.Commit([])
   else
-    WriteText(Path, string.Join(NewLine, Lines) + NewLine);
+    Lock.Commit(BytesOf(string.Join(NewLine, Lines) + NewLine));
 end;
 
 procedure SetConfigValue(const Path, Key, Value: string; Add: Boolean);
@@ -391,6 +398,7 @@ begin
   var Section := Wanted.Substring(0, Wanted.LastIndexOf('.'));
   // Name as the user wrote it
   var Text := #9 + Key.Substring(Key.LastIndexOf('.') + 1) + ' = ' + QuoteValue(Value);
+  var Lock := LockConfig(Path);
   var Lines := LoadLines(Path);
   var After := -1;
   var Found := Default(TConfigLine);
@@ -411,13 +419,14 @@ begin
     Lines := Copy(Lines, 0, After + 1) + [Text] + Copy(Lines, After + 1, Length(Lines))
   else
     Lines := Lines + [HeaderOf(Section), Text];
-  SaveLines(Path, Lines);
+  SaveLines(Lock, Lines);
 end;
 
 function UnsetConfigValue(const Path, Key: string): Boolean;
 begin
   Result := False;
   var Wanted := NormalizeKey(Key);
+  var Lock := LockConfig(Path);
   var Lines := LoadLines(Path);
   var Parsed := ParseConfig(string.Join(NewLine, Lines), Path);
   for var I := High(Parsed) downto 0 do
@@ -427,12 +436,13 @@ begin
       Result := True;
     end;
   if Result then
-    SaveLines(Path, Lines);
+    SaveLines(Lock, Lines);
 end;
 
 function RemoveConfigSection(const Path, Section: string): Boolean;
 begin
   Result := False;
+  var Lock := LockConfig(Path);
   var Lines := LoadLines(Path);
   var Kept: TArray<string> := [];
   var Last := -1;
@@ -448,12 +458,13 @@ begin
       Kept := Kept + Copy(Lines, Item.First, Item.Last - Item.First + 1);
   end;
   if Result then
-    SaveLines(Path, Kept);
+    SaveLines(Lock, Kept);
 end;
 
 function RenameConfigSection(const Path, OldSection, NewSection: string): Boolean;
 begin
   Result := False;
+  var Lock := LockConfig(Path);
   var Lines := LoadLines(Path);
   for var Item in ParseConfig(string.Join(NewLine, Lines), Path) do
     if Item.IsHeader and (Item.Section = OldSection) then
@@ -462,7 +473,7 @@ begin
       Result := True;
     end;
   if Result then
-    SaveLines(Path, Lines);
+    SaveLines(Lock, Lines);
 end;
 
 end.

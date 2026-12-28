@@ -292,7 +292,7 @@ begin
         Reached.Free;
     end;
     if Kept.Count < Length(Entries) then
-      Repo.Refs.RewriteLog(Name, Kept.ToArray);
+      Repo.Refs.RewriteLog(Name, Entries, Kept.ToArray);
   end;
 end;
 

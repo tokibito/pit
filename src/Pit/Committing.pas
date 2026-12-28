@@ -13,6 +13,9 @@ type
   TCommitDetails = record
     Tree: TOid;
     Parents: TArray<TOid>;
+    // What HEAD was when the commit was prepared, or zero. A HEAD that has moved since is an error:
+    // the new commit would push out the ones of another process.
+    Head: TOid;
     Author: string;
     Message: string;
     // The start of the log entry, such as `commit (amend)`
@@ -107,10 +110,10 @@ begin
     Details.Message
   );
   Result := Repo.Objects.Write(TObjectKind.Commit, Data);
-  var IsInitial := Repo.HeadCommit.IsZero;
+  var IsInitial := Details.Head.IsZero;
   var Subject := ParseCommit(Result, Data).Subject;
   // Only the first line goes to the log
-  Repo.Refs.Update('HEAD', Result, Details.Action + ': ' + FirstLine(Subject));
+  Repo.Refs.UpdateFrom('HEAD', Details.Head, Result, Details.Action + ': ' + FirstLine(Subject));
   if Details.Verbose then
     ShowCommitted(Repo, Result, Details.ShowDate, IsInitial);
 end;

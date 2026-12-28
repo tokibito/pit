@@ -31,12 +31,14 @@ type
     Unmerged: TArray<string>;
     Untracked: TArray<string>;
     Ignored: TArray<string>;
+    // Without AIndex it is about the one in the file
     constructor Create(
       const ARepo: TRepo;
       const Spec: TPathSpec;
       ShowUntracked: Boolean;
       Mode: TUntrackedMode;
-      ShowIgnored: Boolean
+      ShowIgnored: Boolean;
+      const AIndex: TIndex = nil
     );
     function HasStaged: Boolean;
     // ForCommit is set when a commit fails because there is nothing to commit
@@ -104,13 +106,16 @@ constructor TStatus.Create(
   const Spec: TPathSpec;
   ShowUntracked: Boolean;
   Mode: TUntrackedMode;
-  ShowIgnored: Boolean
+  ShowIgnored: Boolean;
+  const AIndex: TIndex
 );
 begin
   inherited Create;
   FRepo := ARepo;
   ARepo.NeedWorkTree;
-  Index := TIndex.Create(ARepo.IndexPath, ARepo.WorkTree);
+  Index := AIndex;
+  if Index = nil then
+    Index := TIndex.Create(ARepo.IndexPath, ARepo.WorkTree);
   // As for a diff only the renames between the wanted paths count
   Staged := DiffTreeIndex(ARepo.Objects, ARepo.HeadTree, Index);
   if (Spec <> nil) and not Spec.IsEmpty then

@@ -94,7 +94,7 @@ begin
     Note('Nothing specified, nothing added.'#10'hint: Maybe you wanted to say ''git add .''?');
     Exit;
   end;
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, not Args.Has('dry-run'));
   var Tree := TWorkTree.Create(Repo);
   var Ignore := TIgnore.Create(Repo);
   var Spec := TPathSpec.Create(Repo, Names);
@@ -221,7 +221,7 @@ begin
   Repo.NeedWorkTree;
   if Length(Args.All) = 0 then
     raise EPit.Create('No pathspec was given. Which files should I remove?');
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, not Args.Has('dry-run'));
   var Tree := TWorkTree.Create(Repo);
   var Spec := TPathSpec.Create(Repo, Args.All);
   var Paths := TVec<string>.Create;
@@ -339,7 +339,7 @@ begin
   var Names := Args.All;
   if Length(Names) < 2 then
     raise EPit.CreateError('usage: pit mv [-f] <source>... <destination>', 129);
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, not Args.Has('dry-run'));
   var LastName := Names[High(Names)];
   var Target := RepoPath(Repo, LastName);
   var IntoDirectory := IsDirectory(Repo.FullPath(Target));
@@ -567,7 +567,7 @@ begin
   if Amend and (Operation = TOperation.CherryPicking) then
     raise EPit.Create('You are in the middle of a cherry-pick -- cannot amend.');
 
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Tree := TWorkTree.Create(Repo);
   var Silent: TProc<string> :=
       procedure(Text: string)
@@ -628,6 +628,7 @@ begin
   end;
 
   var Details := Default(TCommitDetails);
+  Details.Head := Head;
   Details.Tree := WriteTreeOf(Committed, Repo.Objects);
   var Old: TCommit := nil;
   if Amend then
@@ -645,33 +646,8 @@ begin
     // The first commit may not be empty either; an amended merge may
     if (Details.Tree = ParentTree) and (Length(Details.Parents) < 2) then
     begin
-      // The status tells about the index that would have been committed; the file then goes back to
-      // what it was
-      var Before: TBytes := [];
-      var HadIndex := IsFile(Repo.IndexPath);
-      var Changed := (Paths <> nil) or Args.Has('all');
-      if Changed then
-      begin
-        if HadIndex then
-          Before := ReadFile(Repo.IndexPath);
-        Index.Save;
-      end;
-      var GoBack: TProc :=
-          procedure
-          begin
-            if not Changed then
-              Exit;
-            if HadIndex then
-            begin
-              var Lock := TLockFile.Create(Repo.IndexPath);
-              Lock.Commit(Before);
-            end
-            else
-              RemoveFile(Repo.IndexPath);
-          end;
       if Amend then
       begin
-        GoBack();
         if Repo.Refs.HeadBranch <> '' then
           EmitLine('On branch ' + ShortRefName(Repo.Refs.HeadBranch));
         EmitLine('No changes');
@@ -683,17 +659,23 @@ begin
         Exit(1);
       end;
       if not Args.Has('quiet') then
+        // Of the index that would have been committed
         TStatus.Create(
           Repo,
           TPathSpec.Create(Repo, []),
           True,
           TUntrackedMode.Normal,
-          False
+          False,
+          Index
         ).ShowLong(True);
-      GoBack();
       Exit(1);
     end;
   end;
+  // An index that stays as it is does not have to be locked while the user writes the message.
+  // Others may change it from now on: it must not be saved again.
+  var ChangesIndex := (Length(Paths) > 0) or Args.Has('all');
+  if not ChangesIndex and not Args.Has('dry-run') then
+    Index.Save;
 
   // The message
   var Message := '';
@@ -785,8 +767,9 @@ begin
       (Operation = TOperation.CherryPicking);
   if Args.Has('dry-run') then
     Exit(0);
-  Index.Save;
   MakeCommit(Repo, Details);
+  if ChangesIndex then
+    Index.Save;
   ClearOperation(Repo);
   Result := 0;
 end;
@@ -841,7 +824,7 @@ begin
     var Tree := Repo.HeadTree;
     if Target <> 'HEAD' then
       Tree := ResolveKind(Repo, Target, TObjectKind.Tree);
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     var Spec := TPathSpec.Create(Repo, Paths);
     var Files := TDictionary<string, TFileEntry>.Create;
     try
@@ -883,7 +866,7 @@ begin
   else
   begin
     Repo.NeedWorkTree;
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     var Checkout := TCheckout.Create(Repo, Index);
     if Args.Has('keep') then
     begin
