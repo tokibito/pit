@@ -36,8 +36,8 @@ type
     // The objects that have notes, in order
     function Ids: TArray<TOid>;
     function WriteTree: TOid;
-    // Stores a commit and moves the reference to it
-    procedure Save(const Message: string);
+    // Stores a commit and moves the reference to it. Author is the usual one when it is empty
+    procedure Save(const Message: string; const Author: string = '');
     property Tip: TOid read FTip;
   end;
 
@@ -204,15 +204,18 @@ begin
   Result := FRepo.Objects.Write(TObjectKind.Tree, BuildTree(Entries));
 end;
 
-procedure TNotes.Save(const Message: string);
+procedure TNotes.Save(const Message, Author: string);
 begin
+  var Who := Author;
+  if Who = '' then
+    Who := FRepo.AuthorIdent;
   var Parents: TArray<TOid> := [];
   if not FTip.IsZero then
     Parents := [FTip];
   var Data := BuildCommit(
     WriteTree,
     Parents,
-    FRepo.AuthorIdent,
+    Who,
     FRepo.CommitterIdent,
     Message + NewLine
   );

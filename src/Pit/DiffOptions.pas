@@ -43,8 +43,8 @@ type
     // The pattern is for the lines that changed (`-G`)
     FInLines: Boolean;
     FShowsAll: Boolean;
-    // Submodules do not count at all
-    FSkipsModules: Boolean;
+    // What --ignore-submodules says
+    FIgnored: string;
     FOrder: TArray<string>;
     function HasText(const Change: TChange; const ReadNew: TContentReader): Boolean;
     function Search(const Changes: TArray<TChange>; const ReadNew: TContentReader): TArray<
@@ -98,6 +98,7 @@ uses
   Pit.Platform,
   Pit.Revisions,
   Pit.Rewrites,
+  Pit.Submodules,
   Pit.Wild,
   Pit.WordDiff,
   System.Classes,
@@ -513,7 +514,7 @@ begin
       FPattern := TPattern.Create(FText, TPatternKind.Fixed, IgnoreCase);
   end;
   FShowsAll := Args.Has('pickaxe-all');
-  FSkipsModules := IgnoreInSubmodules(Args) = 'all';
+  FIgnored := IgnoreInSubmodules(Args);
   var OrderFile := Args.Get('O', ARepo.Config.Get('diff.orderfile'));
   if OrderFile <> '' then
   begin
@@ -586,6 +587,8 @@ function TChangeFilter.Search(
 begin
   if (FPattern = nil) and FObject.IsZero then
     Exit(Changes);
+  if FPattern <> nil then
+    PrefetchChanges(FRepo.Objects, Changes, not Assigned(ReadNew));
   Result := [];
   for var Change in Changes do
     if not FObject.IsZero and ((Change.OldId = FObject) or (Change.NewId = FObject)) or
@@ -659,13 +662,17 @@ function TChangeFilter.Apply(
 ): TArray<TChange>;
 begin
   Result := Changes;
-  if FSkipsModules then
-  begin
-    Result := [];
-    for var Change in Changes do
-      if (Change.OldMode <> ModeSubmodule) and (Change.NewMode <> ModeSubmodule) then
-        Result := Result + [Change];
-  end;
+  // A submodule can be left out altogether
+  for var Change in Changes do
+    if (Change.OldMode = ModeSubmodule) or (Change.NewMode = ModeSubmodule) then
+      if IgnoreFor(FRepo, Change.Path, FIgnored, 'untracked') = 'all' then
+      begin
+        var Left: TArray<TChange> := [];
+        for var Item in Result do
+          if Item.Path <> Change.Path then
+            Left := Left + [Item];
+        Result := Left;
+      end;
   if FOptions.Relative <> '' then
   begin
     Result := [];

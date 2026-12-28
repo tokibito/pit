@@ -40,6 +40,9 @@ const
   ModulesFile = '.gitmodules';
 
 // Names become directories below modules/, so they may not lead out of there
+// Which changes in a submodule do not count: none, untracked, dirty or all. Given is what the user
+// has said, or empty for the settings
+function IgnoreFor(const Repo: TRepo; const Path, Given, Default_: string): string;
 function IsSafeSubmoduleName(const Name: string): Boolean;
 // What is wrong with the text of a .gitmodules file, as `gitmodulesName: ...` for fsck
 function ProblemsOfModules(const Text: string): TArray<string>;
@@ -454,7 +457,6 @@ end;
 
 { How their files stand }
 
-// Which changes in it do not count: none, untracked, dirty or all
 function IgnoreFor(const Repo: TRepo; const Path, Given, Default_: string): string;
 begin
   Result := Given;
@@ -640,7 +642,10 @@ begin
   if Options.Submodule = 'log' then
   begin
     for var Line in Pair.Lines do
-      EmitLine(Line);
+      if Line.StartsWith('  <') then
+        EmitLine(Options.Paint('diff.old', Line))
+      else
+        EmitLine(Options.Paint('diff.new', Line));
     Exit;
   end;
   // The files of the submodule, with its path in front of theirs
@@ -669,6 +674,11 @@ begin
   var Lower := Options;
   Lower.OldPrefix := Options.OldPrefix + Path + '/';
   Lower.NewPrefix := Options.NewPrefix + Path + '/';
+  // These are about the files of the outer repository
+  Lower.ReadOld := nil;
+  Lower.KnownId := nil;
+  Lower.Remarks := nil;
+  Lower.Relative := '';
   Changes := DetectRenames(Inner.Objects, Changes, DefaultRenameScore, True, nil, Reader);
   Pit.Patch.ShowChanges(Inner, Changes, Lower, Reader);
 end;

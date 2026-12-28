@@ -595,12 +595,17 @@ begin
   RunPostCommit(FRepo, How = TMessageWay.Edited);
   if InPlace then
   begin
+    // With an editor it is `git commit` that does it, which has set the author
+    var Writer := '';
+    if How = TMessageWay.Edited then
+      Writer := Details.Author;
     RewriteNotes(
       FRepo,
       'amend',
       'Notes added by ''git commit --amend''',
       [Old],
-      [NewId]
+      [NewId],
+      Writer
     );
     RunPostRewrite(FRepo, 'amend', [Old], [NewId]);
   end;

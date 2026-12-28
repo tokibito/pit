@@ -10,10 +10,12 @@ uses
 
 // Command is `amend`, `rebase` or another name in `notes.rewrite.COMMAND`. Does nothing unless the
 // settings name references. Message is the one of the commits with the notes.
+// Author is the one of these commits, or empty for the usual one.
 procedure RewriteNotes(
   const Repo: TRepo;
   const Command, Message: string;
-  const OldIds, NewIds: TArray<TOid>
+  const OldIds, NewIds: TArray<TOid>;
+  const Author: string = ''
 );
 // Both notes with an empty line in between
 function JoinNotes(const Old, New: string): string;
@@ -94,7 +96,8 @@ end;
 procedure RewriteNotes(
   const Repo: TRepo;
   const Command, Message: string;
-  const OldIds, NewIds: TArray<TOid>
+  const OldIds, NewIds: TArray<TOid>;
+  const Author: string
 );
 begin
   if not Repo.Config.GetBool('notes.rewrite.' + Command, True) then
@@ -143,7 +146,7 @@ begin
       Notes.Put(NewIds[I], Item);
     end;
     if HasNotes then
-      Notes.Save(Message);
+      Notes.Save(Message, Author);
   end;
 end;
 

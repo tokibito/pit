@@ -685,7 +685,9 @@ begin
         'amend',
         'Notes added by ''git commit --amend''',
         [Head],
-        [Id]
+        [Id],
+        // git has set the author of the commit for all it does
+        Details.Author
       );
     if Amend and not Args.Has('no-post-rewrite') then
       RunPostRewrite(Repo, 'amend', [Head], [Id]);

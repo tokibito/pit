@@ -40,6 +40,7 @@ type
     function HeaderOf(const Name: string): string;
     function PersonField(const Name, Role, Part, Option: string): TFieldValue;
     function ContentsField(const Name, Option: string): string;
+    function SignatureField(const Option: string): string;
     function NameField(const Full, Option: string): string;
     function TrackField(const Item: TRef; IsPush: Boolean; const Option: string): string;
   public
@@ -70,6 +71,7 @@ uses
   Pit.Output,
   Pit.Revisions,
   Pit.ShortLog,
+  Pit.Signing,
   Pit.TrailerText,
   Puy.Time,
   System.Generics.Collections,
@@ -405,6 +407,30 @@ begin
   end;
 end;
 
+// What the program for signatures says about a commit
+function TRefFormat.SignatureField(const Option: string): string;
+begin
+  Result := '';
+  case Option of
+    '', 'grade', 'signer', 'key', 'fingerprint', 'primarykeyfingerprint', 'trustlevel': ;
+  else
+    raise EPit.CreateFmt('unrecognized %%(signature) argument: %s', [Option]);
+  end;
+  if FObject.Kind <> TObjectKind.Commit then
+    Exit;
+  var Check := CheckCommit(FRepo, FObjectId);
+  case Option of
+    'grade': Result := Check.Status;
+    'signer': Result := Check.Signer;
+    'key': Result := Check.Key;
+    'fingerprint': Result := Check.Fingerprint;
+    'primarykeyfingerprint': Result := Check.PrimaryFingerprint;
+    'trustlevel': Result := TrustName(Check.Trust);
+  else
+    Result := Check.Output;
+  end;
+end;
+
 function TRefFormat.ContentsField(const Name, Option: string): string;
 begin
   Result := '';
@@ -736,6 +762,7 @@ begin
       Result := PersonField(Name, Name, '', Option);
     'subject', 'body', 'contents', 'trailers':
       Result.Text := ContentsField(Name, Option);
+    'signature': Result.Text := SignatureField(Option);
   else
     for var Role in ['author', 'committer', 'tagger', 'creator'] do
       for var Part in ['name', 'email', 'date'] do

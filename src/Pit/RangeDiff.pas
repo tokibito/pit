@@ -328,6 +328,14 @@ begin
       end;
     end;
   end;
+  // Of ways that cost the same the one with more pairs wins
+  for var I := 0 to N - 1 do
+    for var J := 0 to N - 1 do
+    begin
+      Cost[I][J] := Cost[I][J] * (N + 1);
+      if (I <= High(Old)) and (J <= High(New)) then
+        Dec(Cost[I][J]);
+    end;
   var Chosen := Assign(Cost);
   for var I := 0 to High(Old) do
     if (Old[I].Other < 0) and (Chosen[I] <= High(New)) then

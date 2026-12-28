@@ -143,6 +143,7 @@ begin
   var Options := TShowOptions.Default;
   Options.Patch := True;
   Options.Colors := Colors;
+  Options.Submodule := Repo.Config.Get('diff.submodule', 'short');
   Options.OldPrefix := OldPrefix;
   Options.NewPrefix := NewPrefix;
   var Reader: TContentReader := nil;

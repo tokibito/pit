@@ -31,6 +31,7 @@ uses
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Signing,
   Pit.Submodules,
   Pit.Wild,
   Pit.WorkTree,
@@ -171,7 +172,7 @@ end;
 
 function RunCommitTree(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'p= m= F=');
+  var Args := TArgs.Create(Context.Arguments, 'p= m= F= S|gpg-sign=? no-gpg-sign');
   var Repo := Context.Repo;
   if Length(Args.Free) <> 1 then
     raise EPit.CreateError('must give exactly one tree', 128);
@@ -203,6 +204,9 @@ begin
   else if not Args.Has('m') then
     Message := TextOf(ReadInput);
   var Data := BuildCommit(Tree, Parents, Repo.AuthorIdent, Repo.CommitterIdent, Message);
+  // commit.gpgSign is not for this command
+  if Args.Has('gpg-sign') then
+    Data := SignCommit(Repo, Data, Args.Get('gpg-sign'));
   EmitLine(Repo.Objects.Write(TObjectKind.Commit, Data).ToHex);
   Result := 0;
 end;
