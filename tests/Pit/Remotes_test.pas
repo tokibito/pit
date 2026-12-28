@@ -6,6 +6,7 @@ implementation
 
 uses
   Pit.Harness,
+  Pit.Platform,
   Pit.Server,
   Puy.Testing,
   System.NetEncoding,
@@ -348,7 +349,10 @@ begin
   Outcome := Net.Box.Pit('', ['clone', '-q', Url, 'r']);
   Assert(Outcome.Error.Contains('could not read Username for ''' + Net.Server.Url + ''''));
   // The file that curl reads too
-  Net.Box.WriteFile('home/.netrc', 'machine 127.0.0.1'#10'login me'#10'password p@ss'#10);
+  var NetrcName := '.netrc';
+  if IsWindows then
+    NetrcName := '_netrc';
+  Net.Box.WriteFile('home/' + NetrcName, 'machine 127.0.0.1'#10'login me'#10'password p@ss'#10);
   Must(Net.Box.Pit('', ['clone', '-q', Url, 'r']), 'clone with .netrc');
 end;
 
