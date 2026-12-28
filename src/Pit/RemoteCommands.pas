@@ -970,8 +970,6 @@ begin
     EmitLine(Settings.Url);
     Exit;
   end;
-  if (Length(Names) = 0) and not Args.Has('quiet') then
-    Note('From ' + Settings.Url);
   var Options := DefaultOptions;
   Options.Program_ := Args.Get('upload-pack', Settings.UploadPack);
   Options.Proxy := Settings.Proxy;
@@ -990,6 +988,8 @@ begin
   var Remote := OpenRemote(Settings.Url, Start, Config, Options);
   var Refs := Remote.ListRefs(False, Prefixes);
   Remote.Close;
+  if (Length(Names) = 0) and not Args.Has('quiet') then
+    Note('From ' + Settings.Url);
 
   var Lines := TVec<TRemoteRef>.Create;
   for var Item in Refs do

@@ -8,6 +8,7 @@ uses
   Pit.Harness,
   Pit.Server,
   Puy.Testing,
+  System.NetEncoding,
   System.SysUtils;
 
 type
@@ -305,6 +306,135 @@ begin
   Must(Net.Box.Pit('', ['clone', '-q', 'http://me:p%40ss@' + Address + '/p.git', 'yes']), 'clone');
   // It is not in what others may see
   Assert(not Net.Box.ReadFile('yes/.git/logs/HEAD').Contains('p%40ss'));
+end;
+
+function BasicOf(const Credential: string): string;
+begin
+  Result := 'Basic ' + TNetEncoding.Base64.Encode(Credential);
+end;
+
+[Test]
+procedure AsksHelpersForThePassword;
+begin
+  var Net := TNet.Create;
+  Net.MakeSource;
+  Net.Server.Password := 'me:p@ss';
+  var Url := Net.Server.Url + '/p.git';
+  var Stored := Url.Replace('http://', 'http://me:p%40ss@').Replace(':' + Url.Split([':'])[2],
+    '%3a' + Url.Split([':'])[2]);
+  Net.Box.WriteFile('home/.git-credentials', Stored.Replace('/p.git', '') + #10);
+  Must(
+    Net.Box.Pit('', ['-c', 'credential.helper=store', 'clone', '-q', Url, 'p']),
+    'clone with the store'
+  );
+  // One that is wrong is forgotten, and one that is right is kept
+  var Helper := '!f() { echo "$1" >> ' + Net.Box.PathOf('calls') +
+      '; [ $1 = get ] && echo username=me && echo password=$PW; }; f';
+  Net.Box.SetVariable('PW', 'wrong');
+  var Outcome := Net.Box.Pit('', ['-c', 'credential.helper=' + Helper, 'clone', '-q', Url, 'q']);
+  Assert(Outcome.Code = 128);
+  Assert(Outcome.Error.Contains('Authentication failed'));
+  Assert(not Outcome.Error.Contains('wrong'));
+  Assert(Net.Box.ReadFile('calls') = 'get'#10'erase'#10);
+  Net.Box.SetVariable('PW', 'p@ss');
+  Must(
+    Net.Box.Pit('', ['-c', 'credential.helper=' + Helper, 'clone', '-q', Url, 'q']),
+    'clone with a helper'
+  );
+  Assert(Net.Box.ReadFile('calls') = 'get'#10'erase'#10'get'#10'store'#10);
+  // Without any the message of git
+  Outcome := Net.Box.Pit('', ['clone', '-q', Url, 'r']);
+  Assert(Outcome.Error.Contains('could not read Username for ''' + Net.Server.Url + ''''));
+  // The file that curl reads too
+  Net.Box.WriteFile('home/.netrc', 'machine 127.0.0.1'#10'login me'#10'password p@ss'#10);
+  Must(Net.Box.Pit('', ['clone', '-q', Url, 'r']), 'clone with .netrc');
+end;
+
+[Test]
+procedure KeepsThePasswordFromOtherServers;
+begin
+  var Net := TNet.Create;
+  Net.MakeSource;
+  var Other := TGitServer.Create(Net.Box.Root);
+  try
+    Net.Server.RedirectFrom := '/moved/';
+    Net.Server.RedirectTo := Other.Url + '/';
+    var Url := Net.Server.Url.Replace('http://', 'http://me:secret@') + '/moved/p.git';
+    var Outcome := Net.Box.Pit(
+      '',
+      [
+        '-c',
+        'http.extraHeader=Authorization: Basic abc',
+        '-c',
+        'http.extraHeader=X-Extra: 1',
+        'clone',
+        Url,
+        'p'
+      ]
+    );
+    Must(Outcome, 'clone');
+    Assert(Outcome.Error.Contains('warning: redirecting to ' + Other.Url + '/p.git/'));
+    Assert(Net.Server.Authorizations[0] = 'Basic abc');
+    for var Text in Other.Authorizations do
+      Assert(Text = '');
+    Assert(Other.Extras[0].StartsWith('1|'));
+    Assert(Net.Box.Pit('', ['clone', '-q', Url, 'q']).Code = 0);
+    Assert(Net.Server.Authorizations[High(Net.Server.Authorizations)] = BasicOf('me:secret'));
+    for var Text in Other.Authorizations do
+      Assert(Text = '');
+    Assert(
+      Net.Box.Pit('', ['-c', 'http.followRedirects=false', 'clone', '-q', Url, 'r']).Code = 128
+    );
+  finally
+    Other.Stop;
+  end;
+end;
+
+[Test]
+procedure SendsLargePacksInChunks;
+begin
+  var Net := TNet.Create;
+  Net.MakeSource;
+  CloneBoth(Net, []);
+  for var Side in Sides do
+    Net.Box.WriteFile(Side + '/big', StringOfChar('x', 5000) + 'y');
+  Net.Both('add big');
+  Net.Both('commit -q -m big');
+  Must(Net.Box.Pit('p', ['-c', 'http.postBuffer=100', 'push', '-q']), 'push');
+  Assert(Net.Server.Extras[High(Net.Server.Extras)] = '||chunked');
+  Must(Net.Box.Git('g', ['push', '-q']), 'push');
+  Net.Compare;
+  // A long request is compressed
+  for var I := 1 to 60 do
+    Net.Box.Git('p', ['commit', '-q', '--allow-empty', '-m', I.ToString]);
+  for var I := 1 to 30 do
+  begin
+    Net.Box.Git('source', ['commit', '-q', '--allow-empty', '-m', I.ToString]);
+    Net.Box.Git('source', ['branch', 'b' + I.ToString]);
+  end;
+  Must(Net.Box.Git('source', ['push', '-q', '../p.git', 'refs/heads/b*:refs/heads/b*']), 'push');
+  Must(Net.Box.Pit('p', ['fetch', '-q']), 'fetch');
+  Assert(Net.Server.Extras[High(Net.Server.Extras)] = '|gzip|');
+  Must(Net.Box.Git('p', ['fsck', '--strict']), 'fsck');
+end;
+
+[TestCase(False)]
+[TestCase(True)]
+procedure LimitsTheHistory(OnlyVersion0: Boolean);
+begin
+  var Net := TNet.Create;
+  Net.Server.OnlyVersion0 := OnlyVersion0;
+  Net.MakeSource;
+  CloneBoth(Net, ['--depth', '2']);
+  Net.Compare;
+  Net.Both('fetch --deepen 1');
+  Net.Both('log --oneline');
+  Net.CommitAtServers('b', 'new');
+  Net.Both('fetch');
+  Net.Compare;
+  Net.Both('fetch --unshallow');
+  Net.Both('log --oneline origin/main');
+  Net.Both('rev-parse --is-shallow-repository');
 end;
 
 [Test]
