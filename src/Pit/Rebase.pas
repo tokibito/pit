@@ -1370,7 +1370,15 @@ begin
   var Branch := Load('head-name').Trim;
   var OldId := TOid.Parse(Load('orig-head').Trim);
   var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree, True);
-  TCheckout.Create(FRepo, Index).Force(FRepo.Objects.ReadCommit(OldId).Tree);
+  try
+    TCheckout.Create(FRepo, Index).GoBack(FRepo.Objects.ReadCommit(OldId).Tree);
+  except
+    on E: EPit do
+    begin
+      Note(E.Prefix + E.Message);
+      raise EPit.Create('could not move back to ' + OldId.ToHex);
+    end;
+  end;
   Index.Save;
   var Head := FRepo.HeadCommit;
   if Branch.StartsWith('refs/') then
@@ -1520,14 +1528,14 @@ begin
   LoadTodo;
   FAt := -1;
   var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree, True);
-  TCheckout.Create(FRepo, Index).Force(FRepo.HeadTree);
+  TCheckout.Create(FRepo, Index).GoBack(FRepo.HeadTree);
   Index.Save;
   ClearOperation(FRepo);
   ForgetConflicts(FRepo);
   var Chain := Chomp(Load('current-fixups')).Split([NewLine]);
   if (Load('current-fixups') <> '') and (Load('amend').Trim = FRepo.HeadCommit.ToHex) then
   begin
-    AppendText(PathOf('rewritten-pending'), Load('stopped-sha').Trim + NewLine);
+    var Skipped := Load('stopped-sha').Trim + NewLine;
     if not Following.IsMelt then
     begin
       // The one that is skipped was to be the last one of several
@@ -1541,13 +1549,22 @@ begin
         var How := TMessageWay.Cleaned;
         if not OnlyFixups then
           How := TMessageWay.Edited;
-        MakePicked(Head.Tree, Head.Author, Message, 'continue', True, not OnlyFixups, [], How);
+        try
+          MakePicked(Head.Tree, Head.Author, Message, 'continue', True, not OnlyFixups, [], How);
+        except
+          // The editor has failed: the commit is there, and the message can still be changed
+          RemoveFile(FRepo.GitPath('MERGE_MSG'));
+          Save('current-fixups', string.Join(NewLine, Copy(Chain, 0, High(Chain))));
+          raise;
+        end;
       end;
+      AppendText(PathOf('rewritten-pending'), Skipped);
       ClearChain;
       FlushRewritten;
     end
     else
     begin
+      AppendText(PathOf('rewritten-pending'), Skipped);
       // The others go on without its message
       if Length(Chain) > 1 then
       begin

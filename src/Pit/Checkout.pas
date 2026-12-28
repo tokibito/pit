@@ -17,7 +17,7 @@ type
   TIgnoreTest = reference to function(const Path: string; IsDirectory: Boolean): Boolean;
 
   // The words of the messages
-  TCheckoutReason = (ByCheckout, ByMerge, ByReset);
+  TCheckoutReason = (ByCheckout, ByMerge, ByReset, ByGoingBack);
 
   TCheckout = class(TRefObject)
   private
@@ -50,6 +50,8 @@ type
     );
     // Makes the index and the tracked files equal to the tree. Local changes are lost.
     procedure Force(const NewTree: TOid);
+    // As Force, but raises before the first change when an untracked file would be lost
+    procedure GoBack(const NewTree: TOid);
     // Sets the index to the tree and leaves the files alone
     procedure ResetIndex(const NewTree: TOid);
     // Raises when files that are neither tracked nor ignored are at one of the paths
@@ -216,6 +218,11 @@ begin
   begin
     Operation := 'merge';
     Before := 'merge';
+  end
+  else if Reason = TCheckoutReason.ByGoingBack then
+  begin
+    Operation := 'reset';
+    Before := 'reset';
   end;
   var Text := '';
   if FDirty.Count > 0 then
@@ -338,6 +345,16 @@ begin
     ApplySparse;
   FIndex.MatchTrees(FRepo.Objects, NewTree);
   FIndex.ClearUndo;
+end;
+
+procedure TCheckout.GoBack(const NewTree: TOid);
+begin
+  var New: TArray<string> := [];
+  for var Item in FlattenTree(FRepo.Objects, NewTree) do
+    if (Item.Mode <> ModeSubmodule) and not FIndex.Contains(Item.Path) then
+      New := New + [Item.Path];
+  CheckUntracked(New, TCheckoutReason.ByGoingBack);
+  Force(NewTree);
 end;
 
 procedure TCheckout.Force(const NewTree: TOid);

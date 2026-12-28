@@ -114,6 +114,8 @@ type
 
 // The program under test: PIT_BIN, or the one `puy build` has made
 function PitProgram: string;
+// An editor that changes the file with a script of sed: `sed -i` has other arguments on macOS
+function SedInPlace(const Script: string): string;
 // PIT_TEST_FORMAT=sha256 makes all repositories with SHA-256
 function UsesSha256: Boolean;
 
@@ -125,6 +127,11 @@ uses
   Puy.Random,
   System.Generics.Collections,
   System.IOUtils;
+
+function SedInPlace(const Script: string): string;
+begin
+  Result := 'f() { sed ' + QuoteForShell(Script) + ' "$1" > "$1.new" && mv "$1.new" "$1"; }; f';
+end;
 
 function PitProgram: string;
 begin
