@@ -174,11 +174,13 @@ begin
     write 'd d/it''s a.r' 'abc\n'
     write a.r 'abc\n'
     write a.n 'x\n'
-    write a.b 'x\n'
     write a.x 'x\n'
     git add .
     git show :a.r
     git show :a.n
+    # Not in the index: git would run it again in `status` when the times are of the same second
+    git hash-object --path=x.b a.x
+    git hash-object --path=x.m a.x
     git commit -m one
     write a.r 'abcd\n'
     git diff
