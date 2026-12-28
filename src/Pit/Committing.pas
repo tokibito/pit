@@ -29,8 +29,8 @@ type
 function MakeCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
 // `[main 1234567] subject` and the changed files
 procedure ShowCommitted(const Repo: TRepo; const Id: TOid; ShowDate, IsInitial: Boolean);
-// Lets the user edit a text in an editor
-function EditText(const Repo: TRepo; const Path, Text: string): string;
+// Lets the user edit a text in an editor, which is the one of the configuration without a given one
+function EditText(const Repo: TRepo; const Path, Text: string; const Given: string = ''): string;
 // Removes what an unfinished merge, cherry-pick or revert has left
 procedure ClearOperation(const Repo: TRepo);
 
@@ -51,13 +51,14 @@ uses
 
 procedure ClearOperation(const Repo: TRepo);
 const
-  Names: array[0..5] of string = (
+  Names: array[0..6] of string = (
     'MERGE_HEAD',
     'MERGE_MSG',
     'MERGE_MODE',
     'CHERRY_PICK_HEAD',
     'REVERT_HEAD',
-    'SQUASH_MSG'
+    'SQUASH_MSG',
+    'AUTO_MERGE'
   );
 begin
   for var Name in Names do
@@ -112,17 +113,19 @@ begin
   );
   Result := Repo.Objects.Write(TObjectKind.Commit, Data);
   var IsInitial := Details.Head.IsZero;
-  var Subject := ParseCommit(Result, Data).Subject;
   // Only the first line goes to the log
-  Repo.Refs.UpdateFrom('HEAD', Details.Head, Result, Details.Action + ': ' + FirstLine(Subject));
+  var Title := FirstLine(Details.Message.TrimLeft([#10]));
+  Repo.Refs.UpdateFrom('HEAD', Details.Head, Result, Details.Action + ': ' + Title);
   if Details.Verbose then
     ShowCommitted(Repo, Result, Details.ShowDate, IsInitial);
 end;
 
-function EditText(const Repo: TRepo; const Path, Text: string): string;
+function EditText(const Repo: TRepo; const Path, Text, Given: string): string;
 begin
   WriteText(Path, Text);
-  var Editor := EnvVar('GIT_EDITOR');
+  var Editor := Given;
+  if Editor = '' then
+    Editor := EnvVar('GIT_EDITOR');
   if Editor = '' then
     Editor := Repo.Config.Get('core.editor', EnvVar('VISUAL'));
   if Editor = '' then

@@ -738,7 +738,7 @@ begin
   end;
   if Args.Has('patch') then
     Exit(RunCheckoutPatch(Repo, Source, Paths));
-  if (Length(Paths) = 0) and not Args.HasDashes then
+  if (Length(Paths) = 0) and (not Args.HasDashes or (Source <> '')) then
   begin
     if Source = '' then
       if Args.Has('force') or Args.Has('detach') then

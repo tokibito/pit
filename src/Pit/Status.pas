@@ -22,6 +22,7 @@ type
     procedure Header(ForCommit: Boolean);
     procedure TrackingLines(const Branch: string);
     procedure OperationLines;
+    function IsSplitting(const Folder: string): Boolean;
     procedure TodoLines(const Folder: string);
     procedure ShowPath(const Mark, Path: string);
   public
@@ -254,6 +255,17 @@ begin
     EmitLine(Text);
   end;
   OperationLines;
+  if IsFile(FRepo.GitPath('BISECT_LOG')) and IsFile(FRepo.GitPath('BISECT_START')) then
+  begin
+    var Place := ReadText(FRepo.GitPath('BISECT_START')).Trim;
+    var Id: TOid;
+    if TOid.TryParse(Place, Id) then
+      Place := FRepo.Objects.Abbreviate(Id);
+    Emit(
+      'You are currently bisecting, started from branch ''' + Place + '''.'#10 +
+          '  (use "git bisect reset" to get back to the original branch)'#10#10
+    );
+  end;
   if FRepo.HeadCommit.IsZero then
     if ForCommit then
       Emit(#10'Initial commit'#10#10)
@@ -280,6 +292,8 @@ begin
           var Id: TOid;
           if (Length(Words) > 1) and TOid.TryParse(Words[1], Id) then
             Words[1] := FRepo.Objects.Abbreviate(Id);
+          if (Length(Words) = 2) and TOid.TryParse(Line.Split([' '])[1], Id) then
+            Words := Words + [''];
           Result := Result + ['   ' + string.Join(' ', Words)];
         end;
       end;
@@ -315,21 +329,33 @@ begin
   end;
 end;
 
+procedure MergeLines(HasConflicts: Boolean);
+begin
+  if HasConflicts then
+    Emit(
+      'You have unmerged paths.'#10'  (fix conflicts and run "git commit")'#10 +
+          '  (use "git merge --abort" to abort the merge)'#10#10
+    )
+  else
+    Emit(
+      'All conflicts fixed but you are still merging.'#10 +
+          '  (use "git commit" to conclude merge)'#10#10
+    );
+end;
+
+function TStatus.IsSplitting(const Folder: string): Boolean;
+begin
+  if not IsFile(Folder + '/amend') or (Length(Staged) = 0) and (Length(Unstaged) = 0) then
+    Exit(False);
+  // The commit that is to be changed was taken back, and not all of it is made again
+  Result := ReadText(Folder + '/amend').Trim <> FRepo.HeadCommit.ToHex;
+end;
+
 procedure TStatus.OperationLines;
 begin
   var HasConflicts := Length(Index.UnmergedPaths) > 0;
   case CurrentOperation(FRepo) of
-    TOperation.Merging:
-      if HasConflicts then
-        Emit(
-          'You have unmerged paths.'#10'  (fix conflicts and run "git commit")'#10 +
-              '  (use "git merge --abort" to abort the merge)'#10#10
-        )
-      else
-        Emit(
-          'All conflicts fixed but you are still merging.'#10 +
-              '  (use "git commit" to conclude merge)'#10#10
-        );
+    TOperation.Merging: MergeLines(HasConflicts);
     TOperation.CherryPicking, TOperation.Reverting:
     begin
       var Name := 'cherry-pick';
@@ -359,14 +385,38 @@ begin
       if FRepo.Refs.HeadBranch = '' then
         EmitLine('interactive rebase in progress; onto ' + FRepo.Objects.Abbreviate(Onto));
       TodoLines(Folder);
+      if IsFile(FRepo.GitPath('MERGE_HEAD')) then
+      begin
+        // A merge that is made again
+        EmitLine('');
+        MergeLines(HasConflicts);
+        Exit;
+      end;
+      // Without a conflict it has stopped for the user to change something
+      var IsEditing := not HasConflicts and not IsFile(FRepo.GitPath('MERGE_MSG'));
+      var Text := 'You are currently rebasing';
+      if IsEditing then
+        if IsSplitting(Folder) then
+          Text := 'You are currently splitting a commit while rebasing'
+        else
+          Text := 'You are currently editing a commit while rebasing';
       if Branch.StartsWith('refs/heads/') then
-        EmitLine(
-          'You are currently rebasing branch ''' + ShortRefName(Branch) + ''' on ''' +
-              FRepo.Objects.Abbreviate(Onto) + '''.'
-        )
-      else
-        EmitLine('You are currently rebasing.');
-      if HasConflicts then
+        Text := Text + ' branch ''' + ShortRefName(Branch) + ''' on ''' +
+            FRepo.Objects.Abbreviate(Onto) + '''';
+      EmitLine(Text + '.');
+      if IsEditing then
+      begin
+        if IsSplitting(Folder) then
+          EmitLine('  (Once your working directory is clean, run "git rebase --continue")')
+        else
+        begin
+          EmitLine('  (use "git commit --amend" to amend the current commit)');
+          EmitLine(
+            '  (use "git rebase --continue" once you are satisfied with your changes)'
+          );
+        end;
+      end
+      else if HasConflicts then
         EmitLine('  (fix conflicts and then run "git rebase --continue")')
       else
         EmitLine('  (all conflicts fixed: run "git rebase --continue")');
@@ -504,7 +554,7 @@ begin
     )
   else if IsInitial then
     EmitLine('nothing to commit (create/copy files and use "git add" to track)')
-  else if CurrentOperation(FRepo) <> TOperation.Merging then
+  else if not IsFile(FRepo.GitPath('MERGE_HEAD')) then
     EmitLine('nothing to commit, working tree clean');
 end;
 

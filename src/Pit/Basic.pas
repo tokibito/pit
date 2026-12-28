@@ -30,7 +30,9 @@ uses
   Pit.PathSpec,
   Pit.Refs,
   Pit.Repo,
+  Pit.Rerere,
   Pit.Revisions,
+  Pit.Stash,
   Pit.Status,
   Pit.WorkTree,
   Puy.Console,
@@ -538,6 +540,8 @@ end;
 
 { commit }
 
+function RunCommit(const Context: TContext): Integer; forward;
+
 function ReadMessageFile(const Context: TContext; const Name: string): string;
 begin
   if Name <> '-' then
@@ -556,16 +560,117 @@ begin
       Result := Result + [TOid.Parse(Line)];
 end;
 
+// `commit -p`: the index is as it was before when the commit fails
+function CommitChosen(const Context: TContext; const Args: TArgs): Integer;
+begin
+  var Repo := Context.Repo;
+  if Args.Has('all') then
+    raise EPit.Create(
+      'options ''-a/--all'' and ''-p/--patch'' cannot be used together'
+    );
+  var Paths := Args.All;
+  var Rest: TArray<string> := [];
+  // The paths only say what to ask about
+  for var Text in Context.Arguments do
+  begin
+    if Text = '--' then
+      Break;
+    if (Text = '--patch') or (Text = '--interactive') or
+        TArray.Contains<string>(Args.Free, Text) then
+      Continue;
+    if Text.StartsWith('-') and not Text.StartsWith('--') and Text.Contains('p') and
+        ((Text.IndexOf('m') < 0) or (Text.IndexOf('p') < Text.IndexOf('m'))) then
+    begin
+      if Text <> '-p' then
+        Rest := Rest + [Text.Remove(Text.IndexOf('p'), 1)];
+      Continue;
+    end;
+    Rest := Rest + [Text];
+  end;
+  var Before: TBytes := [];
+  if IsFile(Repo.IndexPath) then
+    Before := ReadFile(Repo.IndexPath);
+  if Args.Has('interactive') then
+    RunAddInteractive(Context, Paths)
+  else
+    RunAddPatch(Context, Paths);
+  Context.Arguments := Rest;
+  Result := 1;
+  try
+    Result := RunCommit(Context);
+  finally
+    if Result <> 0 then
+    begin
+      var Lock := TLockFile.Create(Repo.IndexPath);
+      Lock.Commit(Before);
+    end;
+  end;
+end;
+
+type
+  // `--fixup` and `--squash`: a commit that `rebase --autosquash` melts into another one
+  TMelting = record
+    IsGiven: Boolean;
+    Target: TCommit;
+    // fixup, amend, reword or squash
+    Kind: string;
+  end;
+
+function MeltingOf(const Repo: TRepo; const Args: TArgs): TMelting;
+begin
+  Result := Default(TMelting);
+  if not Args.Has('fixup') and not Args.Has('squash') then
+    Exit;
+  if Args.Has('fixup') and Args.Has('squash') then
+    raise EPit.Create('options ''--squash'' and ''--fixup'' cannot be used together');
+  Result.IsGiven := True;
+  Result.Kind := 'squash';
+  var Name := Args.Get('squash');
+  if Args.Has('fixup') then
+  begin
+    Result.Kind := 'fixup';
+    Name := Args.Get('fixup');
+    if Args.Has('reuse-message') then
+      raise EPit.Create('options ''-C'' and ''--fixup'' cannot be used together');
+    if Args.Has('file') then
+      raise EPit.Create('options ''-F'' and ''--fixup'' cannot be used together');
+    if Name.Contains(':') then
+    begin
+      Result.Kind := Name.Substring(0, Name.IndexOf(':'));
+      if (Result.Kind <> 'amend') and (Result.Kind <> 'reword') then
+        raise EPit.CreateFmt('unknown option: --fixup=%s', [Name]);
+      Name := Name.Substring(Name.IndexOf(':') + 1);
+      if Args.Has('message') then
+        raise EPit.CreateFmt(
+          'options ''-m'' and ''--fixup:%s'' cannot be used together',
+          [Result.Kind]
+        );
+      if (Result.Kind = 'reword') and (Length(Args.All) > 0) then
+        raise EPit.CreateFmt(
+          'reword option of ''--fixup'' and path ''%s'' cannot be used together',
+          [Args.All[0]]
+        );
+    end;
+  end;
+  var Id: TOid;
+  if not TryResolveCommit(Repo, Name, Id) then
+    raise EPit.CreateFmt('could not lookup commit ''%s''', [Name]);
+  Result.Target := Repo.Objects.ReadCommit(Id);
+end;
+
 function RunCommit(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
     'm|message= F|file= a|all amend allow-empty allow-empty-message C|reuse-message= author= ' +
         'date= q|quiet n|no-verify e|edit no-edit i|include o|only s|signoff reset-author ' +
-        'dry-run v|verbose no-gpg-sign no-status'
+        'dry-run v|verbose no-gpg-sign no-status p|patch interactive fixup= squash='
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
+  if Args.Has('patch') or Args.Has('interactive') then
+    Exit(CommitChosen(Context, Args));
+  var Melt := MeltingOf(Repo, Args);
   var Head := Repo.HeadCommit;
   var Amend := Args.Has('amend');
   if Amend and Head.IsZero then
@@ -647,7 +752,11 @@ begin
   else if not Head.IsZero then
     Details.Parents := [Head] + MergeParents(Repo);
 
-  if not Args.Has('allow-empty') and (Operation <> TOperation.Merging) then
+  if Melt.Kind = 'reword' then
+    // Only the message is for the other commit
+    Details.Tree := Repo.HeadTree;
+  if not Args.Has('allow-empty') and (Melt.Kind <> 'reword') and
+      (Operation <> TOperation.Merging) then
   begin
     var ParentTree := EmptyTree;
     if Length(Details.Parents) > 0 then
@@ -702,6 +811,8 @@ begin
     Message := ReadMessageFile(Context, Args.Get('file'))
   else if Reused <> nil then
     Message := Reused.Message
+  else if Melt.IsGiven then
+    // The text below
   else if not Args.Has('message') then
   begin
     Edited := not Args.Has('no-edit');
@@ -709,6 +820,24 @@ begin
       Message := Old.Message
     else if IsFile(Repo.GitPath('MERGE_MSG')) then
       Message := ReadText(Repo.GitPath('MERGE_MSG'));
+  end;
+  if Melt.IsGiven then
+  begin
+    var Subject := Melt.Target.Subject;
+    if (Melt.Kind = 'fixup') or (Melt.Kind = 'squash') then
+    begin
+      if (Melt.Kind = 'squash') and (Message = '') then
+        Edited := not Args.Has('no-edit');
+      Message := Melt.Kind + '! ' + Subject + NewLine + NewLine + Message;
+    end
+    else
+    begin
+      Edited := not Args.Has('no-edit');
+      if Subject.StartsWith('amend! ') then
+        Message := Melt.Target.Message
+      else
+        Message := 'amend! ' + Subject + NewLine + NewLine + Melt.Target.Message;
+    end;
   end;
   if Edited then
     Message := CleanMessage(EditText(Repo, Repo.GitPath('COMMIT_EDITMSG'), Message), True)
@@ -727,12 +856,25 @@ begin
     Note('Aborting commit due to empty commit message.');
     Exit(1);
   end;
+  if (Melt.Kind = 'amend') or (Melt.Kind = 'reword') then
+  begin
+    var Body := Message.Substring(Length(FirstLine(Message))).TrimLeft([#10]);
+    if Body = '' then
+    begin
+      Note('Aborting commit due to empty commit message body.');
+      Exit(1);
+    end;
+    // The new subject may have to be found by others
+    Message := 'amend! ' +
+        ParseCommit(TOid.Zero, BuildCommit(EmptyTree, [], '', '', Body)).Subject +
+        NewLine + NewLine + Body;
+  end;
   Details.Message := Message;
 
   // The author
   if Reused <> nil then
     Details.Author := Reused.Author
-  else if Amend and not Args.Has('reset-author') then
+  else if Amend and not Args.Has('reset-author') and not Melt.IsGiven then
     Details.Author := Old.Author
   else if Operation = TOperation.CherryPicking then
     Details.Author := Repo.Objects.ReadCommit(
@@ -772,14 +914,17 @@ begin
   else if Operation = TOperation.CherryPicking then
     Details.Action := 'commit (cherry-pick)';
   Details.Verbose := not Args.Has('quiet');
-  Details.ShowDate := Amend or Args.Has('date') or (Reused <> nil) or
+  Details.ShowDate := Amend and not Melt.IsGiven or Args.Has('date') or (Reused <> nil) or
       (Operation = TOperation.CherryPicking);
   if Args.Has('dry-run') then
     Exit(0);
+  RememberConflicts(Repo, False);
   MakeCommit(Repo, Details);
   if ChangesIndex then
     Index.Save;
   ClearOperation(Repo);
+  if Operation = TOperation.Merging then
+    EndMergeAutoStash(Repo, True);
   Result := 0;
 end;
 
@@ -918,7 +1063,12 @@ begin
       );
   end;
   if not Args.Has('soft') then
+  begin
     ClearOperation(Repo);
+    // What rerere has noted about the merge belongs to it
+    RemoveFile(Repo.GitPath('MERGE_RR'));
+    EndMergeAutoStash(Repo, False);
+  end;
 end;
 
 { diff, log, show }

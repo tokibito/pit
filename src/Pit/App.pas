@@ -15,6 +15,7 @@ implementation
 uses
   Pit.Base,
   Pit.Basic,
+  Pit.Bisect,
   Pit.Branches,
   Pit.Clean,
   Pit.Command,
@@ -24,7 +25,9 @@ uses
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.Rebase,
   Pit.Remotes,
+  Pit.Rerere,
   Pit.Stash,
   System.SysUtils;
 
@@ -36,8 +39,11 @@ begin
   RegisterRemotes;
   RegisterMaintenance;
   RegisterPlumbing;
+  RegisterRebase;
   RegisterStash;
   RegisterClean;
+  RegisterBisect;
+  RegisterRerere;
 end;
 
 function UsageText: string;

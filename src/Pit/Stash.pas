@@ -47,6 +47,7 @@ uses
   Pit.Pack,
   Pit.PathSpec,
   Pit.Refs,
+  Pit.Rerere,
   Pit.Revisions,
   Pit.WorkTree,
   System.Generics.Collections,
@@ -192,7 +193,8 @@ begin
     if Unmatched.StartsWith(Repo.Prefix) then
       Common := Length(Repo.Prefix);
     Note(
-      'error: pathspec '':(,prefix:' + Common.ToString + ')' + Unmatched + ''' did not match any file(s) known to git'#10'Did you forget to ''git add''?'
+      'error: pathspec '':(,prefix:' + Common.ToString + ')' + Unmatched +
+          ''' did not match any file(s) known to git'#10'Did you forget to ''git add''?'
     );
     raise EPit.CreateSilent(1);
   end;
@@ -563,7 +565,8 @@ begin
   Result := StashOf(Repo, Name, Id);
   var Number := 0;
   if (Full = StashRef) and
-      ((Open < 0) or Name.EndsWith('}') and
+      ((Open < 0) or
+      Name.EndsWith('}') and
       TryStrToInt(Name.Substring(Open + 2, Length(Name) - Open - 3), Number)) then
     Result.Number := Number;
 end;
@@ -615,6 +618,7 @@ begin
       for var Entry in Merged.Stages do
         Index.Put(Entry);
       Index.Save;
+      RememberConflicts(Repo, False);
       if WithIndex then
         Note('Index was not unstashed.');
       Exit(1);

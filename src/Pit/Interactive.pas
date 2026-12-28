@@ -449,7 +449,12 @@ begin
   end;
 end;
 
-procedure PutSide(const Repo: TRepo; const Index: TIndex; const Path: string; const Side: TFileSide);
+procedure PutSide(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const Path: string;
+  const Side: TFileSide
+);
 begin
   if Side.Mode = 0 then
     Index.Remove(Path)
