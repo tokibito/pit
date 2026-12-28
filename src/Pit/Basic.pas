@@ -755,11 +755,8 @@ begin
     Result.RenameScore := DefaultRenameScore;
     var Text := Args.Get('find-renames');
     if Text <> '' then
-      if Text.EndsWith('%') then
-        Result.RenameScore := StrToInt(Text.Substring(0, Length(Text) - 1))
-      else
-        // The digits of a fraction
-        Result.RenameScore := Round(100 * Double.Parse('0.' + Text));
+      if not TryParseScore(Text, Result.RenameScore) then
+        raise EPit.CreateError('invalid argument to find-renames', 129);
   end;
   if Args.Has('no-renames') then
     Result.RenameScore := 0;

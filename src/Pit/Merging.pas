@@ -36,6 +36,16 @@ function ApplyMerge(
 function HasStagedChanges(const Repo: TRepo): Boolean;
 function HasUnstagedChanges(const Repo: TRepo): Boolean;
 function StyleOf(const Repo: TRepo): TConflictStyle;
+// Merges trees as a strategy does it that a command for single commits can have. The strategy
+// resolve tells about it here already
+function MergeByStrategy(
+  const Repo: TRepo;
+  const Strategy: string;
+  const Base, Ours, Theirs: TOid;
+  const Options: TMergeOptions
+): TTreeMerge;
+// Raises EPit for a strategy that MergeByStrategy does not know
+procedure CheckStrategy(const Name: string);
 // Sets what the options `-X` and the configuration say about a merge. Raises EPit for unknown ones
 procedure ApplyChoices(
   const Repo: TRepo;
@@ -91,16 +101,35 @@ uses
   Pit.Status,
   Pit.Trailers,
   Pit.WorkTree,
+  Puy.Console,
   System.Generics.Collections,
   System.SysUtils;
 
 { Applying a merged tree }
+
+// Writes files as they are in the index, without the changes that attributes ask for. git does so
+// where a script merges
+procedure WriteAsStored(const Repo: TRepo; const Index: TIndex; const Paths: TArray<string>);
+begin
+  var Files := TWorkTree.Create(Repo);
+  for var Path in Paths do
+  begin
+    var Entry: TIndexEntry;
+    if Index.TryGet(Path, Entry) and (Entry.Mode <> ModeLink) then
+    begin
+      var Data := Repo.Objects.ReadBlob(Entry.Id);
+      if not SameBytes(Data, ReadFile(Repo.FullPath(Path))) then
+        Files.WriteContents(Path, Entry.Mode, Data);
+    end;
+  end;
+end;
 
 function ApplyMerge(const Repo: TRepo; const Merged: TTreeMerge; Quiet: Boolean): Boolean;
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Checkout := TCheckout.Create(Repo, Index);
   Checkout.Move(Repo.HeadTree, Merged.Tree, TCheckoutReason.ByMerge);
+  WriteAsStored(Repo, Index, Merged.AsStored);
   for var Path in Merged.Conflicted do
     Index.Remove(Path);
   for var Entry in Merged.Stages do
@@ -182,9 +211,6 @@ procedure ApplyChoices(
 begin
   var Choices := Default(TStrategyChoices);
   Choices.Renormalize := Repo.Config.GetBool('merge.renormalize', False);
-  var Renames := Repo.Config.Get('merge.renames', Repo.Config.Get('diff.renames', 'true')).ToLower;
-  Choices.NoRenames := (Renames = 'false') or (Renames = 'no') or (Renames = 'off') or
-      (Renames = '0');
   for var Text in Items do
   begin
     var Name := Text;
@@ -204,7 +230,8 @@ begin
       'ignore-cr-at-eol': Choices.Space := TSpaceMode.CrAtEol;
       'renormalize': Choices.Renormalize := True;
       'no-renormalize': Choices.Renormalize := False;
-      'no-renames': Choices.NoRenames := True;
+      // git looks for renames all the same
+      'no-renames': ;
       'patience', 'histogram': Choices.UsesMyers := False;
       'subtree':
       begin
@@ -214,11 +241,9 @@ begin
       end;
       'find-renames', 'rename-threshold':
       begin
-        Choices.NoRenames := False;
         Choices.RenameScore := 0;
         if Text.Contains('=') then
-          IsKnown := TryStrToInt(Value.TrimRight(['%']), Choices.RenameScore) and
-              (Choices.RenameScore >= 0) and (Choices.RenameScore <= 100)
+          IsKnown := TryParseScore(Value, Choices.RenameScore)
         else
           IsKnown := Name = 'find-renames';
       end;
@@ -269,6 +294,8 @@ type
     Stages: TArray<TIndexEntry>;
     Conflicted: TArray<string>;
     Messages: TArray<string>;
+    // Files whose texts were merged
+    Texts: TArray<string>;
     IsTrivial: Boolean;
   end;
 
@@ -363,6 +390,7 @@ begin
         Entry.Mode := Sides.Theirs.Mode;
       Entry.Id := Repo.Objects.Write(TObjectKind.Blob, Merged.Contents);
       Add(Sides.Path, Entry);
+      Result.Texts := Result.Texts + [Sides.Path];
       if Merged.Conflicts = 0 then
         Continue;
       Result.Messages := Result.Messages + ['ERROR: content conflict in ' + Sides.Path];
@@ -484,6 +512,7 @@ begin
         Exit;
       end;
     end;
+    WriteAsStored(Repo, Index, Merged.Texts);
     Current := Merged.Tree;
     Result.IsTrivial := Result.IsTrivial and Merged.IsTrivial;
     if not Merged.IsTrivial then
@@ -828,7 +857,7 @@ begin
         RemoveEmptyDirectories(ParentOf(Repo.FullPath(Change.Path)), Repo.WorkTree);
     raise EPit.CreateError(
       'Your local changes to the following files would be overwritten by merge:'#10' ' + Names +
-          #10'Merge with strategy ort failed.',
+          #10'Merge with strategy ' + Settings.Strategy + ' failed.',
       2
     );
   end;
@@ -843,6 +872,18 @@ begin
   Options.Style := StyleOf(Repo);
   ApplyChoices(Repo, Settings.Choices, Options);
   var Merged := MergeCommits(Repo.Objects, Head, Id, Options);
+  if Settings.Strategy = 'subtree' then
+  begin
+    // git has an older program for this one, which tells things in another order
+    if Merged.HasNoNews then
+      EmitLine('Already up to date.');
+    for var I := 0 to High(Merged.Messages) do
+    begin
+      var Lines := Chomp(Merged.Messages[I]).Split([NewLine]);
+      if (Length(Lines) = 2) and Lines[1].StartsWith('CONFLICT (add/add)') then
+        Merged.Messages[I] := Lines[1] + NewLine + Lines[0] + NewLine;
+    end;
+  end;
   var HasConflicts := False;
   try
     HasConflicts := ApplyMerge(Repo, Merged);
@@ -850,7 +891,7 @@ begin
     on E: EPit do
     begin
       Note(E.Prefix + E.Message);
-      Note('Merge with strategy ort failed.');
+      Note('Merge with strategy ' + Settings.Strategy + ' failed.');
       Exit(2);
     end;
   end;
@@ -862,6 +903,28 @@ begin
     HasConflicts,
     Merged.Conflicted
   );
+end;
+
+// The first file with local changes that the other side has changed too, or an empty string
+function FirstDirty(const Repo: TRepo; const Base, Theirs: TOid): string;
+begin
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Tree := TWorkTree.Create(Repo);
+  var Dirty := THashSet<string>.Create;
+  try
+    for var Change in Tree.Changes(Index, nil, False) do
+      Dirty.Add(Change.Path);
+    for var Change in DiffTrees(
+      Repo.Objects,
+      Repo.Objects.ReadCommit(Base).Tree,
+      Repo.Objects.ReadCommit(Theirs).Tree
+    ) do
+      if Dirty.Contains(Change.Path) then
+        Exit(Change.Path);
+  finally
+    Dirty.Free;
+  end;
+  Result := '';
 end;
 
 // The strategy octopus for one commit that changes other files than we do. Returns False and
@@ -881,7 +944,8 @@ begin
   );
   if not Merged.IsTrivial then
   begin
-    Note('error: Merge requires file-level merging');
+    if FirstDirty(Repo, Bases[0], Settings.Ids[0]) = '' then
+      Note('error: Merge requires file-level merging');
     EmitLine('Nope.');
     Exit(False);
   end;
@@ -890,12 +954,18 @@ begin
   Index.Save;
   EmitLine('Wonderful.');
   Result := True;
-  if Settings.Squash or Settings.NoCommit then
-  begin
-    ConcludeMerge(Repo, Settings, Merged.Tree, [], False, []);
-    Exit;
-  end;
   CommitMerge(Repo, Settings, [Head, Settings.Ids[0]], 'In-index merge');
+end;
+
+procedure ShowPlainMerge(const Merged: TPlainMerge);
+begin
+  for var Text in Merged.Messages do
+    if Text.StartsWith('ERROR') then
+      Note(Text)
+    else
+      EmitLine(Text);
+  if Length(Merged.Conflicted) > 0 then
+    Note('fatal: merge program failed');
 end;
 
 // The strategy resolve: path by path with one merge base
@@ -906,6 +976,19 @@ begin
   Labels.Ours := 'HEAD';
   Labels.Theirs := Settings.Name;
   Labels.Base := 'base';
+  var Dirty := FirstDirty(
+    Repo,
+    MergeBases(Repo.Objects, Head, Settings.Ids[0])[0],
+    Settings.Ids[0]
+  );
+  if Dirty <> '' then
+  begin
+    // git tries twice
+    Note('error: Entry ''' + Dirty + ''' not uptodate. Cannot merge.');
+    Note('error: Entry ''' + Dirty + ''' not uptodate. Cannot merge.');
+    Note('Merge with strategy resolve failed.');
+    Exit(2);
+  end;
   EmitLine('Trying simple merge.');
   var OldTree := Repo.HeadTree;
   var Merged := MergePlainly(
@@ -919,18 +1002,13 @@ begin
     EmitLine('Simple merge failed, trying Automatic merge.');
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   TCheckout.Create(Repo, Index).Move(OldTree, Merged.Tree, TCheckoutReason.ByMerge);
+  WriteAsStored(Repo, Index, Merged.Texts);
   for var Path in Merged.Conflicted do
     Index.Remove(Path);
   for var Entry in Merged.Stages do
     Index.Put(Entry);
   Index.Save;
-  for var Text in Merged.Messages do
-    if Text.StartsWith('ERROR') then
-      Note(Text)
-    else
-      EmitLine(Text);
-  if Length(Merged.Conflicted) > 0 then
-    Note('fatal: merge program failed');
+  ShowPlainMerge(Merged);
   Result := ConcludeMerge(
     Repo,
     Settings,
@@ -974,14 +1052,24 @@ begin
     Exit(2);
   end;
   SetOrigHead(Repo);
-  if (Settings.Strategy <> 'ours') and (Length(Settings.Ids) = 1) and
-      (Length(MergeBases(Repo.Objects, Head, Settings.Ids[0])) = 1) then
+  if (Settings.Strategy <> 'ours') and (Length(Settings.Ids) = 1) then
   begin
-    if MergeTrivially(Repo, Settings) then
-      Exit(0);
-    if Settings.Strategy = 'resolve' then
+    var Bases := MergeBases(Repo.Objects, Head, Settings.Ids[0]);
+    if (Length(Bases) = 1) and not Settings.NoCommit and not Settings.Squash then
+      if MergeTrivially(Repo, Settings) then
+        Exit(0);
+    if (Settings.Strategy = 'resolve') and (Length(Bases) > 0) then
       Exit(MergeResolve(Repo, Settings));
-    Note('Merge with strategy octopus failed.');
+    if (Settings.Strategy = 'resolve') or (Length(Bases) = 1) then
+    begin
+      Note('Merge with strategy ' + Settings.Strategy + ' failed.');
+      Exit(2);
+    end;
+  end;
+  if Settings.Strategy = 'resolve' then
+  begin
+    // It only knows two sides
+    Note('Merge with strategy resolve failed.');
     Exit(2);
   end;
   if Settings.Strategy = 'ours' then
@@ -1009,9 +1097,13 @@ end;
 function MergeWithAutoStash(const Repo: TRepo; const Settings: TMergeSettings): Integer;
 begin
   try
-    if (Settings.Strategy = 'ort') or
+    var Head := Repo.HeadCommit;
+    if (Settings.Strategy = 'ort') or (Settings.Strategy = 'subtree') or
         (Length(Settings.Ids) = 1) and
-        IsAncestor(Repo.Objects, Settings.Ids[0], Repo.HeadCommit) then
+        (IsAncestor(Repo.Objects, Settings.Ids[0], Head) or
+        (Settings.Strategy <> 'ours') and
+        not Settings.NoFastForward and not Head.IsZero and
+        IsAncestor(Repo.Objects, Head, Settings.Ids[0])) then
       Result := DoMerge(Repo, Settings.Ids[0], Settings)
     else
       Result := MergeSeveral(Repo, Settings);
@@ -1046,6 +1138,9 @@ end;
 
 // The first line of the message of a merge
 function MergeTitle(const Repo: TRepo; const Names: TArray<string>): string;
+const
+  // Stands for ` (early part)`, which comes after the quotation mark
+  EarlyMark = #1;
 begin
   var Branches: TArray<string> := [];
   var Remotes: TArray<string> := [];
@@ -1054,7 +1149,22 @@ begin
   for var Name in Names do
   begin
     var Full := FullRefName(Repo, Name);
-    if Full.StartsWith('refs/heads/') then
+    // `side~2` and `side^` are a part of a branch
+    var Start := Name.TrimRight(['^']);
+    if (Start = Name) and Name.Contains('~') then
+    begin
+      var Steps: Integer;
+      if TryStrToInt(Name.Substring(Name.LastIndexOf('~') + 1), Steps) then
+        Start := Name.Substring(0, Name.LastIndexOf('~'));
+      if (Steps > 0) and (Start <> Name) then
+        Start := Start + EarlyMark;
+    end
+    else if Start <> Name then
+      Start := Start + EarlyMark;
+    if (Start <> Name) and
+        FullRefName(Repo, Start.Replace(EarlyMark, '')).StartsWith('refs/heads/') then
+      Branches := Branches + [Start]
+    else if Full.StartsWith('refs/heads/') then
       Branches := Branches + [Name]
     else if Full.StartsWith('refs/tags/') then
       Tags := Tags + [Name]
@@ -1077,7 +1187,7 @@ begin
   Add(Remotes, 'remote-tracking branch', 'remote-tracking branches', ', ');
   Add(Tags, 'tag', 'tags', ', ');
   Add(Others, 'commit', 'commits', '; ');
-  Result := 'Merge ' + Text;
+  Result := 'Merge ' + Text.Replace(EarlyMark + '''', ''' (early part)');
 end;
 
 // What the tags say, which goes to the message too
@@ -1193,6 +1303,14 @@ begin
     EndMergeAutoStash(Repo, False);
     Exit(0);
   end;
+  var Strategy := Args.Get('strategy');
+  case Strategy of
+    '', 'ort', 'recursive', 'octopus', 'ours', 'resolve', 'subtree': ;
+  else
+    Note('Could not find merge strategy ''' + Strategy + '''.');
+    Note('Available strategies are: octopus ours recursive resolve subtree.');
+    Exit(1);
+  end;
   if TIndex.Create(Repo.IndexPath, Repo.WorkTree).HasConflicts then
     raise EPit.CreateError(
       'Merging is not possible because you have unmerged files.'#10 +
@@ -1209,14 +1327,6 @@ begin
     if Upstream = '' then
       raise EPit.Create('No remote for the current branch.');
     Names := [ShortRefName(Upstream)];
-  end;
-  var Strategy := Args.Get('strategy');
-  case Strategy of
-    '', 'ort', 'recursive', 'octopus', 'ours', 'resolve', 'subtree': ;
-  else
-    Note('Could not find merge strategy ''' + Strategy + '''.');
-    Note('Available strategies are: octopus ours recursive resolve subtree.');
-    Exit(1);
   end;
   var Ids: TArray<TOid> := [];
   for var Name in Names do
@@ -1265,14 +1375,16 @@ begin
   Settings.Ids := Ids;
   Settings.Names := Names;
   Settings.Strategy := 'ort';
-  if (Strategy = 'ours') or (Strategy = 'octopus') or (Strategy = 'resolve') then
+  if (Strategy = 'ours') or (Strategy = 'octopus') or (Strategy = 'resolve') or
+      (Strategy = 'subtree') then
     Settings.Strategy := Strategy
   else if Length(Ids) > 1 then
     Settings.Strategy := 'octopus';
   Settings.AutoUpdate := WantsAutoUpdate(Repo, Args);
   Settings.AutoStash := (Args.Has('autostash') or
       Repo.Config.GetBool('merge.autostash', False)) and not Args.Has('no-autostash');
-  Settings.NoFastForward := Args.Has('no-ff');
+  // This strategy always makes a commit
+  Settings.NoFastForward := Args.Has('no-ff') or (Strategy = 'subtree');
   Settings.OnlyFastForward := Args.Has('ff-only');
   Settings.Squash := Args.Has('squash');
   Settings.NoCommit := Args.Has('no-commit');
@@ -1280,7 +1392,7 @@ begin
   Settings.NoStat := Args.Has('no-stat') or Args.Has('n');
   Settings.AllowUnrelated := Args.Has('allow-unrelated-histories');
   Settings.Choices := Args.GetAll('strategy-option');
-  if Strategy = 'subtree' then
+  if Settings.Strategy = 'subtree' then
     Settings.Choices := Settings.Choices + ['subtree'];
   // Before anything changes
   var Probe := Default(TMergeOptions);
@@ -1338,6 +1450,7 @@ type
     KeepRedundant: Boolean;
     // The values of `-X`
     Choices: TArray<string>;
+    Strategy: string;
     Quiet: Boolean;
     AutoUpdate: Boolean;
     Signing: TSigning;
@@ -1349,6 +1462,39 @@ type
 function DescribeCommit(const Repo: TRepo; const Commit: TCommit): string;
 begin
   Result := Repo.Objects.Abbreviate(Commit.Id) + ' (' + Commit.Subject + ')';
+end;
+
+function MergeByStrategy(
+  const Repo: TRepo;
+  const Strategy: string;
+  const Base, Ours, Theirs: TOid;
+  const Options: TMergeOptions
+): TTreeMerge;
+begin
+  if (Strategy <> 'resolve') and (Strategy <> 'ours') then
+    Exit(MergeTrees(Repo.Objects, Base, Ours, Theirs, Options));
+  Result := TTreeMerge.Create;
+  Result.Tree := Ours;
+  if Strategy = 'ours' then
+    Exit;
+  EmitLine('Trying simple merge.');
+  var Merged := MergePlainly(Repo, Base, Ours, Theirs, Options.Labels);
+  if not Merged.IsTrivial then
+    EmitLine('Simple merge failed, trying Automatic merge.');
+  ShowPlainMerge(Merged);
+  Result.Tree := Merged.Tree;
+  Result.Stages := Merged.Stages;
+  Result.Conflicted := Merged.Conflicted;
+  Result.AsStored := Merged.Texts;
+end;
+
+procedure CheckStrategy(const Name: string);
+begin
+  case Name of
+    '', 'ort', 'recursive', 'subtree', 'resolve', 'ours': ;
+  else
+    raise EPit.CreateFmt('merge strategy ''%s'' is not supported', [Name]);
+  end;
 end;
 
 function WordOf(Action: TPickAction): string;
@@ -1370,7 +1516,7 @@ begin
     if Options.Mainline = 0 then
       raise EPit.CreateError(
         'commit ' + Id.ToHex + ' is a merge but no -m option was given.'#10 +
-            'fatal: cherry-pick failed',
+            'fatal: ' + WordOf(Options.Action) + ' failed',
         128
       );
     if Options.Mainline > Length(Commit.Parents) then
@@ -1438,10 +1584,18 @@ begin
     Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     OldTree := WriteTreeOf(Index, Repo.Objects);
   end;
-  var Merged := MergeTrees(Repo.Objects, Base, OldTree, Theirs, MergeSettings);
+  var Merged := MergeByStrategy(
+    Repo,
+    Options.Strategy,
+    Base,
+    OldTree,
+    Theirs,
+    MergeSettings
+  );
   if Options.NoCommit then
   begin
     TCheckout.Create(Repo, Index).Move(OldTree, Merged.Tree, TCheckoutReason.ByMerge);
+    WriteAsStored(Repo, Index, Merged.AsStored);
     for var Path in Merged.Conflicted do
       Index.Remove(Path);
     for var Entry in Merged.Stages do
@@ -1629,6 +1783,10 @@ begin
   Options.AllowEmpty := Args.Has('allow-empty');
   Options.KeepRedundant := Args.Has('keep-redundant-commits');
   Options.Choices := Args.GetAll('strategy-option');
+  Options.Strategy := Args.Get('strategy');
+  CheckStrategy(Options.Strategy);
+  if Options.Strategy = 'subtree' then
+    Options.Choices := Options.Choices + ['subtree'];
   var Probe := Default(TMergeOptions);
   ApplyChoices(Repo, Options.Choices, Probe);
   Options.AutoUpdate := WantsAutoUpdate(Repo, Args);
@@ -1674,10 +1832,11 @@ begin
     end
     else if IsFile(HeadPath) then
     begin
-      var Proc: TCommandProc;
-      FindCommand('commit', Proc);
-      Context.Arguments := [];
-      Result := Proc(Context);
+      // Without a terminal nobody could edit the message
+      var Arguments: TArray<string> := [];
+      if not TConsole.IsTerminal(TStandardStream.Input) then
+        Arguments := ['--no-edit', '--cleanup=strip'];
+      Result := RunOther('commit', Arguments);
       if Result <> 0 then
         Exit;
     end;

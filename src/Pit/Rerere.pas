@@ -23,6 +23,7 @@ procedure ForgetConflicts(const Repo: TRepo);
 implementation
 
 uses
+  Pit.Attributes,
   Pit.Base,
   Pit.Command,
   Pit.Diff,
@@ -56,33 +57,37 @@ type
     FValid: Boolean;
     FHash: string;
     FCount: Integer;
+    // How long the marks are
+    FSize: Integer;
+    function IsMark(const Line: string; Mark: Char): Boolean;
     // Reads a conflict whose first mark was read, and returns it in its normal form
     function ReadConflict(IsInner: Boolean): string;
   public
-    constructor Create(const Lines: TArray<string>);
+    constructor Create(const Lines: TArray<string>; Size: Integer);
     function Read: string;
   end;
 
-constructor TConflictReader.Create(const Lines: TArray<string>);
+constructor TConflictReader.Create(const Lines: TArray<string>; Size: Integer);
 begin
   inherited Create;
+  FSize := Size;
   FLines := Lines;
   FValid := True;
 end;
 
-// Whether a line is a mark: seven times the character, and nothing or a space after it
-function IsMark(const Line, Mark: string): Boolean;
+// Whether a line is a mark: as often the character, and nothing or a space after it
+function TConflictReader.IsMark(const Line: string; Mark: Char): Boolean;
 begin
-  if not Line.StartsWith(Mark) then
+  if not Line.StartsWith(StringOfChar(Mark, FSize)) then
     Exit(False);
-  Result := (Length(Line) = Length(Mark)) or (Pos(Line[Length(Mark) + 1], ' '#9#10#13) > 0);
+  Result := (Length(Line) = FSize) or (Pos(Line[FSize + 1], ' '#9#10#13) > 0);
 end;
 
 const
-  OursMark = '<<<<<<<';
-  BaseMark = '|||||||';
-  MiddleMark = '=======';
-  TheirsMark = '>>>>>>>';
+  OursMark = '<';
+  BaseMark = '|';
+  MiddleMark = '=';
+  TheirsMark = '>';
 
 function TConflictReader.ReadConflict(IsInner: Boolean): string;
 type
@@ -115,7 +120,8 @@ begin
         FHash := FHash + First + #0 + Second + #0;
       end;
       Exit(
-        OursMark + NewLine + First + MiddleMark + NewLine + Second + TheirsMark + NewLine
+        StringOfChar(OursMark, FSize) + NewLine + First + StringOfChar(MiddleMark, FSize) +
+            NewLine + Second + StringOfChar(TheirsMark, FSize) + NewLine
       );
     end
     else
@@ -140,7 +146,7 @@ begin
   Result := string.Join('', Parts.ToArray);
 end;
 
-function Normalize(const Data: TBytes): TConflictText;
+function Normalize(const Data: TBytes; Size: Integer): TConflictText;
 begin
   Result := Default(TConflictText);
   if IsBinary(Data) then
@@ -149,7 +155,7 @@ begin
   var Lines := ToLossless(Data, False).Split([NewLine]);
   for var I := 0 to High(Lines) - 1 do
     Lines[I] := Lines[I] + NewLine;
-  var Reader := TConflictReader.Create(Lines);
+  var Reader := TConflictReader.Create(Lines, Size);
   Result.Contents := FromLossless(Reader.Read, False);
   Result.Count := Reader.FCount;
   Result.IsValid := Reader.FValid;
@@ -337,7 +343,7 @@ begin
   var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree);
   for var Path in MergedPaths(Index) do
   begin
-    var Current := Normalize(ReadCurrent(Path));
+    var Current := Normalize(ReadCurrent(Path), MarkerSize(FRepo, Path));
     if not Current.IsValid or (Current.Count = 0) then
       Continue;
     if FOpen.ContainsKey(Path) then
@@ -347,7 +353,7 @@ begin
   for var Path in OpenPaths do
   begin
     var Name := FOpen[Path];
-    var Current := Normalize(ReadCurrent(Path));
+    var Current := Normalize(ReadCurrent(Path), MarkerSize(FRepo, Path));
     if not Current.IsValid then
       Continue;
     if Current.Count = 0 then
@@ -401,13 +407,15 @@ begin
   var Ours := Repo.Objects.ReadBlob(Entry.Id);
   Index.TryGetStage(Path, 3, Entry);
   var Theirs := Repo.Objects.ReadBlob(Entry.Id);
-  Result := MergeTexts(Base, Ours, Theirs, Default(TMergeOptions)).Contents;
+  var Options := Default(TMergeOptions);
+  Options.MoreMarks := MarkerSize(Repo, Path) - 7;
+  Result := MergeTexts(Base, Ours, Theirs, Options).Contents;
 end;
 
 procedure TRerere.Forget(const Path: string);
 begin
   var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree);
-  var Current := Normalize(MergeAgain(FRepo, Index, Path));
+  var Current := Normalize(MergeAgain(FRepo, Index, Path), MarkerSize(FRepo, Path));
   if not Current.IsValid or (Current.Count = 0) then
   begin
     Note('error: could not parse conflict hunks in ''' + Path + '''');

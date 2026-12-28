@@ -89,17 +89,23 @@ implementation
 uses
   Pit.Base,
   Pit.Changes,
+  Pit.Color,
   Pit.Committing,
+  Pit.Config,
   Pit.Diff,
+  Pit.Drivers,
   Pit.Files,
   Pit.Hunks,
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
   Pit.PathSpec,
+  Pit.Platform,
   Pit.Revisions,
   Pit.WorkTree,
   Puy.Console,
+  Puy.OS,
+  Puy.Process,
   System.Generics.Collections,
   System.Math,
   System.RegularExpressions,
@@ -123,6 +129,142 @@ begin
   Line := TextOf(Bytes.ToArray).TrimRight([#13]);
 end;
 
+var
+  HasWarned: Boolean;
+
+// The answer to a question that wants one letter. With interactive.singleKey nobody has to press
+// Enter on a terminal
+function ReadKey(const Repo: TRepo; out Line: string): Boolean;
+begin
+  if not Repo.Config.GetBool('interactive.singlekey', False) then
+    Exit(ReadAnswer(Line));
+  if not TConsole.IsTerminal(TStandardStream.Input) then
+  begin
+    if not HasWarned then
+      Note(
+        'warning: reading single keystrokes not supported on this platform; reading line instead'
+      );
+    HasWarned := True;
+    Result := ReadAnswer(Line);
+    EmitLine(Line);
+    Exit;
+  end;
+  FlushOutput;
+  var Key: TBytes;
+  SetLength(Key, 1);
+  var Count := 0;
+  TConsole.WithRawMode(
+    procedure
+    begin
+      Count := TConsole.Input.Read(Key, 1);
+    end
+  );
+  Line := '';
+  // Ctrl+D is the end
+  if (Count = 0) or (Key[0] = 4) then
+    Exit(False);
+  if (Key[0] <> 10) and (Key[0] <> 13) then
+    Line := Char(Key[0]);
+  EmitLine(Line);
+  // Enter is no answer here, and gets the help
+  if Line = '' then
+  begin
+    EmitLine('');
+    Line := ' ';
+  end;
+  Result := True;
+end;
+
+{ Colors }
+
+// The settings color.interactive.*, with what they are without one
+function ColorOf(const Config: TConfig; const Slot: string): string;
+begin
+  var Usual := 'bold red';
+  if Slot = 'prompt' then
+    Usual := 'bold blue'
+  else if Slot = 'header' then
+    Usual := 'bold'
+  else if Slot = 'error' then
+    Usual := Config.Get('color.interactive.help', Usual);
+  Result := ParseColor(Config.Get('color.interactive.' + Slot, Usual));
+end;
+
+type
+  // Writes the parts of the questions, in color where the user wants it
+  TPainter = class(TRefObject)
+  private
+    FConfig: TConfig;
+  public
+    // For the questions, and for the patches
+    IsOn, IsPatchOn: Boolean;
+    // Like git, only `add` and `commit` look at color.ui
+    constructor Create(const Repo: TRepo; UsesSetting: Boolean = True);
+    function Paint(const Slot, Text: string): string;
+    // A line of a patch. Heading is what follows the second @@
+    function PatchLine(const Line: string): string;
+    procedure Error(const Text: string);
+    function Hint(const Text: string): string;
+  end;
+
+constructor TPainter.Create(const Repo: TRepo; UsesSetting: Boolean);
+begin
+  inherited Create;
+  FConfig := Repo.Config;
+  var Usual := 'auto';
+  if UsesSetting then
+    Usual := FConfig.Get('color.ui', Usual);
+  IsOn := WantsColor(FConfig, 'interactive', FConfig.Get('color.interactive', Usual));
+  IsPatchOn := WantsColor(FConfig, 'interactive', Usual);
+end;
+
+function TPainter.Paint(const Slot, Text: string): string;
+begin
+  if not IsOn then
+    Exit(Text);
+  Result := ColorOf(FConfig, Slot) + Text + ColorReset;
+end;
+
+procedure TPainter.Error(const Text: string);
+begin
+  Note(Paint('error', Text));
+end;
+
+function TPainter.Hint(const Text: string): string;
+begin
+  if not WantsColor(FConfig, 'advice', '') then
+    Exit(Text);
+  Result := ParseColor(FConfig.Get('color.advice.hint', 'yellow')) + Text + ColorReset;
+end;
+
+function TPainter.PatchLine(const Line: string): string;
+begin
+  if not IsPatchOn then
+    Exit(Line);
+  var Colors := TColors.Create(FConfig, True);
+  if Line.StartsWith('@@') then
+  begin
+    var Stop := Line.IndexOf(' @@', 3) + 3;
+    Result := Colors.Start('diff.frag') + Line.Substring(0, Stop) + ColorReset;
+    if Stop < Length(Line) then
+      Result := Result + ' ' + Colors.Start('diff.func') + ColorReset + Line.Substring(Stop + 1) +
+          ColorReset;
+    Exit;
+  end;
+  if Line.StartsWith('-') then
+    Exit(Colors.Start('diff.old') + Line + ColorReset);
+  if not Line.StartsWith('+') then
+    Exit(Colors.Start('diff.context') + Line + ColorReset);
+  // Spaces at the end are shown
+  var Text := Line.Substring(1).TrimRight([' ', #9, #13]);
+  Result := Colors.Start('diff.new') + '+' + ColorReset;
+  if Text <> '' then
+    Result := Result + Colors.Start('diff.new') + Text + ColorReset;
+  if Length(Text) + 1 < Length(Line) then
+    Result := Result + Colors.Start('diff.whitespace') + Line.Substring(Length(Text) + 1) +
+        ColorReset;
+end;
+
 type
   TPurposeWords = record
     // As in `Stage this hunk`: what is before and after the kind of the change
@@ -142,6 +284,8 @@ type
     IsMode, IsWhole: Boolean;
     Parts: Integer;
     Decision: TDecision;
+    // Its lines as interactive.diffFilter has made them. Empty without one
+    Shown: TArray<string>;
   end;
 
   TFileSide = record
@@ -157,6 +301,10 @@ type
     Old, New: TFileSide;
     Utf8: Boolean;
     Choices: TArray<TChoice>;
+    // The lines of the header after interactive.diffFilter
+    HeadShown: TArray<string>;
+    // The attribute `diff` says that this is no text
+    IsMarkedBinary: Boolean;
     function IsBinary: Boolean;
     // The lines before the first hunk. Swapped shows b as the old side
     function Header(const Repo: TRepo; Swapped: Boolean): string;
@@ -227,7 +375,7 @@ end;
 
 function TFilePatch.IsBinary: Boolean;
 begin
-  Result := Pit.Diff.IsBinary(Old.Data) or Pit.Diff.IsBinary(New.Data);
+  Result := IsMarkedBinary;
 end;
 
 function SideOf(const Letter, Name: string): string;
@@ -372,6 +520,8 @@ begin
     Patch.Old := Load(Patch.Old, OldOnDisk, Change.Path);
     Patch.New := Load(Patch.New, NewOnDisk, Change.Path);
     Patch.Utf8 := IsUtf8(Patch.Old.Data) and IsUtf8(Patch.New.Data);
+    var Driver := DiffDriverOf(Repo, Change.Path);
+    Patch.IsMarkedBinary := Driver.IsBinary(Patch.Old.Data) or Driver.IsBinary(Patch.New.Data);
     if (Change.Status = 'T') and not Patch.IsBinary then
     begin
       // Shown as one file that goes and another one that comes
@@ -531,7 +681,7 @@ begin
       begin
         Emit('Apply them to the worktree anyway? ');
         var Answer: string;
-        if not ReadAnswer(Answer) then
+        if not ReadKey(Repo, Answer) then
           Answer := 'n';
         Answer := Answer.ToLower;
         if Answer.StartsWith('y') then
@@ -565,7 +715,7 @@ begin
     else
     begin
       Files.ClearWay(Patch.Path);
-      Files.WriteContents(Patch.Path, Wanted.Mode, Wanted.Data);
+      Files.WriteStored(Patch.Path, Wanted.Mode, Wanted.Data);
     end;
   end;
   if Words.ToIndex and (Index <> nil) then
@@ -659,6 +809,7 @@ begin
     begin
       Patch.Choices[At].Hunk := NewHunk;
       Patch.Choices[At].Parts := NewHunk.PartCount;
+      Patch.Choices[At].Shown := [];
       Exit(True);
     end;
     if IsValid then
@@ -670,7 +821,7 @@ begin
     begin
       Emit('Your edited hunk does not apply. Edit again (saying "no" discards!) [y/n]? ');
       var Answer: string;
-      if not ReadAnswer(Answer) then
+      if not ReadKey(Repo, Answer) then
         Exit(False);
       Answer := Answer.ToLower;
       if Answer.StartsWith('n') then
@@ -732,18 +883,161 @@ begin
     Result := Result + 's';
 end;
 
+// The lines of a change as they are shown
+function ShownLines(const Choice: TChoice; const Painter: TPainter): TArray<string>;
+begin
+  if Length(Choice.Shown) > 0 then
+    Exit(Choice.Shown);
+  Result := [];
+  for var Line in Chomp(Choice.Hunk.Text).Split([NewLine]) do
+    Result := Result + [Painter.PatchLine(Line)];
+end;
+
+function HeadLines(
+  const Repo: TRepo;
+  const Patch: TFilePatch;
+  Swapped: Boolean;
+  const Painter: TPainter
+): TArray<string>;
+begin
+  if Length(Patch.HeadShown) > 0 then
+    Exit(Patch.HeadShown);
+  Result := [];
+  for var Line in Chomp(Patch.Header(Repo, Swapped)).Split([NewLine]) do
+    if Painter.IsPatchOn then
+      Result := Result +
+          [ParseColor(Repo.Config.Get('color.diff.meta', 'bold')) + Line + ColorReset]
+    else
+      Result := Result + [Line];
+end;
+
+procedure EmitLines(const Lines: TArray<string>; Utf8: Boolean);
+begin
+  if Length(Lines) > 0 then
+    EmitBytes(FromLossless(string.Join(NewLine, Lines) + NewLine, Utf8));
+end;
+
+// Lets the program of interactive.diffFilter change how the patches look. Each line stays a line
+procedure FilterPatches(
+  const Repo: TRepo;
+  const Patches: TArray<TFilePatch>;
+  Swapped: Boolean;
+  const Painter: TPainter
+);
+begin
+  var Filter := Repo.Config.Get('interactive.difffilter');
+  if (Filter = '') or not Painter.IsPatchOn or (Length(Patches) = 0) then
+    Exit;
+  var Text := TByteBuilder.Create;
+  for var Patch in Patches do
+  begin
+    Text.Add(
+      FromLossless(
+        string.Join(NewLine, HeadLines(Repo, Patch, Swapped, Painter)) + NewLine,
+        Patch.Utf8
+      )
+    );
+    for var Choice in Patch.Choices do
+      if not Choice.IsMode and (Length(Choice.Hunk.Lines) > 0) then
+        Text.Add(
+          FromLossless(
+            string.Join(NewLine, ShownLines(Choice, Painter)) + NewLine,
+            Patch.Utf8
+          )
+        );
+  end;
+  var Given := Text.ToBytes;
+  FlushOutput;
+  var Output := ShellCommand(Filter, [])
+      .Dir(Repo.WorkTree)
+      .Input(Given)
+      .Stderr(TStdio.Inherit)
+      .Output(False);
+  var Before := Length(ToLossless(Given, False).Split([NewLine]));
+  if Length(ToLossless(Output.Stdout, False).Split([NewLine])) <> Before then
+  begin
+    Note('error: mismatched output from interactive.diffFilter');
+    Note(Painter.Hint('hint: Your filter must maintain a one-to-one correspondence'));
+    Note(Painter.Hint('hint: between its input and output lines.'));
+    raise EPit.CreateSilent(1);
+  end;
+  // Each patch has its own coding
+  var At := 0;
+  var Lines: TArray<TBytes> := [];
+  var Start := 0;
+  for var I := 0 to High(Output.Stdout) do
+    if Output.Stdout[I] = 10 then
+    begin
+      Lines := Lines + [Copy(Output.Stdout, Start, I - Start)];
+      Start := I + 1;
+    end;
+  for var Patch in Patches do
+  begin
+    var Take: TFunc<Integer, TArray<string>> :=
+        function(Count: Integer): TArray<string>
+        begin
+          Result := [];
+          for var I := 1 to Count do
+          begin
+            Result := Result + [ToLossless(Lines[At], Patch.Utf8)];
+            Inc(At);
+          end;
+        end;
+    Patch.HeadShown := Take(Length(HeadLines(Repo, Patch, Swapped, Painter)));
+    for var I := 0 to High(Patch.Choices) do
+      if not Patch.Choices[I].IsMode and (Length(Patch.Choices[I].Hunk.Lines) > 0) then
+        Patch.Choices[I].Shown := Take(Length(ShownLines(Patch.Choices[I], Painter)));
+  end;
+end;
+
 // Asks about the changes of a file and applies what was chosen. Returns False to end it all
+// The lines of a part of a split hunk out of the filtered lines of the whole one
+function PartOf(
+  const Choice: TChoice;
+  const Part: TPatchHunk;
+  const Painter: TPainter
+): TArray<string>;
+begin
+  Result := [];
+  if Length(Choice.Shown) = 0 then
+    Exit;
+  var Old := Choice.Hunk.OldStart;
+  var New := Choice.Hunk.NewStart;
+  for var I := 0 to High(Choice.Hunk.Lines) do
+  begin
+    if (Old = Part.OldStart) and (New = Part.NewStart) then
+    begin
+      var Head := Painter.PatchLine(Part.Header.TrimRight([#10]));
+      if I = 0 then
+      begin
+        // What the filter has put after the numbers stays
+        var Close := Choice.Shown[0].IndexOf(' @@', Choice.Shown[0].IndexOf('@@') + 2);
+        if Close > 0 then
+          Head := Head.Substring(0, Head.IndexOf(' @@', Head.IndexOf('@@') + 2)) +
+              Choice.Shown[0].Substring(Close);
+      end;
+      Exit([Head] + Copy(Choice.Shown, I + 1, Length(Part.Lines)));
+    end;
+    var Mark := Choice.Hunk.Lines[I][1];
+    if (Mark = ' ') or (Mark = '-') then
+      Inc(Old);
+    if (Mark = ' ') or (Mark = '+') then
+      Inc(New);
+  end;
+end;
+
 function AskAbout(
   const Repo: TRepo;
   Purpose: TPatchPurpose;
   const Patch: TFilePatch;
+  const Painter: TPainter;
   const Chosen: TIndex
 ): Boolean;
 begin
   var Words := WordsOf(Purpose);
   var Swapped := Purpose in
       [TPatchPurpose.ApplyToIndex, TPatchPurpose.ApplyToFiles, TPatchPurpose.ApplyToBoth];
-  var Head := Patch.Header(Repo, Swapped);
+  var Head := HeadLines(Repo, Patch, Swapped, Painter);
   // The lines that belong to what is asked about first
   var Next: TFunc<Integer, Integer, Integer> :=
       function(Start, Step: Integer): Integer
@@ -760,7 +1054,7 @@ begin
   var IsFirst := True;
   // Like git, a key that could be used before in this file is not refused later
   var Allowed := '';
-  EmitBytes(FromLossless(Head, Patch.Utf8));
+  EmitLines(Head, Patch.Utf8);
   while True do
   begin
     var Before := Next(At, -1);
@@ -775,12 +1069,18 @@ begin
         Kind := 'addition'
       else
         Kind := 'deletion';
-    if not Choice.IsMode and (Length(Choice.Hunk.Lines) > 0) then
+    if Choice.IsMode then
+    begin
+      // The lines `old mode` and `new mode`
+      if not IsFirst then
+        EmitLines(Copy(Head, 1, 2), Patch.Utf8);
+    end
+    else if Length(Choice.Hunk.Lines) > 0 then
     begin
       // A whole file is shown again with its header, but not with the names in it
       if Choice.IsWhole and not IsFirst then
-        EmitBytes(FromLossless(Head.Substring(Head.IndexOf(NewLine) + 1), Patch.Utf8));
-      EmitBytes(FromLossless(Choice.Hunk.Text, Patch.Utf8));
+        EmitLines(Copy(Head, 1, Length(Head)), Patch.Utf8);
+      EmitLines(ShownLines(Choice, Painter), Patch.Utf8);
     end;
     IsFirst := False;
     var Keys := 'y,n,q,a,d';
@@ -802,11 +1102,14 @@ begin
     if CanEdit then
       Keys := Keys + ',e';
     Emit(
-      '(' + (At + 1).ToString + '/' + Count.ToString + ') ' + Words.Verb + ' ' + Kind +
-          Words.Where + ' [' + Keys + ',?]? '
+      Painter.Paint(
+        'prompt',
+        '(' + (At + 1).ToString + '/' + Count.ToString + ') ' + Words.Verb + ' ' + Kind +
+            Words.Where + ' [' + Keys + ',?]? '
+      )
     );
     var Line: string;
-    if not ReadAnswer(Line) then
+    if not ReadKey(Repo, Line) then
       Break;
     if Line = '' then
       Continue;
@@ -844,7 +1147,7 @@ begin
       begin
         if Pos(Key, Allowed) = 0 then
         begin
-          Note('No previous hunk');
+          Painter.Error('No previous hunk');
           Continue;
         end;
         if Key = 'K' then
@@ -855,7 +1158,7 @@ begin
       begin
         if Pos(Key, Allowed) = 0 then
         begin
-          Note('No next hunk');
+          Painter.Error('No next hunk');
           Continue;
         end;
         if Key = 'J' then
@@ -866,7 +1169,7 @@ begin
       begin
         if Count < 2 then
         begin
-          Note('No other hunks to goto');
+          Painter.Error('No other hunks to goto');
           Continue;
         end;
         var Answer := Line.Substring(1).Trim;
@@ -890,12 +1193,12 @@ begin
         end;
         var Number: Integer;
         if not TryStrToInt(Answer, Number) then
-          Note('Invalid number: ''' + Answer + '''')
+          Painter.Error('Invalid number: ''' + Answer + '''')
         else if (Number < 1) or (Number > Count) then
           if Count = 1 then
-            Note('Sorry, only 1 hunk available.')
+            Painter.Error('Sorry, only 1 hunk available.')
           else
-            Note('Sorry, only ' + Count.ToString + ' hunks available.')
+            Painter.Error('Sorry, only ' + Count.ToString + ' hunks available.')
         else
           At := Number - 1;
       end;
@@ -903,7 +1206,7 @@ begin
       begin
         if Count < 2 then
         begin
-          Note('No other hunks to search');
+          Painter.Error('No other hunks to search');
           Continue;
         end;
         var Answer := Line.Substring(1);
@@ -926,17 +1229,17 @@ begin
           if Found >= 0 then
             At := Found
           else
-            Note('No hunk matches the given pattern');
+            Painter.Error('No hunk matches the given pattern');
         except
           on E: ERegularExpressionError do
-            Note('Malformed search regexp ' + Answer + ': Invalid regular expression');
+            Painter.Error('Malformed search regexp ' + Answer + ': Invalid regular expression');
         end;
       end;
       's':
       begin
         if Choice.IsMode or Choice.IsWhole or (Pos(Key, Allowed) = 0) then
         begin
-          Note('Sorry, cannot split this hunk');
+          Painter.Error('Sorry, cannot split this hunk');
           Continue;
         end;
         var Parts: TArray<TChoice> := [];
@@ -945,9 +1248,10 @@ begin
           var Part := Default(TChoice);
           Part.Hunk := Hunk;
           Part.Parts := 1;
+          Part.Shown := PartOf(Choice, Hunk, Painter);
           Parts := Parts + [Part];
         end;
-        EmitLine('Split into ' + Length(Parts).ToString + ' hunks.');
+        EmitLine(Painter.Paint('header', 'Split into ' + Length(Parts).ToString + ' hunks.'));
         if Length(Parts) > 1 then
           Patch.Choices := Copy(Patch.Choices, 0, At) + Parts +
               Copy(Patch.Choices, At + 1, Count);
@@ -955,7 +1259,7 @@ begin
       'e':
       begin
         if not CanEdit then
-          Note('Sorry, cannot edit this hunk')
+          Painter.Error('Sorry, cannot edit this hunk')
         else if EditHunk(Repo, Patch, At, Words) then
         begin
           Patch.Choices[At].Decision := TDecision.Wanted;
@@ -970,6 +1274,8 @@ begin
           'q - quit; do not ' + Verb + ' this hunk or any of the remaining ones'#10 +
           'a - ' + Verb + ' this hunk and all later hunks in the file'#10 +
           'd - do not ' + Verb + ' this hunk or any of the later hunks in the file'#10;
+      Emit(Painter.Paint('help', Help));
+      Help := '';
       if After >= 0 then
         Help := Help + 'j - leave this hunk undecided, see next undecided hunk'#10;
       if At < Count - 1 then
@@ -985,7 +1291,8 @@ begin
         Help := Help + 's - split the current hunk into smaller hunks'#10;
       if CanEdit then
         Help := Help + 'e - manually edit the current hunk'#10;
-      Emit(Help + '? - print help'#10);
+      for var Item in (Help + '? - print help').Split([NewLine]) do
+        EmitLine(Painter.Paint('help', Item));
     end;
     if IsDecided then
     begin
@@ -1012,12 +1319,19 @@ begin
   Repo.NeedWorkTree;
   var Patches := LoadPatches(Repo, Purpose, Tree, TPathSpec.Create(Repo, Paths), Chosen);
   Result := False;
+  var Painter := TPainter.Create(Repo, Purpose = TPatchPurpose.Stage);
+  FilterPatches(
+    Repo,
+    Patches,
+    Purpose in [TPatchPurpose.ApplyToIndex, TPatchPurpose.ApplyToFiles, TPatchPurpose.ApplyToBoth],
+    Painter
+  );
   for var Patch in Patches do
   begin
     if Length(Patch.Choices) = 0 then
       Continue;
     Result := True;
-    if not AskAbout(Repo, Purpose, Patch, Chosen) then
+    if not AskAbout(Repo, Purpose, Patch, Painter, Chosen) then
       Break;
   end;
   if not Result then
@@ -1112,6 +1426,7 @@ type
     FContext: TContext;
     FRepo: TRepo;
     FPaths: TArray<string>;
+    FPainter: TPainter;
     // The tracked files with changes. OnlyStaged and OnlyUnstaged leave the others out
     function Load(OnlyStaged, OnlyUnstaged: Boolean): TArray<TMenuItem>;
     procedure Show(
@@ -1143,6 +1458,7 @@ begin
   FContext := AContext;
   FRepo := AContext.Repo;
   FPaths := Paths;
+  FPainter := TPainter.Create(FRepo);
 end;
 
 function CountText(const Old, New: TBytes; out IsBinaryFile: Boolean): string;
@@ -1181,6 +1497,16 @@ begin
           );
           Items.AddOrSetValue(Change.Path, Item);
         end;
+    // An entry of `add -N` counts as an empty file that is staged
+    if not OnlyUnstaged then
+      for var Entry in Index.Entries do
+        if Entry.IntentToAdd and Spec.Matches(Entry.Path) then
+        begin
+          var Item := Default(TMenuItem);
+          Item.Path := Entry.Path;
+          Item.Staged := '+0/-0';
+          Items.AddOrSetValue(Entry.Path, Item);
+        end;
     for var Change in Files.Changes(Index, Spec, False) do
     begin
       var Item: TMenuItem;
@@ -1190,6 +1516,9 @@ begin
           Continue;
         Item := Default(TMenuItem);
         Item.Path := Change.Path;
+        var Entry: TIndexEntry;
+        if Index.TryGet(Change.Path, Entry) and Entry.IntentToAdd then
+          Item.Staged := '+0/-0';
       end;
       var New: TBytes := [];
       if (Change.NewMode <> 0) and (Change.NewMode <> ModeSubmodule) then
@@ -1229,11 +1558,17 @@ begin
   Result := 0;
 end;
 
-function WithKey(const Names: TArray<string>; At: Integer): string;
+function WithKey(
+  const Names: TArray<string>;
+  At: Integer;
+  const Painter: TPainter
+): string;
 begin
   var Size := KeyLength(Names, At);
   Result := Names[At];
-  if Size > 0 then
+  if (Size > 0) and Painter.IsOn then
+    Result := Painter.Paint('prompt', Result.Substring(0, Size)) + Result.Substring(Size)
+  else if Size > 0 then
     Result := '[' + Result.Substring(0, Size) + ']' + Result.Substring(Size);
 end;
 
@@ -1245,7 +1580,12 @@ procedure TMenu.Show(
 begin
   if Length(Items) = 0 then
     Exit;
-  EmitLine('     ' + 'staged'.PadLeft(12) + ' ' + 'unstaged'.PadLeft(12) + ' path');
+  EmitLine(
+    FPainter.Paint(
+      'header',
+      '     ' + 'staged'.PadLeft(12) + ' ' + 'unstaged'.PadLeft(12) + ' path'
+    )
+  );
   var Names: TArray<string> := [];
   for var Item in Items do
     Names := Names + [RelativeTo(FRepo.Prefix, Item.Path)];
@@ -1266,7 +1606,7 @@ begin
       Line := Line + Staged.PadLeft(12) + ' ' + Unstaged.PadLeft(12) + ' ';
     end;
     if WithKeys then
-      EmitLine(Line + WithKey(Names, I))
+      EmitLine(Line + WithKey(Names, I, FPainter))
     else
       EmitLine(Line + Names[I]);
   end;
@@ -1344,7 +1684,7 @@ begin
   while True do
   begin
     Show(Items, Chosen, WithCounts, True);
-    Emit(Prompt + '>> ');
+    Emit(FPainter.Paint('prompt', Prompt) + '>> ');
     var Line: string;
     if not ReadAnswer(Line) then
     begin
@@ -1356,7 +1696,8 @@ begin
       Break;
     if Line = '?' then
     begin
-      Emit(ChoiceHelp);
+      for var Item in Chomp(ChoiceHelp).Split([NewLine]) do
+        EmitLine(FPainter.Paint('help', Item));
       Continue;
     end;
     var IsAll := MarkChosen(
@@ -1365,7 +1706,7 @@ begin
       Chosen,
       procedure(Word: string)
       begin
-        Note('Huh (' + Word + ')?');
+        FPainter.Error('Huh (' + Word + ')?');
       end
     );
     if IsAll or AtOnce then
@@ -1543,19 +1884,19 @@ begin
   Status;
   while True do
   begin
-    EmitLine('*** Commands ***');
+    EmitLine(FPainter.Paint('header', '*** Commands ***'));
     var Names: TArray<string> := [];
     for var Name in Commands do
       Names := Names + [Name];
     for var I := 0 to High(Names) do
     begin
-      Emit('  ' + (I + 1).ToString + ': ' + WithKey(Names, I));
+      Emit('  ' + (I + 1).ToString + ': ' + WithKey(Names, I, FPainter));
       if I mod 4 = 3 then
         EmitLine('')
       else
         Emit(#9);
     end;
-    Emit('What now> ');
+    Emit(FPainter.Paint('prompt', 'What now') + '> ');
     var Line: string;
     if not ReadAnswer(Line) then
     begin
@@ -1597,7 +1938,7 @@ begin
               'add untracked - add contents of untracked files to the staged set of changes'#10
         );
     else
-      Note('Huh (' + Line + ')?');
+      FPainter.Error('Huh (' + Line + ')?');
     end;
   end;
   EmitLine('Bye.');

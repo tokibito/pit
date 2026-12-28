@@ -30,7 +30,6 @@ type
     Renormalize: Boolean;
     // From 1 to 100; 0 for the usual one
     RenameScore: Integer;
-    NoRenames: Boolean;
     // One history has the files of the other one in a directory. An empty path is looked for
     Subtree: Boolean;
     SubtreePath: string;
@@ -73,6 +72,10 @@ type
     Messages: TArray<string>;
     // A conflict that belongs to no path
     HasOther: Boolean;
+    // The other side is as the base
+    HasNoNews: Boolean;
+    // Files that the strategy resolve leaves in the form in which they are stored
+    AsStored: TArray<string>;
     function IsClean: Boolean;
   end;
 
@@ -1451,28 +1454,23 @@ begin
     FFiles.Add(Item.Path, VersionOf(Item.Mode, Item.Id));
     FSides.Add(Item.Path, 1);
   end;
-  var OurRenames := OurChanges;
-  var TheirRenames := TheirChanges;
-  if not FOptions.Choices.NoRenames then
-  begin
-    var Score := FOptions.Choices.RenameScore;
-    if Score = 0 then
-      Score := DefaultRenameScore;
-    OurRenames := DetectRenames(
-      FObjects,
-      OurChanges,
-      Score,
-      False,
-      RelevantFor(TheirChanges)
-    );
-    TheirRenames := DetectRenames(
-      FObjects,
-      TheirChanges,
-      Score,
-      False,
-      RelevantFor(OurChanges)
-    );
-  end;
+  var Score := FOptions.Choices.RenameScore;
+  if Score = 0 then
+    Score := DefaultRenameScore;
+  var OurRenames := DetectRenames(
+    FObjects,
+    OurChanges,
+    Score,
+    False,
+    RelevantFor(TheirChanges)
+  );
+  var TheirRenames := DetectRenames(
+    FObjects,
+    TheirChanges,
+    Score,
+    False,
+    RelevantFor(OurChanges)
+  );
   if FOptions.Depth = 0 then
   begin
     var TheirFiles := FlattenTree(FObjects, Theirs);
@@ -1695,6 +1693,7 @@ begin
     TheirTree := ShiftTree(Objects, Ours, Theirs, Options.Choices.SubtreePath);
   end;
   Result := TTreeMerger.Create(Objects, Options).Run(OldTree, Ours, TheirTree);
+  Result.HasNoNews := OldTree = TheirTree;
 end;
 
 type

@@ -137,7 +137,12 @@ type
     function PutOff(const Item: TTodoItem; const Commit: TCommit; const E: EPit): Integer;
     // These return -1 to go on, or else the exit code
     function Pick(const Item: TTodoItem): Integer;
-    function StopForEdit(const Item: TTodoItem; const Commit: TCommit): Integer;
+    // IsFailed when the editor did not work
+    function StopForEdit(
+      const Item: TTodoItem;
+      const Commit: TCommit;
+      IsFailed: Boolean = False
+    ): Integer;
     function RunExec(const Item: TTodoItem): Integer;
     function RunMerge(const Item: TTodoItem): Integer;
     procedure RunReset(const Item: TTodoItem);
@@ -515,8 +520,8 @@ begin
   var AuthorDate := Details.Author.Substring(Details.Author.LastIndexOf('>') + 2);
   if FIgnoresDate then
   begin
-    var Now_ := FRepo.CommitterIdent;
-    Details.Author := WhoOf(Details.Author) + Now_.Substring(Now_.LastIndexOf('>') + 1);
+    // Really the time of now, whatever the environment says
+    Details.Author := WhoOf(Details.Author) + ' ' + CurrentTime;
   end;
   if FKeepsDate then
     if FIgnoresDate then
@@ -546,7 +551,8 @@ begin
   Details.Parents := Details.Parents + Others;
   Details.Author := Author;
   Details.Message := Message;
-  if FSignOff then
+  // What is in place or was in a conflict has it already
+  if FSignOff and not InPlace and (How = TMessageWay.AsIs) then
     Details.Message := AddSignoff(Message, WhoOf(FRepo.CommitterIdent), '#', FRepo.Config);
   Complete(Details);
   if How <> TMessageWay.AsIs then
@@ -567,8 +573,12 @@ begin
     if Length(Details.Parents) > 0 then
       Request.OldTree := FRepo.Objects.ReadCommit(Details.Parents[0]).Tree;
     Request.Tree := Tree;
+    // It tells the status that this is no stop for an edit
+    if (Word <> '') and ((Word <> 'continue') or Has('message-squash')) then
+      WriteText(FRepo.GitPath('MERGE_MSG'), Details.Message);
     if not FinishMessage(FRepo, Request, Details.Message) then
       raise EPit.CreateSilent(1);
+    RemoveFile(FRepo.GitPath('MERGE_MSG'));
   end
   else
     Details.Message := PrepareMessage(FRepo, Details.Message, 'message');
@@ -740,14 +750,21 @@ begin
   end;
 end;
 
-function TRebase.StopForEdit(const Item: TTodoItem; const Commit: TCommit): Integer;
+function TRebase.StopForEdit(
+  const Item: TTodoItem;
+  const Commit: TCommit;
+  IsFailed: Boolean
+): Integer;
 begin
   SaveStop(Commit, Commit.Message + NewLine);
   Save('amend', FRepo.HeadCommit.ToHex + NewLine);
-  ClearProgress;
+  if not IsFailed then
+  begin
+    ClearProgress;
+    Note('Stopped at ' + FRepo.Objects.Abbreviate(Commit.Id) + '...  ' + Item.Text);
+  end;
   Note(
-    'Stopped at ' + FRepo.Objects.Abbreviate(Commit.Id) + '...  ' + Item.Text + NewLine +
-        'You can amend the commit now, with'#10#10'  git commit --amend '#10#10 +
+    'You can amend the commit now, with'#10#10'  git commit --amend '#10#10 +
         'Once you are satisfied with your changes, run'#10#10'  git rebase --continue'
   );
   Result := 0;
@@ -808,7 +825,7 @@ begin
     if Item.Verb = TTodoVerb.Reword then
       if not Reword then
       begin
-        StopForEdit(Item, Commit);
+        StopForEdit(Item, Commit, True);
         Exit(1);
       end;
     if Item.Verb = TTodoVerb.Edit then
@@ -821,8 +838,9 @@ begin
   if not Commit.FirstParent.IsZero then
     ParentTree := FRepo.Objects.ReadCommit(Commit.FirstParent).Tree;
   var HeadTree := FRepo.HeadTree;
-  var Merged := MergeTrees(
-    FRepo.Objects,
+  var Merged := MergeByStrategy(
+    FRepo,
+    Load('strategy').Trim,
     ParentTree,
     HeadTree,
     Commit.Tree,
@@ -848,10 +866,10 @@ begin
     end
     else
     begin
-      WriteText(
-        FRepo.GitPath('MERGE_MSG'),
-        Commit.Message + ConflictList(Merged.Conflicted)
-      );
+      var Message := Commit.Message;
+      if FSignOff then
+        Message := AddSignoff(Message, WhoOf(FRepo.CommitterIdent), '#', FRepo.Config);
+      WriteText(FRepo.GitPath('MERGE_MSG'), Message + ConflictList(Merged.Conflicted));
       SaveStop(Commit, Commit.Message + NewLine);
     end;
     NoteStopped(FRepo, Commit, Item.Text, FAutoUpdate);
@@ -2101,9 +2119,7 @@ begin
             '''; valid values are "drop", "keep", and "ask".'
       );
     end;
-  if Args.Has('strategy') and (Args.Get('strategy') <> 'ort') and
-      (Args.Get('strategy') <> 'recursive') and (Args.Get('strategy') <> 'subtree') then
-    raise EPit.CreateFmt('merge strategy ''%s'' is not supported', [Args.Get('strategy')]);
+  CheckStrategy(Args.Get('strategy'));
   // Checks the options
   var Probe := Default(TMergeOptions);
   ApplyChoices(Repo, Args.GetAll('strategy-option'), Probe);

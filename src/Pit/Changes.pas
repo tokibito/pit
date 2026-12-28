@@ -79,6 +79,9 @@ function Similarity(const A, B: TBytes): Integer;
 const
   MaxSimilarity = 60000;
 
+// A score as `-M` takes it: `90%`, or `9`, the digits of a fraction
+function TryParseScore(const Text: string; out Score: Integer): Boolean;
+
 implementation
 
 uses
@@ -658,6 +661,23 @@ begin
     Joined.Add(Change);
   end;
   Result := Joined.ToArray;
+end;
+
+function TryParseScore(const Text: string; out Score: Integer): Boolean;
+begin
+  Score := 0;
+  var Number: Integer;
+  if Text.EndsWith('%') then
+    Result := TryStrToInt(Text.Substring(0, Length(Text) - 1), Number)
+  else
+  begin
+    Result := (Length(Text) < 9) and TryStrToInt(Text, Number);
+    if Result and (Number > 0) then
+      Number := Round(100 * Double.Parse('0.' + Text));
+  end;
+  Result := Result and (Number >= 0);
+  if Result then
+    Score := Min(Number, 100);
 end;
 
 end.

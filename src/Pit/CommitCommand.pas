@@ -470,7 +470,7 @@ begin
       Exit(Ord(not Status.HasStaged and (Operation <> TOperation.Merging)));
     end;
 
-    if not Args.Has('allow-empty') and (Melt.Kind <> 'reword') and
+    if not Args.Has('allow-empty') and not NewText and
         (Operation <> TOperation.Merging) and
         // The first commit may not be empty either; an amended merge may
         (Details.Tree = ParentTree) and (Length(Details.Parents) < 2) then
@@ -522,9 +522,11 @@ begin
     end
     else if NewText then
     begin
+      // The body of a message that is one of these already is the new message
       Message := Melt.Target.Message;
-      if not Melt.Target.Subject.StartsWith('amend! ') then
-        Message := 'amend! ' + Melt.Target.Subject + NewLine + NewLine + Message;
+      if Melt.Target.Subject.StartsWith('amend! ') then
+        Message := Message.Substring(Length(FirstLine(Message))).TrimLeft([#10]);
+      Message := 'amend! ' + Melt.Target.Subject + NewLine + NewLine + Message;
       Kind := ['message'];
     end
     else if Args.Has('fixup') then
@@ -638,10 +640,6 @@ begin
         Note('Aborting commit due to empty commit message body.');
         Exit(1);
       end;
-      // The new subject may have to be found by others
-      Message := 'amend! ' +
-          ParseCommit(TOid.Zero, BuildCommit(EmptyTree, [], '', '', Body)).Subject + NewLine +
-          NewLine + Body;
     end;
     Details.Message := Message;
 

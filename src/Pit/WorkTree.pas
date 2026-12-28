@@ -92,6 +92,8 @@ type
     ): TIndexEntry;
     // Writes the files that were put off and brings their entries up to date
     procedure FinishEntries(const Index: TIndex);
+    // Writes contents in the form in which they are stored
+    function WriteStored(const Path: string; Mode: Integer; const Contents: TBytes): TFileState;
     // The contents are taken as they are
     function WriteContents(const Path: string; Mode: Integer; const Contents: TBytes): TFileState;
     procedure Remove(const Path: string);
@@ -465,6 +467,23 @@ begin
       SetExecutable(Full);
   end;
   Result := StateOf(Full);
+end;
+
+function TWorkTree.WriteStored(
+  const Path: string;
+  Mode: Integer;
+  const Contents: TBytes
+): TFileState;
+begin
+  if Mode = ModeLink then
+    Exit(WriteContents(Path, Mode, Contents));
+  Result := WriteContents(
+    Path,
+    Mode,
+    FConverter.ToWork(Path, Contents, HashObject(TObjectKind.Blob, Contents))
+  );
+  if NameOf(Path) = '.gitattributes' then
+    ResetAttributes(FRepo);
 end;
 
 function TWorkTree.WriteEntry(

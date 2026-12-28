@@ -233,6 +233,8 @@ begin
   var Comment := Request.Comment;
   if Comment = '' then
     Comment := CommentChar(Repo.Config, Message);
+  if Request.UsesEditor and (Request.Mode <> TCleanup.Verbatim) then
+    Message := StripSpace(Message, '');
   if Request.UsesEditor and not Request.NoHints then
   begin
     if (Message <> '') and not Message.EndsWith(NewLine) then

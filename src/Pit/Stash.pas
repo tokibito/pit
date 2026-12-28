@@ -36,6 +36,7 @@ uses
   Pit.Checkout,
   Pit.Command,
   Pit.Dates,
+  Pit.Drivers,
   Pit.Files,
   Pit.Format,
   Pit.Hunks,
@@ -352,6 +353,17 @@ begin
     end;
     var Current := Files.ReadContents(Change.Path, State);
     var New := Repo.Objects.ReadBlob(Change.NewId);
+    var Driver := DiffDriverOf(Repo, Change.Path);
+    if Driver.IsBinary(Old) or Driver.IsBinary(New) then
+    begin
+      // git makes a patch without the contents, which it cannot take back then
+      Note(
+        'error: cannot apply binary patch to ''' + Change.Path + ''' without full index line'
+      );
+      Note('error: ' + Change.Path + ': patch does not apply');
+      Result := False;
+      Continue;
+    end;
     if (Change.Status = 'A') and not SameBytes(Current, New) then
       FailedAt := 1
     else if Change.Status <> 'A' then
@@ -377,7 +389,7 @@ begin
     else
     begin
       Files.ClearWay(Item.Path);
-      Files.WriteContents(Item.Path, Item.Mode, Item.Data);
+      Files.WriteStored(Item.Path, Item.Mode, Item.Data);
     end;
 end;
 
@@ -717,6 +729,8 @@ end;
 { The commands }
 
 const
+  // Not for `save`
+  PathFlags = ' pathspec-from-file= pathspec-file-nul';
   PushFlags = 'm|message= u|include-untracked a|all k|keep-index no-keep-index S|staged ' +
       'p|patch q|quiet';
 
@@ -845,6 +859,8 @@ begin
   end;
   var Proc: TCommandProc;
   FindCommand('diff', Proc);
+  if not TArray.Contains<string>(Flags, '--ext-diff') then
+    Flags := Flags + ['--no-ext-diff'];
   Context.Arguments := Flags + [OldTree.ToHex, NewTree.ToHex];
   Result := Proc(Context);
 end;
@@ -868,6 +884,38 @@ begin
   Result := ApplyStash(Context, Stash, True, False);
   if (Result = 0) and (Stash.Number >= 0) then
     DropStash(Context.Repo, Stash, False);
+end;
+
+// The paths of the arguments or of the file with paths
+function PathsOf(
+  const Context: TContext;
+  const Args: TArgs;
+  const Given: TArray<string>
+): TArray<string>;
+begin
+  if not Args.Has('pathspec-from-file') then
+  begin
+    if Args.Has('pathspec-file-nul') then
+      raise EPit.Create(
+        'the option ''--pathspec-file-nul'' requires ''--pathspec-from-file'''
+      );
+    Exit(Given);
+  end;
+  if Args.Has('patch') then
+    raise EPit.Create('options ''--pathspec-from-file'' and ''--patch'' cannot be used together');
+  if Length(Given) > 0 then
+    raise EPit.Create(
+      '''--pathspec-from-file'' and pathspec arguments cannot be used together'
+    );
+  var Name := Args.Get('pathspec-from-file');
+  if Name = '-' then
+    Exit(SplitItems(TextOf(ReadInput), Args.Has('pathspec-file-nul')));
+  if not IsFile(Context.FullPath(Name)) then
+    raise EPit.CreateFmt(
+      'could not open ''%s'' for reading: No such file or directory',
+      [Name]
+    );
+  Result := SplitItems(ReadText(Context.FullPath(Name)), Args.Has('pathspec-file-nul'));
 end;
 
 function RunStash(const Context: TContext): Integer;
@@ -896,14 +944,14 @@ begin
   if Verb = '' then
   begin
     // Only options may follow when `push` is left out
-    var Args := TArgs.Create(Arguments, PushFlags);
+    var Args := TArgs.Create(Arguments, PushFlags + PathFlags);
     if Length(Args.Free) > 0 then
       raise EPit.CreateFmt(
         'subcommand wasn''t specified; ''push'' can''t be assumed due to unexpected token ''%s''',
         [Args.Free[0]]
       );
     var Options := PushOptionsOf(Arguments, Args);
-    Options.Paths := Args.AfterDashes;
+    Options.Paths := PathsOf(Context, Args, Args.AfterDashes);
     Exit(PushStash(Repo, Options));
   end;
   Arguments := Copy(Arguments, 1, Length(Arguments));
@@ -911,9 +959,9 @@ begin
   case Verb of
     'push':
     begin
-      var Args := TArgs.Create(Arguments, PushFlags);
+      var Args := TArgs.Create(Arguments, PushFlags + PathFlags);
       var Options := PushOptionsOf(Arguments, Args);
-      Options.Paths := Args.All;
+      Options.Paths := PathsOf(Context, Args, Args.All);
       Result := PushStash(Repo, Options);
     end;
     'save':

@@ -7,6 +7,8 @@ interface
 // Reads the date formats of git (git-commit, "DATE FORMATS") and gives `seconds zone`
 function ParseDate(const Text: string): string;
 // The current time, or the one of the environment variable when it is set
+// The time of now as it is stored in a commit
+function CurrentTime: string;
 function DateFrom(const Variable: string): string;
 function OffsetMinutes(const Zone: string): Integer;
 // The offset of this computer at the time
@@ -171,13 +173,18 @@ begin
   Result := Seconds.ToString + ' ' + Zone;
 end;
 
+function CurrentTime: string;
+begin
+  var Seconds := TInstant.Now.ToUnixSeconds;
+  Result := Seconds.ToString + ' ' + LocalZone(Seconds);
+end;
+
 function DateFrom(const Variable: string): string;
 begin
   var Text := EnvVar(Variable);
   if Text <> '' then
     Exit(ParseDate(Text));
-  var Seconds := TInstant.Now.ToUnixSeconds;
-  Result := Seconds.ToString + ' ' + LocalZone(Seconds);
+  Result := CurrentTime;
 end;
 
 procedure Split(const Seconds: Int64; const Zone: string; out Date: TDateTime; out Clock: string);
