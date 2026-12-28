@@ -32,6 +32,8 @@ type
     procedure RaiseBlocked(Reason: TCheckoutReason);
   public
     constructor Create(const ARepo: TRepo; const AIndex: TIndex);
+    // Tells the filters what is checked out: the full name of a branch, or an empty string
+    procedure Describe(const RefName: string; const Commit: TOid);
     // Changes only what differs between the trees. Raises EPit before the first change when
     // something would be lost. The caller saves the index.
     procedure Move(
@@ -52,6 +54,7 @@ implementation
 uses
   Pit.Attributes,
   Pit.Changes,
+  Pit.Convert,
   Pit.Files,
   Pit.Ignore,
   System.Generics.Collections,
@@ -63,9 +66,16 @@ begin
   FRepo := ARepo;
   FIndex := AIndex;
   FTree := TWorkTree.Create(ARepo);
+  FTree.OnlyStates := True;
   FDirty := TVec<string>.Create;
   FUntracked := TVec<string>.Create;
   FLost := TVec<string>.Create;
+end;
+
+procedure TCheckout.Describe(const RefName: string; const Commit: TOid);
+begin
+  ConverterOf(FRepo).RefName := RefName;
+  ConverterOf(FRepo).Treeish := Commit;
 end;
 
 function TCheckout.IsClean(const Path: string): Boolean;

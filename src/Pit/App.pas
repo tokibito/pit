@@ -19,6 +19,7 @@ uses
   Pit.Branches,
   Pit.Command,
   Pit.Convert,
+  Pit.Drivers,
   Pit.Files,
   Pit.Maintenance,
   Pit.Merging,
@@ -122,6 +123,7 @@ end;
 function RunPit(const Arguments: TArray<string>): Integer;
 begin
   RegisterAll;
+  RepoOpened := AttachMergeDrivers;
   try
     try
       Result := RunCommand(Arguments);

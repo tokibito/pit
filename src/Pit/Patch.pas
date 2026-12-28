@@ -76,8 +76,9 @@ type
   TContents = record
     Old, New: TBytes;
     Driver: TDiffDriver;
-    // Among the files that are shown, from 1
-    Position, Total: Integer;
+    Total: Integer;
+    // The new version is a file of the work tree
+    IsFile: Boolean;
   end;
 
 function SubmoduleText(const Id: TOid): TBytes;
@@ -103,7 +104,10 @@ begin
     Result.New := SubmoduleText(Change.NewId)
   else if Change.NewMode <> 0 then
     if Assigned(ReadNew) then
-      Result.New := ReadNew(Change)
+    begin
+      Result.New := ReadNew(Change);
+      Result.IsFile := True;
+    end
     else if not Change.NewId.IsZero then
       Result.New := Repo.Objects.ReadBlob(Change.NewId);
 end;
@@ -137,6 +141,9 @@ begin
     External := Repo.Config.Get('diff.external');
   if External <> '' then
   begin
+    var NewId := Change.NewId;
+    if Contents.IsFile then
+      NewId := TOid.Zero;
     RunExternalDiff(
       Repo,
       External,
@@ -144,13 +151,24 @@ begin
       Contents.Old,
       Contents.New,
       Change.OldId,
-      Change.NewId,
+      NewId,
       Change.OldMode,
       Change.NewMode,
-      Contents.Position,
       Contents.Total
     );
     Exit;
+  end;
+  // A program that fails ends the command before the header
+  var Old := Contents.Old;
+  var New := Contents.New;
+  var IsConverted := not Options.NoTextConv and (Contents.Driver.TextConv <> '') and
+      (Change.OldMode <> ModeLink) and (Change.NewMode <> ModeLink);
+  if IsConverted and (Change.OldId <> Change.NewId) then
+  begin
+    if Change.OldMode <> 0 then
+      Old := ConvertToText(Repo, Contents.Driver, Old, Change.OldId);
+    if Change.NewMode <> 0 then
+      New := ConvertToText(Repo, Contents.Driver, New, Change.NewId);
   end;
   EmitLine('diff --git ' + QuotePath('a/' + Change.OldPath) + ' ' + QuotePath('b/' + Change.Path));
   if Change.OldMode = 0 then
@@ -192,17 +210,7 @@ begin
   var NewSide := '/dev/null';
   if Change.NewMode <> 0 then
     NewSide := SideName('b/', Change.Path);
-  var Old := Contents.Old;
-  var New := Contents.New;
-  if not Options.NoTextConv and (Contents.Driver.TextConv <> '') and
-      (Change.OldMode <> ModeLink) and (Change.NewMode <> ModeLink) then
-  begin
-    if Change.OldMode <> 0 then
-      Old := ConvertToText(Repo, Contents.Driver, Old, Change.OldId);
-    if Change.NewMode <> 0 then
-      New := ConvertToText(Repo, Contents.Driver, New, Change.NewId);
-  end
-  else if Contents.Driver.IsBinary(Old) or Contents.Driver.IsBinary(New) then
+  if not IsConverted and (Contents.Driver.IsBinary(Old) or Contents.Driver.IsBinary(New)) then
   begin
     EmitLine('Binary files ' + OldSide.TrimRight + ' and ' + NewSide.TrimRight + ' differ');
     Exit;
@@ -485,7 +493,6 @@ begin
       if Changes[I].Status <> 'U' then
       begin
         Loaded[I] := LoadContents(Repo, Changes[I], ReadNew);
-        Loaded[I].Position := I + 1;
         Loaded[I].Total := Length(Changes);
       end;
   end;

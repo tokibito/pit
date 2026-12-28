@@ -70,6 +70,8 @@ begin
   var Bytes := Pending.ToBytes;
   Pending.Clear;
   TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes));
+  // The stream keeps it otherwise, and a program that is started now would write before it
+  Flush(Output);
 end;
 
 function Buffer: TByteBuilder;

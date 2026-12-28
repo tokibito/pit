@@ -49,6 +49,8 @@ type
   public
     // How Check and Changes tell about line breaks
     StoreMode: TStoreMode;
+    // Nobody looks at the new names of changed files: they are not always given
+    OnlyStates: Boolean;
     constructor Create(const ARepo: TRepo);
     function FullPath(const Path: string): string;
     // The mode git gives the file. KnownMode is used where the file system has no executable bit
@@ -235,13 +237,16 @@ begin
       Exit(TWorkState.Same);
     Exit(TWorkState.Modified);
   end;
+  // git takes a file of another size for changed, also when it would be stored as the same
+  if OnlyStates and (Entry.Size <> 0) and (Entry.Size <> State.Size) and
+      ((NewMode and $F000) = (Entry.Mode and $F000)) then
+    Exit(TWorkState.Modified);
   FConverter.UseIndex(Index);
   NewId := HashObject(TObjectKind.Blob, ReadContents(Entry.Path, State, StoreMode));
   if (NewMode and $F000) <> (Entry.Mode and $F000) then
     Exit(TWorkState.TypeChanged);
   if (NewId <> Entry.Id) or (NewMode <> Entry.Mode) or Entry.IntentToAdd then
     Exit(TWorkState.Modified);
-  // git takes a file of another size for changed, also when it would be stored as the same
   if (Entry.Size <> 0) and (Entry.Size <> State.Size) then
     Exit(TWorkState.Modified);
   if not Entry.HasState(State) then

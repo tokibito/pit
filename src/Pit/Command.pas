@@ -32,6 +32,10 @@ type
   // Returns the exit code
   TCommandProc = function(const Context: TContext): Integer;
 
+var
+  // Called with the repository a command works in. Units that need it can not be used from here.
+  RepoOpened: procedure(const Repo: TRepo);
+
 procedure RegisterCommand(const Name, Summary: string; const Proc: TCommandProc);
 function FindCommand(const Name: string; out Proc: TCommandProc): Boolean;
 function CommandList: string;
@@ -57,7 +61,11 @@ var
 function TContext.GetRepo: TRepo;
 begin
   if FRepo = nil then
+  begin
     FRepo := FindRepo(Directory, Overrides);
+    if Assigned(RepoOpened) then
+      RepoOpened(FRepo);
+  end;
   Result := FRepo;
 end;
 

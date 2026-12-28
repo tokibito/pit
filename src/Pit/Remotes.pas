@@ -837,7 +837,9 @@ begin
     if not Args.Has('no-checkout') then
     begin
       var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-      TCheckout.Create(Repo, Index).Force(Repo.Objects.ReadCommit(Commit).Tree);
+      var Checkout := TCheckout.Create(Repo, Index);
+      Checkout.Describe(Repo.Refs.HeadBranch, Commit);
+      Checkout.Force(Repo.Objects.ReadCommit(Commit).Tree);
       Index.Save;
     end;
   except

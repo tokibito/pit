@@ -48,7 +48,9 @@ procedure UpdateTracked(
   const Report: TProc<string>
 );
 begin
+  Tree.OnlyStates := True;
   var Changes := Tree.Changes(Index, Spec, False);
+  Tree.OnlyStates := False;
   for var Path in Index.UnmergedPaths do
     if Spec.Matches(Path) then
     begin
@@ -894,6 +896,10 @@ begin
     Repo.NeedWorkTree;
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     var Checkout := TCheckout.Create(Repo, Index);
+    var RefName := FullRefName(Repo, Target);
+    if RefName = 'HEAD' then
+      RefName := Repo.Refs.HeadBranch;
+    Checkout.Describe(RefName, NewId);
     if Args.Has('keep') then
     begin
       if Index.HasConflicts or (CurrentOperation(Repo) = TOperation.Merging) then

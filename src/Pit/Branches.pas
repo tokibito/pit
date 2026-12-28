@@ -111,6 +111,7 @@ begin
   var OldId := Repo.HeadCommit;
   var NewTree := Repo.Objects.ReadCommit(Id).Tree;
   var Checkout := TCheckout.Create(Repo, Index);
+  Checkout.Describe(Branch, Id);
   if Force then
     Checkout.Force(NewTree)
   else
@@ -251,6 +252,7 @@ begin
     if Moves then
       CheckNoConflicts(Index);
     var Checkout := TCheckout.Create(Repo, Index);
+    Checkout.Describe(Full, Id);
     var NewTree := Repo.Objects.ReadCommit(Id).Tree;
     if Force then
       Checkout.Force(NewTree)
@@ -769,7 +771,8 @@ begin
     Options.Staged := True;
   end;
   var Count := RestorePaths(Repo, Paths, Options);
-  if not Quiet then
+  // git is silent when the paths are after dashes
+  if not Quiet and not Args.HasDashes then
   begin
     var Noun := ' paths';
     if Count = 1 then

@@ -672,11 +672,17 @@ begin
       TFavor.None:
       begin
         if FOptions.Depth = 0 then
-          Say(
+        begin
+          // Before the line that tells about the merge
+          var Told: string;
+          if not FMessages.TryGetValue(Path, Told) then
+            Told := '';
+          FMessages.AddOrSetValue(
             Path,
             'warning: Cannot merge binary files: ' + Path + ' (' + FOptions.Labels.Ours +
-                ' vs. ' + FOptions.Labels.Theirs + ')'
-          )
+                ' vs. ' + FOptions.Labels.Theirs + ')' + NewLine + Told
+          );
+        end
         else if Base.Exists then
           Result.Id := Base.Id;
         IsClean := False;

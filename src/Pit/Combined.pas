@@ -285,7 +285,8 @@ begin
         Target.AddText(Marks);
         Target.Add(Text);
         if (Length(Text) = 0) or (Text[High(Text)] <> 10) then
-          Target.AddText(#10'\ No newline at end of file'#10);
+          // git does not tell about it in this format
+          Target.AddByte(10);
       end;
   var I := 0;
   while I < Starts.Count do
