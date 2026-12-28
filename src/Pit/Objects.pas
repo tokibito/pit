@@ -6,6 +6,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.CommitGraph,
   Pit.Oid,
   Pit.Pack,
   System.Generics.Collections,
@@ -26,21 +27,44 @@ type
     function IsTree: Boolean;
   end;
 
+  TObjectStore = class;
+
+  // The texts of a commit that comes from the commit graph are read when they are asked for
   TCommit = class(TRefObject)
+  private
+    [weak]
+    FStore: TObjectStore;
+    FParents: TArray<TOid>;
+    FParentsKnown: Boolean;
+    FAuthor, FCommitter, FExtra, FMessage: string;
+    procedure Load;
+    function GetParents: TArray<TOid>;
+    procedure SetParents(const Value: TArray<TOid>);
+    procedure Parse(const Data: TBytes);
+    function GetAuthor: string;
+    function GetCommitter: string;
+    function GetExtra: string;
+    function GetMessage: string;
   public
     Id: TOid;
     Tree: TOid;
-    Parents: TArray<TOid>;
-    // `Name <email> seconds zone`
-    Author: string;
-    Committer: string;
-    // The other headers with their line breaks
-    Extra: string;
-    Message: string;
     // Seconds of the committer
     Time: Int64;
+    // Counts the commits of the store, so that walks can keep notes in arrays
+    Number: Integer;
+    // In the commit graph, or -1
+    Position: Integer;
+    // Larger than the one of every parent, or 0 while it is not known
+    Generation: Int64;
     function Subject: string;
     function FirstParent: TOid;
+    property Parents: TArray<TOid> read GetParents write SetParents;
+    // `Name <email> seconds zone`
+    property Author: string read GetAuthor write FAuthor;
+    property Committer: string read GetCommitter write FCommitter;
+    // The other headers with their line breaks
+    property Extra: string read GetExtra write FExtra;
+    property Message: string read GetMessage write FMessage;
   end;
 
   TTag = record
@@ -57,6 +81,12 @@ type
     FPacks: TArray<TPack>;
     FPacksLoaded: Boolean;
     FCommits: TDictionary<TOid, TCommit>;
+    FCommitCount: Integer;
+    FGraph: TCommitGraph;
+    FGraphLoaded: Boolean;
+    // By the position in the graph
+    FGraphCommits: TArray<TCommit>;
+    FGraphTest: TFunc<Boolean>;
     FTrees: TDictionary<TOid, TArray<TTreeEntry>>;
     FLoose: TDictionary<Integer, TArray<TOid>>;
     function LoosePath(const Id: TOid): string;
@@ -65,6 +95,9 @@ type
     function TryReadLoose(const Id: TOid; out Item: TRawObject): Boolean;
     function LooseNames(First: Integer): TArray<TOid>;
     function FindPacked(const Id: TOid; out Pack: TPack): Integer;
+    function GetGraph: TCommitGraph;
+    function CommitAt(Position: Integer): TCommit;
+    function ParentsAt(Position: Integer): TArray<TOid>;
   public
     constructor Create(const ADirectory: string);
     destructor Destroy; override;
@@ -82,7 +115,11 @@ type
     function ReadLoose(const Id: TOid): TRawObject;
     function ReadBlob(const Id: TOid): TBytes;
     function ReadTree(const Id: TOid): TArray<TTreeEntry>;
+    // Always the same object for a name
     function ReadCommit(const Id: TOid): TCommit;
+    function ReadParents(const Commit: TCommit): TArray<TCommit>;
+    // Forgets the commits, whose parents may have changed (shallow or replaced ones)
+    procedure ForgetCommits;
     function ReadTag(const Id: TOid): TTag;
     // Follows tags to an object of the kind; any kind when it is Unknown
     function Peel(const Id: TOid; Kind: TObjectKind): TOid;
@@ -94,6 +131,13 @@ type
     function PathOfLoose(const Id: TOid): string;
     property Directory: string read FDirectory;
     property Packs: TArray<TPack> read GetPacks;
+    // Nil when there is none
+    property Graph: TCommitGraph read GetGraph;
+    // Whether the commit graph may be used: it has what the commits say, not what a shallow
+    // repository or a replacement makes of them. Without a test it is not used.
+    property GraphTest: TFunc<Boolean> write FGraphTest;
+    // How many commits were read
+    property CommitCount: Integer read FCommitCount;
   end;
 
 function HashObject(Kind: TObjectKind; const Data: TBytes): TOid;
@@ -293,16 +337,78 @@ function ParseCommit(const Id: TOid; const Data: TBytes): TCommit;
 begin
   Result := TCommit.Create;
   Result.Id := Id;
+  Result.Position := -1;
+  Result.Parse(Data);
+end;
+
+procedure TCommit.Load;
+begin
+  if FStore = nil then
+    Exit;
+  // Asks the store while it is known
+  GetParents;
+  var Store := FStore;
+  if Store = nil then
+    Exit;
+  FStore := nil;
+  Parse(Store.ReadKind(Id, TObjectKind.Commit));
+end;
+
+function TCommit.GetParents: TArray<TOid>;
+begin
+  if not FParentsKnown then
+  begin
+    FParentsKnown := True;
+    if Position >= 0 then
+      FParents := FStore.ParentsAt(Position);
+  end;
+  Result := FParents;
+end;
+
+procedure TCommit.SetParents(const Value: TArray<TOid>);
+begin
+  FParentsKnown := True;
+  FParents := Value;
+end;
+
+function TCommit.GetAuthor: string;
+begin
+  Load;
+  Result := FAuthor;
+end;
+
+function TCommit.GetCommitter: string;
+begin
+  Load;
+  Result := FCommitter;
+end;
+
+function TCommit.GetExtra: string;
+begin
+  Load;
+  Result := FExtra;
+end;
+
+function TCommit.GetMessage: string;
+begin
+  Load;
+  Result := FMessage;
+end;
+
+procedure TCommit.Parse(const Data: TBytes);
+begin
+  FParentsKnown := True;
+  FParents := nil;
   // The fixed part from the bytes, without making text of the names
   var At := 0;
   if StartsAt(Data, 0, 'tree ') then
   begin
-    Result.Tree := TOid.FromHexBytes(Data, 5);
+    Tree := TOid.FromHexBytes(Data, 5);
     At := 6 + HexSize;
   end;
   while StartsAt(Data, At, 'parent ') do
   begin
-    Result.Parents := Result.Parents + [TOid.FromHexBytes(Data, At + 7)];
+    FParents := FParents + [TOid.FromHexBytes(Data, At + 7)];
     Inc(At, 8 + HexSize);
   end;
   var Text := TextOf(Data, At, Length(Data) - At);
@@ -314,19 +420,19 @@ begin
       Stop := Length(Text);
     if Stop = At then
     begin
-      Result.Message := Text.Substring(At + 1);
+      FMessage := Text.Substring(At + 1);
       Break;
     end;
     var Line := Text.Substring(At, Stop - At);
     At := Stop + 1;
     if Line.StartsWith('author ') then
-      Result.Author := Line.Substring(7)
+      FAuthor := Line.Substring(7)
     else if Line.StartsWith('committer ') then
-      Result.Committer := Line.Substring(10)
+      FCommitter := Line.Substring(10)
     else
-      Result.Extra := Result.Extra + Line + NewLine;
+      FExtra := FExtra + Line + NewLine;
   end;
-  Result.Time := TimeOf(Result.Committer);
+  Time := TimeOf(FCommitter);
 end;
 
 function BuildCommit(
@@ -606,12 +712,81 @@ begin
   FTrees.Add(Id, Result);
 end;
 
+function TObjectStore.GetGraph: TCommitGraph;
+begin
+  if not FGraphLoaded then
+  begin
+    FGraphLoaded := True;
+    if Assigned(FGraphTest) and FGraphTest() then
+      FGraph := LoadCommitGraph(FDirectory);
+    if FGraph <> nil then
+      SetLength(FGraphCommits, FGraph.Count);
+  end;
+  Result := FGraph;
+end;
+
+function TObjectStore.CommitAt(Position: Integer): TCommit;
+begin
+  Result := FGraphCommits[Position];
+  if Result <> nil then
+    Exit;
+  Result := TCommit.Create;
+  Result.FStore := Self;
+  Result.Position := Position;
+  Result.Number := FCommitCount;
+  Result.Id := FGraph.IdAt(Position);
+  Result.Tree := FGraph.TreeAt(Position);
+  Result.Time := FGraph.TimeAt(Position);
+  Result.Generation := FGraph.GenerationAt(Position);
+  Inc(FCommitCount);
+  FGraphCommits[Position] := Result;
+end;
+
+function TObjectStore.ParentsAt(Position: Integer): TArray<TOid>;
+begin
+  var Positions := FGraph.ParentsAt(Position);
+  SetLength(Result, Length(Positions));
+  for var I := 0 to High(Positions) do
+    Result[I] := FGraph.IdAt(Positions[I]);
+end;
+
 function TObjectStore.ReadCommit(const Id: TOid): TCommit;
 begin
   if FCommits.TryGetValue(Id, Result) then
     Exit;
+  if GetGraph <> nil then
+  begin
+    var Position := FGraph.Find(Id);
+    if Position >= 0 then
+      Exit(CommitAt(Position));
+  end;
   Result := ParseCommit(Id, ReadKind(Id, TObjectKind.Commit));
+  Result.Number := FCommitCount;
+  Inc(FCommitCount);
   FCommits.Add(Id, Result);
+end;
+
+function TObjectStore.ReadParents(const Commit: TCommit): TArray<TCommit>;
+begin
+  if (Commit.Position >= 0) and (FGraph <> nil) then
+  begin
+    var Positions := FGraph.ParentsAt(Commit.Position);
+    SetLength(Result, Length(Positions));
+    for var I := 0 to High(Positions) do
+      Result[I] := CommitAt(Positions[I]);
+    Exit;
+  end;
+  SetLength(Result, Length(Commit.Parents));
+  for var I := 0 to High(Result) do
+    Result[I] := ReadCommit(Commit.Parents[I]);
+end;
+
+procedure TObjectStore.ForgetCommits;
+begin
+  FCommits.Clear;
+  FGraph := nil;
+  FGraphCommits := nil;
+  FGraphLoaded := False;
 end;
 
 function TObjectStore.ReadTag(const Id: TOid): TTag;

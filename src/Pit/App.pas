@@ -18,6 +18,7 @@ uses
   Pit.Branches,
   Pit.Command,
   Pit.Files,
+  Pit.GraphWriter,
   Pit.Maintenance,
   Pit.Merging,
   Pit.Output,
@@ -34,6 +35,7 @@ begin
   RegisterRemotes;
   RegisterMaintenance;
   RegisterPlumbing;
+  RegisterGraph;
 end;
 
 function UsageText: string;

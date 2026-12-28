@@ -11,19 +11,30 @@ uses
   System.Generics.Collections;
 
 type
-  // Commits by time, the newest first. Equal times keep the order of insertion.
+  // Commits by a number, mostly their time: the largest first. Equal ones keep the order of
+  // insertion.
   TCommitQueue = class(TRefObject)
   private
     FItems: TArray<TCommit>;
+    FKeys: TArray<Int64>;
     FOrders: TArray<Integer>;
     FCount: Integer;
     FNext: Integer;
-    function Before(X, Y: Integer): Boolean;
-    procedure Swap(X, Y: Integer);
   public
-    procedure Push(const Commit: TCommit);
+    procedure Push(const Commit: TCommit); overload;
+    procedure Push(const Commit: TCommit; const Key: Int64); overload;
     function Pop: TCommit;
     property Count: Integer read FCount;
+  end;
+
+  // Notes about the commits of a store, which are 0 at first
+  TCommitNotes = class(TRefObject)
+  private
+    FValues: TArray<Integer>;
+    function GetValue(const Commit: TCommit): Integer;
+    procedure SetValue(const Commit: TCommit; Value: Integer);
+  public
+    property Values[const Commit: TCommit]: Integer read GetValue write SetValue; default;
   end;
 
   TWalkOrder = (ByDate, Topological);
@@ -50,6 +61,13 @@ function WalkCommits(
 
 // All commits reachable from the tips
 function Reachable(const Objects: TObjectStore; const Tips: TArray<TOid>): THashSet<TOid>;
+// Notes with 1 for them
+function MarkReachable(const Objects: TObjectStore; const Tips: TArray<TOid>): TCommitNotes;
+// Notes that are not 0 for the commits that Hidden reach, as far as Tips reach them too
+function MarkHidden(const Objects: TObjectStore; const Tips, Hidden: TArray<TOid>): TCommitNotes;
+// A number that is larger than the ones of all commits below. Reads all of them unless they are in
+// the commit graph.
+function GenerationOf(const Objects: TObjectStore; const Commit: TCommit): Int64;
 
 // The best common ancestors, the newest first
 function MergeBases(const Objects: TObjectStore; const A, B: TOid): TArray<TOid>;
@@ -64,118 +82,290 @@ procedure CountAheadBehind(
 
 implementation
 
-function TCommitQueue.Before(X, Y: Integer): Boolean;
-begin
-  if FItems[X].Time <> FItems[Y].Time then
-    Exit(FItems[X].Time > FItems[Y].Time);
-  Result := FOrders[X] < FOrders[Y];
-end;
-
-procedure TCommitQueue.Swap(X, Y: Integer);
-begin
-  Exchange(FItems, X, Y);
-  Exchange(FOrders, X, Y);
-end;
+{ TCommitQueue }
 
 procedure TCommitQueue.Push(const Commit: TCommit);
+begin
+  Push(Commit, Commit.Time);
+end;
+
+procedure TCommitQueue.Push(const Commit: TCommit; const Key: Int64);
 begin
   if FCount = Length(FItems) then
   begin
     SetLength(FItems, FCount * 2 + 16);
+    SetLength(FKeys, FCount * 2 + 16);
     SetLength(FOrders, FCount * 2 + 16);
   end;
-  FItems[FCount] := Commit;
-  FOrders[FCount] := FNext;
-  Inc(FNext);
   var At := FCount;
   Inc(FCount);
-  while (At > 0) and Before(At, (At - 1) div 2) do
+  // A new one comes after all with the same key
+  while At > 0 do
   begin
-    Swap(At, (At - 1) div 2);
-    At := (At - 1) div 2;
+    var Parent := (At - 1) shr 1;
+    if FKeys[Parent] >= Key then
+      Break;
+    FItems[At] := FItems[Parent];
+    FKeys[At] := FKeys[Parent];
+    FOrders[At] := FOrders[Parent];
+    At := Parent;
   end;
+  FItems[At] := Commit;
+  FKeys[At] := Key;
+  FOrders[At] := FNext;
+  Inc(FNext);
 end;
 
 function TCommitQueue.Pop: TCommit;
 begin
   Result := FItems[0];
   Dec(FCount);
-  Swap(0, FCount);
+  // The last one finds its place from the top
+  var Item := FItems[FCount];
+  var Key := FKeys[FCount];
+  var Order := FOrders[FCount];
   FItems[FCount] := nil;
+  if FCount = 0 then
+    Exit;
   var At := 0;
   while True do
   begin
-    var Best := At;
-    for var Child := 2 * At + 1 to 2 * At + 2 do
-      if (Child < FCount) and Before(Child, Best) then
-        Best := Child;
-    if Best = At then
+    var Child := 2 * At + 1;
+    if Child >= FCount then
       Break;
-    Swap(At, Best);
-    At := Best;
+    if (Child + 1 < FCount) and
+        ((FKeys[Child + 1] > FKeys[Child]) or
+            (FKeys[Child + 1] = FKeys[Child]) and (FOrders[Child + 1] < FOrders[Child])) then
+      Inc(Child);
+    if (Key > FKeys[Child]) or (Key = FKeys[Child]) and (Order < FOrders[Child]) then
+      Break;
+    FItems[At] := FItems[Child];
+    FKeys[At] := FKeys[Child];
+    FOrders[At] := FOrders[Child];
+    At := Child;
+  end;
+  FItems[At] := Item;
+  FKeys[At] := Key;
+  FOrders[At] := Order;
+end;
+
+{ TCommitNotes }
+
+function TCommitNotes.GetValue(const Commit: TCommit): Integer;
+begin
+  Result := 0;
+  if Commit.Number < Length(FValues) then
+    Result := FValues[Commit.Number];
+end;
+
+procedure TCommitNotes.SetValue(const Commit: TCommit; Value: Integer);
+begin
+  if Commit.Number >= Length(FValues) then
+    SetLength(FValues, 2 * Commit.Number + 64);
+  FValues[Commit.Number] := Value;
+end;
+
+function MarkReachable(const Objects: TObjectStore; const Tips: TArray<TOid>): TCommitNotes;
+begin
+  Result := TCommitNotes.Create;
+  var Pending := TVec<TCommit>.Create;
+  for var Id in Tips do
+    Pending.Add(Objects.ReadCommit(Id));
+  while Pending.Count > 0 do
+  begin
+    var Commit := Pending.Pop;
+    if Result[Commit] <> 0 then
+      Continue;
+    Result[Commit] := 1;
+    for var Parent in Objects.ReadParents(Commit) do
+      if Result[Parent] = 0 then
+        Pending.Add(Parent);
   end;
 end;
 
 function Reachable(const Objects: TObjectStore; const Tips: TArray<TOid>): THashSet<TOid>;
 begin
   Result := THashSet<TOid>.Create;
-  var Pending := TVec<TOid>.Create;
-  Pending.AddRange(Tips);
+  var Notes := TCommitNotes.Create;
+  var Pending := TVec<TCommit>.Create;
+  for var Id in Tips do
+    Pending.Add(Objects.ReadCommit(Id));
   while Pending.Count > 0 do
   begin
-    var Id := Pending.Pop;
-    if Result.Add(Id) then
-      for var Parent in Objects.ReadCommit(Id).Parents do
-        if not Result.Contains(Parent) then
-          Pending.Add(Parent);
+    var Commit := Pending.Pop;
+    if Notes[Commit] <> 0 then
+      Continue;
+    Notes[Commit] := 1;
+    Result.Add(Commit.Id);
+    for var Parent in Objects.ReadParents(Commit) do
+      if Notes[Parent] = 0 then
+        Pending.Add(Parent);
   end;
 end;
 
-// Puts every commit after all of its children, and else keeps lines of history together
-function SortTopologically(const Commits: TArray<TCommit>; FirstParent: Boolean): TArray<TCommit>;
+// As in the commit graph (gitformat-commit-graph): the corrected date, which is at least the time
+// of the commit, or the longest way to a commit without parents
+function GenerationOf(const Objects: TObjectStore; const Commit: TCommit): Int64;
 begin
-  var Children := TDictionary<TOid, Integer>.Create;
-  var ById := TDictionary<TOid, TCommit>.Create;
-  try
-    for var Commit in Commits do
+  if Commit.Generation > 0 then
+    Exit(Commit.Generation);
+  var UsesDates := (Objects.Graph = nil) or Objects.Graph.HasDates;
+  var Pending := TVec<TCommit>.Create;
+  Pending.Add(Commit);
+  while Pending.Count > 0 do
+  begin
+    var Current := Pending.Last;
+    if Current.Generation > 0 then
     begin
-      Children.Add(Commit.Id, 0);
-      ById.Add(Commit.Id, Commit);
+      Pending.Pop;
+      Continue;
     end;
-    for var Commit in Commits do
-      for var Parent in Commit.Parents do
+    var Largest: Int64 := 0;
+    var IsReady := True;
+    for var Parent in Objects.ReadParents(Current) do
+      if Parent.Generation = 0 then
       begin
-        if Children.ContainsKey(Parent) then
-          Children[Parent] := Children[Parent] + 1;
-        if FirstParent then
-          Break;
-      end;
-    var Sorted := TVec<TCommit>.Create;
-    var Ready := TVec<TCommit>.Create;
-    for var I := High(Commits) downto 0 do
-      if Children[Commits[I].Id] = 0 then
-        Ready.Add(Commits[I]);
-    while Ready.Count > 0 do
-    begin
-      var Commit := Ready.Pop;
-      Sorted.Add(Commit);
-      for var Parent in Commit.Parents do
-      begin
-        if Children.ContainsKey(Parent) then
-        begin
-          Children[Parent] := Children[Parent] - 1;
-          if Children[Parent] = 0 then
-            Ready.Add(ById[Parent]);
-        end;
-        if FirstParent then
-          Break;
-      end;
-    end;
-    Result := Sorted.ToArray;
-  finally
-    Children.Free;
-    ById.Free;
+        Pending.Add(Parent);
+        IsReady := False;
+      end
+      else if Parent.Generation > Largest then
+        Largest := Parent.Generation;
+    if not IsReady then
+      Continue;
+    Current.Generation := Largest + 1;
+    if UsesDates and (Current.Time > Largest) then
+      Current.Generation := Current.Time;
+    Pending.Pop;
   end;
+  Result := Commit.Generation;
+end;
+
+const
+  FromA = 1;
+  FromB = 2;
+  // Below a common ancestor
+  Stale = 4;
+  Queued = 8;
+
+type
+  // Walks from two sides by the generation, so that a commit comes after all of its children: what
+  // is known about it is complete by then
+  TPainter = class(TRefObject)
+  private
+    FObjects: TObjectStore;
+    FQueue: TCommitQueue;
+    FWanted: TArray<Boolean>;
+    // How many queued commits have wanted notes
+    FOpen: Integer;
+  public
+    Notes: TCommitNotes;
+    // The walk ends when no commit with one of the Wanted notes is left
+    constructor Create(const AObjects: TObjectStore; const Wanted: TArray<Integer>);
+    procedure Add(const Commit: TCommit; Note: Integer);
+    // The next commit, or nil. The caller adds its parents.
+    function Next: TCommit;
+  end;
+
+constructor TPainter.Create(const AObjects: TObjectStore; const Wanted: TArray<Integer>);
+begin
+  inherited Create;
+  FObjects := AObjects;
+  FQueue := TCommitQueue.Create;
+  Notes := TCommitNotes.Create;
+  SetLength(FWanted, 8);
+  for var Value in Wanted do
+    FWanted[Value] := True;
+end;
+
+procedure TPainter.Add(const Commit: TCommit; Note: Integer);
+begin
+  var Old := Notes[Commit];
+  var New := Old or Note;
+  if New = Old then
+    Exit;
+  Notes[Commit] := New;
+  if Old = 0 then
+    FQueue.Push(Commit, GenerationOf(FObjects, Commit))
+  else if FWanted[Old] then
+    Dec(FOpen);
+  if FWanted[New] then
+    Inc(FOpen);
+end;
+
+function TPainter.Next: TCommit;
+begin
+  if FOpen = 0 then
+    Exit(nil);
+  Result := FQueue.Pop;
+  if FWanted[Notes[Result]] then
+    Dec(FOpen);
+end;
+
+function MarkHidden(const Objects: TObjectStore; const Tips, Hidden: TArray<TOid>): TCommitNotes;
+begin
+  if Length(Hidden) = 0 then
+    Exit(TCommitNotes.Create);
+  if Objects.Graph = nil then
+    Exit(MarkReachable(Objects, Hidden));
+  var Painter := TPainter.Create(Objects, [FromA]);
+  for var Id in Hidden do
+    Painter.Add(Objects.ReadCommit(Id), FromB);
+  for var Id in Tips do
+    Painter.Add(Objects.ReadCommit(Id), FromA);
+  while True do
+  begin
+    var Commit := Painter.Next;
+    if Commit = nil then
+      Break;
+    for var Parent in Objects.ReadParents(Commit) do
+      Painter.Add(Parent, Painter.Notes[Commit]);
+  end;
+  for var I := 0 to High(Painter.Notes.FValues) do
+    Painter.Notes.FValues[I] := Painter.Notes.FValues[I] and FromB;
+  Result := Painter.Notes;
+end;
+
+// Puts every commit after all of its children, and else keeps lines of history together
+function SortTopologically(
+  const Objects: TObjectStore;
+  const Commits: TArray<TCommit>;
+  FirstParent: Boolean
+): TArray<TCommit>;
+begin
+  // One more than the children that are still to come, or 0 for a commit that is not wanted
+  var Children := TCommitNotes.Create;
+  for var Commit in Commits do
+    Children[Commit] := 1;
+  for var Commit in Commits do
+    for var Parent in Objects.ReadParents(Commit) do
+    begin
+      if Children[Parent] > 0 then
+        Children[Parent] := Children[Parent] + 1;
+      if FirstParent then
+        Break;
+    end;
+  var Sorted := TVec<TCommit>.Create;
+  var Ready := TVec<TCommit>.Create;
+  for var I := High(Commits) downto 0 do
+    if Children[Commits[I]] = 1 then
+      Ready.Add(Commits[I]);
+  while Ready.Count > 0 do
+  begin
+    var Commit := Ready.Pop;
+    Sorted.Add(Commit);
+    for var Parent in Objects.ReadParents(Commit) do
+    begin
+      if Children[Parent] > 0 then
+      begin
+        Children[Parent] := Children[Parent] - 1;
+        if Children[Parent] = 1 then
+          Ready.Add(Parent);
+      end;
+      if FirstParent then
+        Break;
+    end;
+  end;
+  Result := Sorted.ToArray;
 end;
 
 function WalkCommits(
@@ -185,38 +375,52 @@ function WalkCommits(
 ): TArray<TCommit>;
 begin
   var Found := TVec<TCommit>.Create;
-  var Seen := Reachable(Objects, Hidden);
-  try
-    var Queue := TCommitQueue.Create;
-    for var Tip in Tips do
-      if Seen.Add(Tip) then
-        Queue.Push(Objects.ReadCommit(Tip));
-    // Only the simple order can stop early
-    var Limit := 0;
-    if (Options.Order = TWalkOrder.ByDate) and (Options.MaxCount > 0) then
-      Limit := Options.Skip + Options.MaxCount;
-    while (Queue.Count > 0) and ((Limit = 0) or (Found.Count < Limit)) do
-    begin
-      var Commit := Queue.Pop;
-      if not Assigned(Options.Filter) or Options.Filter(Commit) then
-        Found.Add(Commit);
-      var Parents := Commit.Parents;
-      if Assigned(Options.Follow) then
-        Parents := Options.Follow(Commit);
-      for var Parent in Parents do
+  var Seen := MarkHidden(Objects, Tips, Hidden);
+  var Queue := TCommitQueue.Create;
+  for var Tip in Tips do
+  begin
+    var Commit := Objects.ReadCommit(Tip);
+    if Seen[Commit] <> 0 then
+      Continue;
+    Seen[Commit] := 1;
+    Queue.Push(Commit);
+  end;
+  // Only the simple order can stop early
+  var Limit := 0;
+  if (Options.Order = TWalkOrder.ByDate) and (Options.MaxCount > 0) then
+    Limit := Options.Skip + Options.MaxCount;
+  while (Queue.Count > 0) and ((Limit = 0) or (Found.Count < Limit)) do
+  begin
+    var Commit := Queue.Pop;
+    if not Assigned(Options.Filter) or Options.Filter(Commit) then
+      Found.Add(Commit);
+    if Assigned(Options.Follow) then
+      for var Id in Options.Follow(Commit) do
       begin
-        if Seen.Add(Parent) then
-          Queue.Push(Objects.ReadCommit(Parent));
+        var Parent := Objects.ReadCommit(Id);
+        if Seen[Parent] = 0 then
+        begin
+          Seen[Parent] := 1;
+          Queue.Push(Parent);
+        end;
+        if Options.FirstParent then
+          Break;
+      end
+    else
+      for var Parent in Objects.ReadParents(Commit) do
+      begin
+        if Seen[Parent] = 0 then
+        begin
+          Seen[Parent] := 1;
+          Queue.Push(Parent);
+        end;
         if Options.FirstParent then
           Break;
       end;
-    end;
-  finally
-    Seen.Free;
   end;
   Result := Found.ToArray;
   if Options.Order = TWalkOrder.Topological then
-    Result := SortTopologically(Result, Options.FirstParent);
+    Result := SortTopologically(Objects, Result, Options.FirstParent);
   if (Options.Skip > 0) or (Options.MaxCount > 0) then
   begin
     var Count := Length(Result);
@@ -232,108 +436,117 @@ begin
   end;
 end;
 
-const
-  FromA = 1;
-  FromB = 2;
-  // Below a common ancestor
-  Stale = 4;
-
-// Common ancestors, some of which may be reachable from others
-function PaintDown(const Objects: TObjectStore; const A: TOid; const Others: TArray<TOid>): TArray<
-  TOid
->;
+// Common ancestors by the time, without reading the whole history. Some may be reachable from
+// others.
+function PaintDown(const Objects: TObjectStore; const A, B: TOid): TArray<TOid>;
 begin
-  var Flags := TDictionary<TOid, Integer>.Create;
-  var Found := TVec<TOid>.Create;
-  try
-    var Queue := TCommitQueue.Create;
-    // The queued commits that can still give a result
-    var Fresh := 0;
-    Flags.Add(A, FromA);
-    Queue.Push(Objects.ReadCommit(A));
-    Inc(Fresh);
-    for var Other in Others do
-      if not Flags.ContainsKey(Other) then
+  var Notes := TCommitNotes.Create;
+  var Found := TVec<TCommit>.Create;
+  var Queue := TCommitQueue.Create;
+  // The queued commits that can still give a result
+  var Fresh := 0;
+  var Paint: TProc<TCommit, Integer> :=
+      procedure(Commit: TCommit; Flags: Integer)
       begin
-        Flags.Add(Other, FromB);
-        Queue.Push(Objects.ReadCommit(Other));
-        Inc(Fresh);
-      end
-      else
-        Flags[Other] := Flags[Other] or FromB;
-    var Results := THashSet<TOid>.Create;
-    try
-      while (Queue.Count > 0) and (Fresh > 0) do
-      begin
-        var Commit := Queue.Pop;
-        var Mine := Flags[Commit.Id];
-        if Mine and Stale = 0 then
+        var Old := Notes[Commit];
+        var New := Old or Flags;
+        if New = Old then
+          Exit;
+        Notes[Commit] := New or Queued;
+        if Old and Queued = 0 then
+          Queue.Push(Commit)
+        else if Old and Stale = 0 then
           Dec(Fresh);
-        if (Mine and (FromA or FromB)) = (FromA or FromB) then
-        begin
-          if (Mine and Stale = 0) and Results.Add(Commit.Id) then
-            Found.Add(Commit.Id);
-          Mine := Mine or Stale;
-        end;
-        for var Parent in Commit.Parents do
-        begin
-          var Old: Integer;
-          if not Flags.TryGetValue(Parent, Old) then
-            Old := 0;
-          if Old or Mine = Old then
-            Continue;
-          Flags.AddOrSetValue(Parent, Old or Mine);
-          Queue.Push(Objects.ReadCommit(Parent));
-          if (Old or Mine) and Stale = 0 then
-            Inc(Fresh);
-        end;
+        if New and Stale = 0 then
+          Inc(Fresh);
       end;
-    finally
-      Results.Free;
+  Paint(Objects.ReadCommit(A), FromA);
+  Paint(Objects.ReadCommit(B), FromB);
+  while (Queue.Count > 0) and (Fresh > 0) do
+  begin
+    var Commit := Queue.Pop;
+    var Mine := Notes[Commit] and not Queued;
+    Notes[Commit] := Mine;
+    if Mine and Stale = 0 then
+      Dec(Fresh);
+    if Mine and (FromA or FromB) = (FromA or FromB) then
+    begin
+      if Mine and Stale = 0 then
+        Found.Add(Commit);
+      Mine := Mine or Stale;
     end;
-    // A result may have been found stale later
-    var Kept := TVec<TOid>.Create;
-    for var Id in Found.ToArray do
-      if Flags[Id] and Stale = 0 then
-        Kept.Add(Id);
-    Result := Kept.ToArray;
-  finally
-    Flags.Free;
+    for var Parent in Objects.ReadParents(Commit) do
+      Paint(Parent, Mine);
   end;
+  // A result may be stale later
+  Result := [];
+  for var Commit in Found.ToArray do
+    if Notes[Commit] and Stale = 0 then
+    begin
+      Notes[Commit] := Notes[Commit] or Stale;
+      Result := Result + [Commit.Id];
+    end;
+end;
+
+// The same by generations: what is found is not reachable from another common ancestor
+function PaintByGeneration(const Objects: TObjectStore; const A, B: TOid): TArray<TOid>;
+begin
+  var Painter := TPainter.Create(Objects, [FromA, FromB, FromA or FromB]);
+  Painter.Add(Objects.ReadCommit(A), FromA);
+  Painter.Add(Objects.ReadCommit(B), FromB);
+  var Found := TCommitQueue.Create;
+  while True do
+  begin
+    var Commit := Painter.Next;
+    if Commit = nil then
+      Break;
+    var Mine := Painter.Notes[Commit];
+    if Mine = FromA or FromB then
+    begin
+      Found.Push(Commit);
+      Mine := Mine or Stale;
+    end;
+    for var Parent in Objects.ReadParents(Commit) do
+      Painter.Add(Parent, Mine);
+  end;
+  Result := [];
+  while Found.Count > 0 do
+    Result := Result + [Found.Pop.Id];
 end;
 
 function IsAncestor(const Objects: TObjectStore; const Ancestor, Descendant: TOid): Boolean;
 begin
   if Ancestor = Descendant then
     Exit(True);
-  // Commits older than the ancestor are not searched, unless the clocks were wrong
-  var Oldest := Objects.ReadCommit(Ancestor).Time - 86400;
-  var Seen := THashSet<TOid>.Create;
-  try
-    var Pending := TVec<TOid>.Create;
-    Pending.Add(Descendant);
-    while Pending.Count > 0 do
+  if Objects.Graph = nil then
+    Exit(TArray.Contains<TOid>(PaintDown(Objects, Ancestor, Descendant), Ancestor));
+  // No commit with a lower generation can lead to it
+  var Wanted := Objects.ReadCommit(Ancestor);
+  var Lowest := GenerationOf(Objects, Wanted);
+  var Notes := TCommitNotes.Create;
+  var Pending := TVec<TCommit>.Create;
+  Pending.Add(Objects.ReadCommit(Descendant));
+  while Pending.Count > 0 do
+    for var Parent in Objects.ReadParents(Pending.Pop) do
     begin
-      var Id := Pending.Pop;
-      if Id = Ancestor then
+      if Parent.Id = Ancestor then
         Exit(True);
-      if not Seen.Add(Id) then
-        Continue;
-      var Commit := Objects.ReadCommit(Id);
-      if Commit.Time >= Oldest then
-        Pending.AddRange(Commit.Parents);
+      if (Notes[Parent] = 0) and (GenerationOf(Objects, Parent) > Lowest) then
+      begin
+        Notes[Parent] := 1;
+        Pending.Add(Parent);
+      end;
     end;
-    Result := False;
-  finally
-    Seen.Free;
-  end;
+  Result := False;
 end;
 
 function MergeBases(const Objects: TObjectStore; const A, B: TOid): TArray<TOid>;
 begin
   if A = B then
     Exit([A]);
-  var Found := PaintDown(Objects, A, [B]);
+  if Objects.Graph <> nil then
+    Exit(PaintByGeneration(Objects, A, B));
+  var Found := PaintDown(Objects, A, B);
   if Length(Found) <= 1 then
     Exit(Found);
   Result := [];
@@ -354,9 +567,26 @@ procedure CountAheadBehind(
   out Ahead, Behind: Integer
 );
 begin
-  var Options := Default(TWalkOptions);
-  Ahead := Length(WalkCommits(Objects, [A], [B], Options));
-  Behind := Length(WalkCommits(Objects, [B], [A], Options));
+  Ahead := 0;
+  Behind := 0;
+  if A = B then
+    Exit;
+  var Painter := TPainter.Create(Objects, [FromA, FromB]);
+  Painter.Add(Objects.ReadCommit(A), FromA);
+  Painter.Add(Objects.ReadCommit(B), FromB);
+  while True do
+  begin
+    var Commit := Painter.Next;
+    if Commit = nil then
+      Break;
+    var Mine := Painter.Notes[Commit];
+    if Mine = FromA then
+      Inc(Ahead)
+    else if Mine = FromB then
+      Inc(Behind);
+    for var Parent in Objects.ReadParents(Commit) do
+      Painter.Add(Parent, Mine);
+  end;
 end;
 
 end.

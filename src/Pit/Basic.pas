@@ -14,6 +14,7 @@ uses
   Pit.Checkout,
   Pit.Combined,
   Pit.Command,
+  Pit.CommitGraph,
   Pit.Committing,
   Pit.Dates,
   Pit.Files,
@@ -1347,9 +1348,50 @@ begin
   Result := Length(FilterChanges(DiffTrees(Repo.Objects, OldTree, NewTree, Filter), Spec)) = 0;
 end;
 
+// Tells from the filters of the commit graph that a commit is like its first parent. Nil when the
+// paths are patterns, which the filters do not know.
+function FilterTest(const Repo: TRepo; const Spec: TPathSpec): TFunc<TCommit, Boolean>;
+begin
+  var Hashes: TArray<TPathHash> := [];
+  for var Item in Spec.Items do
+  begin
+    if Item.Wild or Item.Excluded or (Item.Path = '') then
+      Exit(nil);
+    Hashes := Hashes + [TPathHash.Create(Item.Path)];
+  end;
+  if (Length(Hashes) = 0) or (Repo.Objects.Graph = nil) or
+      not Repo.Config.GetBool('commitgraph.readchangedpaths', True) then
+    Exit(nil);
+  Result :=
+      function(Commit: TCommit): Boolean
+      begin
+        if Commit.Position < 0 then
+          Exit(False);
+        var Filter := Repo.Objects.Graph.FilterAt(Commit.Position);
+        for var Hash in Hashes do
+          if FilterMayHave(Filter, Hash) then
+            Exit(False);
+        Result := True;
+      end;
+end;
+
 function WalkOptions(const Repo: TRepo; const Args: TArgs; const Spec: TPathSpec): TWalkOptions;
 begin
   Result := Default(TWalkOptions);
+  var Unchanged := FilterTest(Repo, Spec);
+  // Whether the commit has the same files as one of its parents
+  var IsLike: TFunc<TCommit, Integer, Boolean> :=
+      function(Commit: TCommit; Number: Integer): Boolean
+      begin
+        if (Number = 0) and Assigned(Unchanged) and Unchanged(Commit) then
+          Exit(True);
+        Result := SameIn(
+          Repo,
+          Repo.Objects.ReadCommit(Commit.Parents[Number]).Tree,
+          Commit.Tree,
+          Spec
+        );
+      end;
   if Args.Has('topo-order') or Args.Has('date-order') then
     Result.Order := TWalkOrder.Topological;
   Result.Reversed := Args.Has('reverse');
@@ -1380,8 +1422,8 @@ begin
         // A commit that is like one of its parents is left out
         if Length(Commit.Parents) = 0 then
           Exit(not SameIn(Repo, TOid.Zero, Commit.Tree, Spec));
-        for var Parent in Commit.Parents do
-          if SameIn(Repo, Repo.Objects.ReadCommit(Parent).Tree, Commit.Tree, Spec) then
+        for var I := 0 to High(Commit.Parents) do
+          if IsLike(Commit, I) then
             Exit(False);
         Result := True;
       end;
@@ -1392,9 +1434,9 @@ begin
           Result := Commit.Parents;
           // The history of a merge that took over one side is the history of that side
           if Length(Commit.Parents) > 1 then
-            for var Parent in Commit.Parents do
-              if SameIn(Repo, Repo.Objects.ReadCommit(Parent).Tree, Commit.Tree, Spec) then
-                Exit([Parent]);
+            for var I := 0 to High(Commit.Parents) do
+              if IsLike(Commit, I) then
+                Exit([Commit.Parents[I]]);
         end;
 end;
 

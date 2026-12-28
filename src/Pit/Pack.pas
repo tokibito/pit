@@ -46,6 +46,7 @@ type
     FPath: string;
     FIndex: TBytes;
     FCount: Integer;
+    FNames: TOidTable;
     FBytes: TBytes;
     FStop: Integer;
     FCache: TDictionary<Integer, TRawObject>;
@@ -254,6 +255,7 @@ begin
   FCount := Integer(BE32(FIndex, 8 + 255 * 4));
   if Length(FIndex) < 1032 + 2 * OidSize + FCount * (OidSize + 8) then
     raise EPit.CreateFmt('index file %s.idx is too small', [FPath]);
+  FNames := TOidTable.Create(FIndex, 1032, FCount);
 end;
 
 function TPack.Bytes: TBytes;
@@ -269,7 +271,7 @@ end;
 
 function TPack.IdAt(Position: Integer): TOid;
 begin
-  Result := TOid.FromBytes(FIndex, 1032 + Position * OidSize);
+  Result := FNames.At(Position);
 end;
 
 function TPack.CrcAt(Position: Integer): Int64;
@@ -311,16 +313,7 @@ begin
   if First > 0 then
     Low := Integer(BE32(FIndex, 8 + (First - 1) * 4));
   var High := Integer(BE32(FIndex, 8 + First * 4));
-  while Low < High do
-  begin
-    var Middle := (Low + High) div 2;
-    var Head := BE64(FIndex, 1032 + Middle * OidSize);
-    if (Head < Id.A) or ((Head = Id.A) and (IdAt(Middle) < Id)) then
-      Low := Middle + 1
-    else
-      High := Middle;
-  end;
-  Result := Low;
+  Result := FNames.LowerBound(Id, Low, High);
 end;
 
 function TPack.Find(const Id: TOid): Integer;

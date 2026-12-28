@@ -14,6 +14,7 @@ uses
   Pit.Command,
   Pit.Config,
   Pit.Files,
+  Pit.GraphWriter,
   Pit.History,
   Pit.Index,
   Pit.Objects,
@@ -323,6 +324,7 @@ begin
   Repack(Repo, Settings, True);
   if not Args.Has('no-prune') then
     PruneLoose(Repo, PruneLimit(Args.Get('prune')), False, False);
+  UpdateCommitGraph(Repo, 'gc.writecommitgraph', True, False);
 end;
 
 function RunRepack(const Context: TContext): Integer;

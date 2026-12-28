@@ -54,6 +54,9 @@ function FindRepo(const Directory: string; const Overrides: TArray<string>): TRe
 // Makes the files of a new repository, whose objects have the names of UseObjectFormat. Existing ones are kept. Returns whether it is new.
 function InitRepo(const GitDir: string; Bare: Boolean; const Branch: string): Boolean;
 
+// Whether there may be references below refs/replace
+function HasReplacements(const GitDir: string): Boolean;
+
 implementation
 
 uses
@@ -82,6 +85,17 @@ begin
   if Name = '' then
     Name := EnvVar('USER');
   Result := CleanIdent(Name) + ' <' + CleanIdent(Email) + '> ' + DateFrom('GIT_' + Role + '_DATE');
+end;
+
+function HasReplacements(const GitDir: string): Boolean;
+begin
+  if IsFile(GitDir + '/packed-refs') and
+      ReadText(GitDir + '/packed-refs').Contains(' refs/replace/') then
+    Exit(True);
+  Result := False;
+  if IsDirectory(GitDir + '/refs/replace') then
+    for var Entry in TFileSystem.Host.ListDirectory(GitDir + '/refs/replace') do
+      Exit(True);
 end;
 
 { TRepo }
@@ -116,6 +130,13 @@ begin
   if FConfig.Get('extensions.refstorage', 'files') <> 'files' then
     raise EPit.Create('only the files backend of references is supported');
   FObjects := TObjectStore.Create(AGitDir + '/objects');
+  var Settings := FConfig;
+  FObjects.GraphTest :=
+      function: Boolean
+      begin
+        Result := Settings.GetBool('core.commitgraph', True) and
+            not IsFile(AGitDir + '/shallow') and not HasReplacements(AGitDir);
+      end;
   // The repository has the references: a strong reference back would keep both alive
   var Config := FConfig;
   FRefs := TRefStore.Create(

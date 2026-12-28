@@ -336,14 +336,7 @@ begin
     Entry.User := Values[7];
     Entry.Group := Values[8];
     Entry.Size := Int64(Values[9]);
-    Entry.Id.A := UInt64(Values[10]) shl 32 or UInt64(Values[11]);
-    Entry.Id.B := UInt64(Values[12]) shl 32 or UInt64(Values[13]);
-    Entry.Id.C := UInt64(Values[14]) shl 32;
-    if OidSize = 32 then
-    begin
-      Entry.Id.C := Entry.Id.C or UInt64(Values[15]);
-      Entry.Id.D := UInt64(Values[16]) shl 32 or UInt64(Values[17]);
-    end;
+    Entry.Id := TOid.FromWords(Values, 10);
     var Flags := BE16(Data, At + 40 + OidSize);
     Entry.AssumeValid := Flags and $8000 <> 0;
     Entry.Stage := Flags shr 12 and 3;
