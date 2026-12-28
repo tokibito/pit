@@ -759,8 +759,9 @@ begin
   var Expected := TOid.Zero;
   if HasExpected then
   begin
-    if Names[OldAt].Trim(['0']) <> '' then
-      Expected := Resolve(Repo, Names[OldAt]);
+    if (Names[OldAt] <> '') and (Names[OldAt] <> TOid.Zero.ToHex) and
+        not TryResolve(Repo, Names[OldAt], Expected) then
+      raise EPit.CreateFmt('%s: not a valid old SHA1', [Names[OldAt]]);
     if Expected <> Current then
       raise EPit.CreateFmt(
         'update_ref failed for ref ''%s'': cannot lock ref ''%s'': is at %s but expected %s',

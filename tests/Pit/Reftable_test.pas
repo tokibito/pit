@@ -216,6 +216,12 @@ begin
     end;
 end;
 
+// Whether all tests run with this format
+function IsSha256: Boolean;
+begin
+  Result := GetEnvironmentVariable('PIT_TEST_FORMAT') = 'sha256';
+end;
+
 // The same commands in a repository of each format. Only their output can be compared
 procedure RunInBoth(const Text: string);
 begin
@@ -300,7 +306,10 @@ const
 [Test]
 procedure ActsAsTheFiles;
 begin
-  RunInBoth(Work);
+  var Text := Work;
+  if IsSha256 then
+    Text := Text.Replace(StringOfChar('0', 40), StringOfChar('0', 64));
+  RunInBoth(Text);
 end;
 
 [Test]
@@ -353,7 +362,9 @@ begin
   Assert(Box.Git('r', ['reflog', '--format=%H %gd %gs %gn %ge']).Output = Log);
   Assert(Box.Git('r', ['reflog', 'main']).Output = MainLog);
   Assert(Box.Git('r', ['symbolic-ref', 'refs/heads/alias']).Text = 'refs/heads/main');
-  Assert(Box.Git('r', ['config', 'core.repositoryformatversion']).Text = '0');
+  Assert(
+    Box.Git('r', ['config', 'core.repositoryformatversion']).Text = IfThen(IsSha256, '1', '0')
+  );
   Assert(Box.Git('r', ['fsck']).Code = 0);
 end;
 
