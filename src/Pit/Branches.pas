@@ -111,17 +111,6 @@ begin
     Result := Repo.HeadCommit.ToHex;
 end;
 
-// Two work trees with one branch would undo each other's commits
-procedure CheckUnused(const Repo: TRepo; const Full: string);
-begin
-  var Path: string;
-  if FindBranchUser(Repo, Full, False, Path) then
-    raise EPit.CreateFmt(
-      '''%s'' is already used by worktree at ''%s''',
-      [ShortRefName(Full), Path]
-    );
-end;
-
 procedure CheckNoConflicts(const Index: TIndex);
 begin
   if not Index.HasConflicts then

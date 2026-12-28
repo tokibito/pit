@@ -59,6 +59,7 @@ uses
   Pit.Pack,
   Pit.Platform,
   Pit.Refs,
+  Pit.Worktrees,
   Puy.Net.Http,
   Puy.Net.HttpClient,
   System.Classes,
@@ -612,9 +613,11 @@ begin
   Path := JoinPath(Directory, Path);
   if not IsDirectory(Path) and IsDirectory(Path + '.git') then
     Path := Path + '.git';
-  if IsDirectory(Path + '/.git') then
-    FRepo := TRepo.Create(Path + '/.git', Path, '', [])
-  else if IsFile(Path + '/HEAD') and IsDirectory(Path + '/objects') then
+  // Also a submodule or another work tree, where `.git` is a file
+  var GitDir := ReadGitFile(Path + '/.git');
+  if GitDir <> '' then
+    FRepo := TRepo.Create(GitDir, Path, '', [])
+  else if LooksLikeGitDir(Path) then
     FRepo := TRepo.Create(Path, '', '', [])
   else
     raise EPit.CreateFmt(
@@ -662,12 +665,13 @@ begin
   for var I := 0 to High(Updates) do
   begin
     var Item := Updates[I];
+    var User: string;
     var Current: TOid;
     if not FRepo.Refs.TryRead(Item.Name, Current) then
       Current := TOid.Zero;
     if Current <> Item.OldId then
       Updates[I].Failure := 'failed to update ref'
-    else if not FRepo.Bare and (FRepo.Refs.HeadBranch = Item.Name) and
+    else if FindBranchUser(FRepo, Item.Name, True, User) and
         (FRepo.Config.Get('receive.denycurrentbranch', 'refuse') = 'refuse') then
       Updates[I].Failure := 'branch is currently checked out'
     else if FRepo.Config.GetBool('receive.denynonfastforwards', False) and

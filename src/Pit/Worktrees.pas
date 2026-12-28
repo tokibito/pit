@@ -52,6 +52,9 @@ function FindBranchUser(
   IncludeCurrent: Boolean;
   out Path: string
 ): Boolean;
+// Raises when another work tree has the branch checked out: two with one branch would undo each
+// other's commits
+procedure CheckUnused(const Repo: TRepo; const Full: string);
 
 implementation
 
@@ -317,6 +320,16 @@ begin
     end;
   end;
   Result := False;
+end;
+
+procedure CheckUnused(const Repo: TRepo; const Full: string);
+begin
+  var Path: string;
+  if FindBranchUser(Repo, Full, False, Path) then
+    raise EPit.CreateFmt(
+      '''%s'' is already used by worktree at ''%s''',
+      [ShortRefName(Full), Path]
+    );
 end;
 
 end.

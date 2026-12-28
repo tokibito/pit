@@ -70,8 +70,12 @@ begin
   var GitDir := Directory;
   if not Args.Has('bare') then
     GitDir := JoinPath(Directory, '.git');
+  var Shown := GitDir;
   if FileExists(GitDir) then
-    GitDir := CommonDirOf(ReadGitFile(GitDir));
+  begin
+    Shown := ReadGitFile(GitDir);
+    GitDir := CommonDirOf(Shown);
+  end;
   var Config := TConfig.Create;
   Config.LoadAll('');
   var Branch := Args.Get('initial-branch', Config.Get('init.defaultbranch', 'master'));
@@ -106,7 +110,7 @@ begin
     if IsNew then
       EmitLine('Initialized empty Git repository in ' + GitDir + '/')
     else
-      EmitLine('Reinitialized existing Git repository in ' + GitDir + '/');
+      EmitLine('Reinitialized existing Git repository in ' + Shown + '/');
   Result := 0;
 end;
 

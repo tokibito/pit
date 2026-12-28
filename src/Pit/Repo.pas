@@ -454,9 +454,7 @@ begin
   for var Item in ProtectedConfig(Overrides).GetAll('safe.directory') do
     if Item = '' then
       Trusted := False
-    else if (Item = '*') or (ExpandHome(SlashPath(Item)).TrimRight(['/']) = Shown) or
-        Item.EndsWith('/*') and
-        Shown.StartsWith(ExpandHome(SlashPath(Item.Substring(0, Length(Item) - 1)))) then
+    else if (Item = '*') or (ExpandHome(SlashPath(Item)).TrimRight(['/']) = Shown) then
       Trusted := True;
   if not Trusted then
     raise EPit.CreateFmt(

@@ -43,6 +43,7 @@ uses
   Pit.Revisions,
   Pit.Status,
   Pit.WorkTree,
+  Pit.Worktrees,
   System.Generics.Collections,
   System.Hash,
   System.SysUtils;
@@ -1241,7 +1242,9 @@ begin
     Head := ResolveCommit(Repo, Names[1]);
     Branch := 'refs/heads/' + Names[1];
     if not Repo.Refs.Exists(Branch) then
-      Branch := '';
+      Branch := ''
+    else
+      CheckUnused(Repo, Branch);
   end;
   var OntoName := Args.Get('onto', UpstreamName);
   var Onto: TOid;
