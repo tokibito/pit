@@ -328,7 +328,8 @@ end;
 
 { maintenance }
 
-// Puts the loose objects into a pack of their own
+// Puts the loose objects into a pack of their own. They go the next time, when it is certain that
+// nobody reads them any more.
 procedure PackLoose(const Repo: TRepo);
 begin
   PrunePacked(Repo);
@@ -341,9 +342,9 @@ begin
   end;
   if Length(Items) = 0 then
     Exit;
-  SavePack(Repo.Objects, WritePack(Repo.Objects, Items, TPackSettings.Default));
-  Repo.Objects.Reload;
-  PrunePacked(Repo);
+  var Pack := WritePack(Repo.Objects, Items, TPackSettings.Default);
+  SavePack(Repo.Objects, Pack);
+  EmitLine(Pack.Name);
 end;
 
 function RunMaintenance(const Context: TContext): Integer;

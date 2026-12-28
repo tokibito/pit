@@ -981,8 +981,6 @@ begin
             else
               Text := StringOfChar(' ', Gap div 2) + Text + StringOfChar(' ', Gap - Gap div 2);
             end;
-          if Frames.Count = 1 then
-            Text := QuoteValueFor(Text, FQuoting);
         end
         else
         begin
@@ -993,6 +991,9 @@ begin
           else if not Top.InElse and not Top.IsTrue then
             Text := '';
         end;
+        // What is inside is quoted as a whole
+        if Frames.Count = 1 then
+          Text := QuoteValueFor(Text, FQuoting);
         AddText(Text);
         Continue;
       end;

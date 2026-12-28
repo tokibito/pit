@@ -271,7 +271,10 @@ begin
       Target.AddText(MimeHeaders);
     Target.AddText(Settings.Headers);
   end;
-  Target.AddText(NewLine + InBody + Body);
+  // Attached texts have the empty line of the header before them already
+  if not IsAttached or (InBody + Body <> '') then
+    Target.AddText(NewLine);
+  Target.AddText(InBody + Body);
   var Notes := '';
   if Settings.Notes <> nil then
     Notes := Settings.Notes.Describe(Commit.Id);
@@ -285,11 +288,10 @@ begin
       Target.AddText(NewLine);
     if Notes <> '' then
       Target.AddText(Notes + NewLine);
-    if IsAttached then
+    if IsAttached and Settings.HasStat then
     begin
       Options.Patch := False;
-      if Settings.HasStat then
-        Target.Add(ChangesText(Repo, Changes, Options));
+      Target.Add(ChangesText(Repo, Changes, Options));
       var FileName := FileNameOf(Settings, Number, FirstLine(Commit.Message.TrimLeft));
       var Kind := 'attachment';
       if Settings.IsInline then
@@ -740,6 +742,8 @@ begin
     if Settings.Threading <> TThreading.None then
       References := References + [MessageIdOf(Settings, 'cover')];
     Footer := '';
+    // It ends with an empty line of its own
+    IsFirst := True;
   end;
   var HasRoot := HasCover;
   for var I := 0 to High(Commits) do

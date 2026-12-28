@@ -219,6 +219,7 @@ begin
         Note(Chomp(OptionUsage(Usage, Options, False)));
         raise EPit.CreateSilent(129);
       end;
+  // Quoted already
   var Parsed: TArray<string> := [];
   var Free: TArray<string> := [];
   var Store: TProc<TOptionSpec, Boolean, string, Boolean> :=
@@ -235,11 +236,11 @@ begin
           Parsed := Parsed + [Name]
         else if StuckLong then
           if Name.StartsWith('--') then
-            Parsed := Parsed + [Name + '=' + Value]
+            Parsed := Parsed + [Name + '=' + QuoteForShell(Value)]
           else
-            Parsed := Parsed + [Name + Value]
+            Parsed := Parsed + [Name + QuoteForShell(Value)]
         else
-          Parsed := Parsed + [Name, Value];
+          Parsed := Parsed + [Name, QuoteForShell(Value)];
       end;
   var I := 0;
   while I < Length(Given) do
@@ -355,14 +356,9 @@ begin
       Break;
     end;
   end;
-  // Values are quoted, the names of options are not
   var Line := 'set --';
   for var Item in Parsed do
-    if Item.StartsWith('-') and not Item.Contains(' ') and not Item.Contains('''') and
-        not Item.Contains('=') then
-      Line := Line + ' ' + Item
-    else
-      Line := Line + ' ' + QuoteForShell(Item);
+    Line := Line + ' ' + Item;
   EmitLine(Line + ' --' + QuoteArguments(Free));
   Result := 0;
 end;

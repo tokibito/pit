@@ -1081,17 +1081,8 @@ begin
     for var Map in [Base, Ours, Theirs] do
       for var Path in Map.Keys.ToArray do
         Names.AddOrSetValue(Path, True);
-    // Nothing of the index may be lost
     for var Entry in Index.Entries do
-    begin
-      var A: TFileEntry;
-      if Ours.TryGetValue(Entry.Path, A) and (A.Id = Entry.Id) and (A.Mode = Entry.Mode) then
-        Continue;
-      raise EPit.CreateError(
-        'Entry ''' + Entry.Path + ''' would be overwritten by merge. Cannot merge.',
-        128
-      );
-    end;
+      Names.AddOrSetValue(Entry.Path, True);
     var Sorted := Names.Keys.ToArray;
     TArray.Sort<string>(Sorted);
     for var Path in Sorted do
@@ -1126,6 +1117,14 @@ begin
         Outcome := Default(TFileEntry)
       else
         IsMerged := False;
+      // Nothing of the index may be lost
+      var Held: TIndexEntry;
+      if Index.TryGet(Path, Held) and not (HasA and (Held.Id = A.Id) and (Held.Mode = A.Mode)) and
+          not (IsMerged and (Held.Id = Outcome.Id) and (Held.Mode = Outcome.Mode)) then
+        raise EPit.CreateError(
+          'Entry ''' + Path + ''' would be overwritten by merge. Cannot merge.',
+          128
+        );
       if IsMerged then
       begin
         if Outcome.Mode = 0 then
@@ -1173,7 +1172,7 @@ begin
         not IsThere and (Change.NewMode = 0);
     if IsNew then
       Continue;
-    if not IsOld and (IsThere or (Change.OldMode = 0)) then
+    if not IsOld then
       raise EPit.CreateError(
         'Entry ''' + Change.Path + ''' would be overwritten by merge. Cannot merge.',
         128

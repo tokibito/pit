@@ -179,7 +179,7 @@ begin
   if not FSources.TryGetValue(Commit.Id, Name) then
     Name := 'HEAD';
   Name := TargetName(Name);
-  if (Length(Parents) = 0) and not IsFull then
+  if Length(Parents) = 0 then
     EmitLine('reset ' + Name);
   EmitLine('commit ' + Name);
   EmitLine('mark :' + Mark(Commit.Id).ToString);

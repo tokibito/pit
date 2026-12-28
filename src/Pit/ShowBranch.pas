@@ -55,24 +55,29 @@ begin
   try
     for var Commit in Commits do
       InList.Add(Commit.Id);
-    var Follow: TProc<TOid, string> :=
-        procedure(Start: TOid; Name: string)
+    var Follow: TProc<TOid, string, Integer> :=
+        procedure(Start: TOid; Name: string; First: Integer)
         begin
           var Id := Start;
-          var Generation := 0;
-          while not Id.IsZero and InList.Contains(Id) do
+          var Generation := First;
+          while not Id.IsZero and InList.Contains(Id) and not Bases.ContainsKey(Id) do
           begin
-            var Old: Integer;
-            if Generations.TryGetValue(Id, Old) and (Old <= Generation) then
-              Exit;
             Generations.AddOrSetValue(Id, Generation);
             Bases.AddOrSetValue(Id, Name);
             Inc(Generation);
             Id := Repo.Objects.ReadCommit(Id).FirstParent;
           end;
         end;
+    // The tips keep their names, and the first one to reach a commit names it
     for var Tip in Tips do
-      Follow(Tip.Id, Tip.Name);
+      if not Bases.ContainsKey(Tip.Id) then
+      begin
+        Generations.AddOrSetValue(Tip.Id, 0);
+        Bases.AddOrSetValue(Tip.Id, Tip.Name);
+      end;
+    for var Commit in Commits do
+      if Bases.ContainsKey(Commit.Id) then
+        Follow(Commit.FirstParent, Bases[Commit.Id], Generations[Commit.Id] + 1);
     var IsChanged := True;
     while IsChanged do
     begin
@@ -84,7 +89,7 @@ begin
             begin
               var Name := Bases[Commit.Id] + StepText(Generations[Commit.Id]) + '^' +
                   (I + 1).ToString;
-              Follow(Commit.Parents[I], Name);
+              Follow(Commit.Parents[I], Name, 0);
               IsChanged := True;
             end;
     end;
@@ -239,29 +244,20 @@ begin
       for var Items in Reached do
         Inc(Count, Ord(Items.Contains(Commit.Id)));
       var IsCommon := Count = Length(Tips);
-      if IsCommon and not Single then
-      begin
-        if ShownCommon then
-        begin
-          if More <= 0 then
-            Break;
-          Dec(More);
-        end;
-        ShownCommon := True;
-      end;
-      if Single then
-      begin
-        if ShownCommon then
-        begin
-          if More <= 0 then
-            Break;
-          Dec(More);
-        end;
-        ShownCommon := True;
-      end;
       var IsMerge := Length(Commit.Parents) > 1;
-      if IsMerge and (Count = 1) and not Single and not Args.Has('sparse') then
+      var IsTip := False;
+      for var Tip in Tips do
+        IsTip := IsTip or (Tip.Id = Commit.Id);
+      if IsMerge and (Count = 1) and not IsTip and not Args.Has('sparse') then
         Continue;
+      if ShownCommon then
+      begin
+        // After the first commit of all branches any other one counts
+        if More <= 0 then
+          Break;
+        Dec(More);
+      end;
+      ShownCommon := ShownCommon or IsCommon;
       if Args.Has('topics') and Reached[0].Contains(Commit.Id) and not IsCommon then
         Continue;
       var Line := '';

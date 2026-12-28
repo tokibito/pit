@@ -283,7 +283,8 @@ begin
   var Padding := Args.GetInt('padding', 1);
   if Padding < 0 then
     raise EPit.CreateFmt('%s must be non-negative', ['--padding']);
-  var Width := Args.GetInt('width', StrToIntDef(EnvVar('COLUMNS'), 80));
+  // The last column of a terminal stays empty
+  var Width := Args.GetInt('width', StrToIntDef(EnvVar('COLUMNS'), 80) - 1);
   Result := 0;
   if not IsOn or (Layout = 'plain') then
   begin
@@ -296,7 +297,7 @@ begin
   end;
   if Length(Items) = 0 then
     Exit;
-  var Room := Width - 1 - Length(Indent);
+  var Room := Width - Length(Indent);
   var Widths: TArray<Integer> := [];
   var Widest := 0;
   for var Item in Items do
@@ -305,7 +306,7 @@ begin
     Widest := Max(Widest, Widths[High(Widths)]);
   end;
   var Count := Length(Items);
-  var Columns := Max((Room + Ord(False)) div (Widest + Padding), 1);
+  var Columns := Max(Room div (Widest + Padding), 1);
   var Rows := (Count + Columns - 1) div Columns;
   var At: TFunc<Integer, Integer, Integer, Integer, Integer> :=
       function(Row, Column, AllRows, AllColumns: Integer): Integer
