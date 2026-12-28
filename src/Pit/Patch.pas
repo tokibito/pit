@@ -1283,7 +1283,10 @@ begin
     if Changes[I].Status = 'U' then
       Continue;
     case Rules.Mode of
-      TDirStatMode.Files: Items[I].Damage := 1;
+      TDirStatMode.Files:
+        // A new mode alone does not count
+        if Changes[I].OldId <> Changes[I].NewId then
+          Items[I].Damage := 1;
       TDirStatMode.Lines:
         if Stats[I].Binary then
           Items[I].Damage := (Stats[I].OldSize + Stats[I].NewSize + 63) div 64

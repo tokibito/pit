@@ -1293,8 +1293,13 @@ begin
           for var I := 0 to Count - 1 do
           begin
             var Probe := (At + I) mod Count;
-            if (Found < 0) and not Patch.Choices[Probe].IsMode and
-                Regex.IsMatch(Patch.Choices[Probe].Hunk.Text) then
+            var Text := '';
+            if Patch.Choices[Probe].IsMode then
+              Text := 'old mode ' + IntToOctal(Patch.Old.Mode) + #10'new mode ' +
+                  IntToOctal(Patch.New.Mode) + #10
+            else
+              Text := Patch.Choices[Probe].Hunk.Text;
+            if (Found < 0) and Regex.IsMatch(Text) then
               Found := Probe;
           end;
           if Found >= 0 then

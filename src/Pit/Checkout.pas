@@ -483,6 +483,10 @@ begin
     Wanted.Free;
     Unmerged.Free;
   end;
+  // What the operation has written stays in the work tree until the next `reapply`
+  for var Item in Written.ToArray do
+    if FIndex.Contains(Item.Path) then
+      FConflicts := FConflicts + [Item.Path];
   for var Path in Removed.ToArray do
   begin
     FTree.Remove(Path);

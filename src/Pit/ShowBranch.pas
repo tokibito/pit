@@ -34,6 +34,14 @@ type
     Title: string;
   end;
 
+// The first line, as git shows it here
+function TitleOf(const Commit: TCommit): string;
+begin
+  Result := Commit.Subject;
+  if Result.StartsWith('[PATCH] ') then
+    Result := Result.Substring(8);
+end;
+
 function StepText(Generation: Integer): string;
 begin
   Result := '';
@@ -399,7 +407,7 @@ begin
       if (Tips[I].Title <> '') and (not Single or (More < 0)) then
         EmitLine(Line + Tips[I].Title)
       else
-        EmitLine(Line + Repo.Objects.ReadCommit(Tips[I].Id).Subject);
+        EmitLine(Line + TitleOf(Repo.Objects.ReadCommit(Tips[I].Id)));
   end;
   if (More < 0) or Single and (More = 0) then
     Exit;
@@ -460,7 +468,7 @@ begin
         Line := Line + '[' + Repo.Objects.Abbreviate(Commit.Id) + '] '
       else if not Args.Has('no-name') then
         Line := Line + '[' + Names[Commit.Id] + '] ';
-      EmitLine(Line + Commit.Subject);
+      EmitLine(Line + TitleOf(Commit));
     end;
   finally
     Names.Free;

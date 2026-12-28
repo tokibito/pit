@@ -991,7 +991,7 @@ begin
       3: FPair.Run(['describe', '--all', '--long', SomeCommit]);
       4: FPair.Run(['log', '--oneline', '--follow', '--', SomeTracked]);
       5: FPair.Run(['log', '--name-status', '--format=%h', '-m', '-n', '6']);
-      6: FPair.Run(['diff', '--dirstat=files', SomeCommit]);
+      6: FPair.Run(['diff', '--dirstat=files', SomeCommit, SomeCommit]);
       7: FPair.Run(['diff', '--name-status', '-C', SomeCommit, SomeCommit]);
       8: FPair.Run(['diff', '--shortstat', '-w', SomeCommit]);
       9: FPair.Run(['diff', '--check', SomeCommit]);

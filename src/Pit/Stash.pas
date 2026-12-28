@@ -847,6 +847,12 @@ begin
       for var Change in DiffTrees(Repo.Objects, Current, Merged.Tree) do
         if Change.Status <> 'A' then
         begin
+          if Index.HasBelow(Change.Path) then
+          begin
+            // A new file is in a directory of this name
+            Note('error: ''' + Change.Path + ''' appears as both a file and as a directory');
+            Continue;
+          end;
           var Old := MakeEntry(Change.Path, Change.OldMode, Change.OldId);
           var Entry: TIndexEntry;
           Old.SkipWorktree := Index.TryGet(Change.Path, Entry) and Entry.SkipWorktree;
