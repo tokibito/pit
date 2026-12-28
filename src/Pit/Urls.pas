@@ -261,7 +261,7 @@ begin
       Start := 0;
     var Colon := Url.IndexOf(':', Start);
     if Colon < 0 then
-      raise EPit.CreateFmt('no path specified in ''%s''; see ''man gitremote-helpers''', [Url]);
+      raise EPit.Create('no path specified; see ''git help pull'' for valid url syntax');
     SplitPort(Url.Substring(0, Colon), Result.Host, Result.Port);
     Result.Path := Url.Substring(Colon + 1);
     Exit;
@@ -290,7 +290,7 @@ begin
   end;
   var Slash := Rest.IndexOf('/');
   if Slash < 0 then
-    raise EPit.CreateFmt('no path specified in ''%s''; see ''git help pull'' for valid url syntax', [Url]);
+    raise EPit.Create('no path specified; see ''git help pull'' for valid url syntax');
   SplitPort(PercentDecode(Rest.Substring(0, Slash)), Result.Host, Result.Port);
   Result.Path := PercentDecode(Rest.Substring(Slash));
   // `/~user/x` is below the home directory of the user

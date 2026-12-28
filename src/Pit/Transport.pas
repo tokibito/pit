@@ -652,6 +652,8 @@ type
     FIsFilled: Boolean;
     FIsApproved: Boolean;
     FPostBuffer: Integer;
+    // What the header `Git-Protocol` asks for
+    FAskedVersion: Integer;
     // Whether `Authorization` of http.extraHeader may be sent
     FIsOriginal: Boolean;
     procedure Configure;
@@ -950,7 +952,8 @@ begin
   var Rest: string;
   SplitUser(Target, Rest);
   FBase := Rest.Substring(0, Length(Rest) - Length(Path));
-  Note('warning: redirecting to ' + FBase + '/');
+  if not Options.Quiet then
+    Note('warning: redirecting to ' + FBase + '/');
   // A password is for one server only
   if Old.Origin <> New.Origin then
   begin
@@ -998,8 +1001,8 @@ begin
       Headers.Add('Content-Type', ContentType);
     if IsCompressed then
       Headers.Add('Content-Encoding', 'gzip');
-    if FVersion > 0 then
-      Headers.Add('Git-Protocol', 'version=' + FVersion.ToString);
+    if FAskedVersion > 0 then
+      Headers.Add('Git-Protocol', 'version=' + FAskedVersion.ToString);
     var Extra: TArray<string> := [];
     // An empty one drops those before
     for var Item in HttpValues(FConfig, FBase, 'extraheader') do
@@ -1111,13 +1114,12 @@ end;
 function THttpRemote.Open(const Service: string): TPacketReader;
 begin
   // Version 2 has no pushes
-  FVersion := 0;
-  if Service = UploadPack then
-    FVersion := FConfig.GetInt('protocol.version', 2);
+  FAskedVersion := FConfig.GetInt('protocol.version', 2);
+  if (Service = ReceivePack) and (FAskedVersion = 2) then
+    FAskedVersion := 0;
   var Reader := TPacketReader.Create(
     Send('GET', '/info/refs?service=' + Service, '', '*/*', [], True)
   );
-  FVersion := 0;
   if not IsHex(Reader.Peek(4)) or (Reader.Peek(4).Length < 4) then
     raise EPit.CreateFmt(
       '%s/info/refs not valid: is this a git repository?',

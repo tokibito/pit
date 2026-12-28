@@ -53,6 +53,7 @@ uses
   Pit.Changes,
   Pit.Files,
   Pit.Ignore,
+  Pit.Objects,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -227,6 +228,7 @@ begin
   end;
   RaiseBlocked(Reason);
 
+  PrefetchChanges(FRepo.Objects, Written.ToArray, True);
   for var Path in Removed.ToArray do
   begin
     FTree.Remove(Path);
@@ -255,6 +257,14 @@ begin
       end;
   finally
     Wanted.Free;
+  end;
+  if FRepo.Objects.Promisor <> nil then
+  begin
+    var Ids: TArray<TOid> := [];
+    for var Item in Files do
+      if Item.Mode <> ModeSubmodule then
+        Ids := Ids + [Item.Id];
+    FRepo.Objects.Prefetch(Ids);
   end;
   for var Item in Files do
   begin

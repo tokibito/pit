@@ -924,7 +924,6 @@ begin
   begin
     var Path := Repo.Config.LocalPath;
     var Key := 'remote.' + Settings.Name;
-    SetConfigValue(Path, 'extensions.partialClone', Settings.Name);
     if Repo.Config.GetInt('core.repositoryformatversion', 0) = 0 then
       SetConfigValue(Path, 'core.repositoryformatversion', '1');
     SetConfigValue(Path, Key + '.promisor', 'true');
@@ -1354,6 +1353,9 @@ begin
       [Shown]
     );
   var IsQuiet := Args.Has('quiet');
+  var Filter := TObjectFilter.Parse(Args.Get('filter')).Text;
+  // Remembered also when it has no effect on this command
+  var LaterFilter := Filter;
   if not IsQuiet then
     if IsBare then
       Note('Cloning into bare repository ''' + Shown + '''...')
@@ -1377,7 +1379,6 @@ begin
   end;
   Result := 0;
   var Limit := TDepthLimit.FromArgs(Args, nil);
-  var Filter := TObjectFilter.Parse(Args.Get('filter')).Text;
   // Only a path is taken without the protocol
   var IsLocal := IsPath and (LocalObjects <> '') and
       (LastOption(Context.Arguments, 'local') <> '--no-local');
@@ -1505,11 +1506,11 @@ begin
       SetConfigValue(ConfigPath, Key + '.mirror', 'true');
     // With `-c remote.origin.fetch=...`
     Specs := Specs + Settings.FetchSpecs;
-    if Filter <> '' then
+    if LaterFilter <> '' then
     begin
       SetConfigValue(ConfigPath, 'core.repositoryformatversion', '1');
       SetConfigValue(ConfigPath, Key + '.promisor', 'true');
-      SetConfigValue(ConfigPath, Key + '.partialclonefilter', Filter);
+      SetConfigValue(ConfigPath, Key + '.partialclonefilter', LaterFilter);
     end;
 
     // Objects that are taken from elsewhere
@@ -2268,9 +2269,8 @@ begin
     if Item.IsRejected and (Item.Summary = '[rejected]') then
       case Item.Extra of
         'non-fast-forward':
-          if FRepo.Refs.HeadBranch = FRepo.Refs.FinalName(Item.SourceName) then
-            IsCurrent := IsCurrent or (ShortRefName(FRepo.Refs.HeadBranch) =
-                ShortRefName(Item.Update.Name)) or (Item.SourceText = 'HEAD')
+          if FRepo.Refs.HeadBranch = Item.Update.Name then
+            IsCurrent := True
           else
             IsOther := True;
         'already exists': Exists := True;
@@ -2278,9 +2278,6 @@ begin
         'needs force': NeedsForce := True;
         'remote ref updated since checkout': IsStale := True;
       end;
-  for var Item in FItems.ToArray do
-    if (Item.Summary = '[rejected]') and (Item.Extra = 'non-fast-forward') and not IsCurrent then
-      IsOther := True;
   var Text := '';
   if IsCurrent then
     Text := 'Updates were rejected because the tip of your current branch is behind'#10 +
