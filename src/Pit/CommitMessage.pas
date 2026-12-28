@@ -270,7 +270,10 @@ begin
   if Request.WithCommitMessageHook and
       not RunCommitHook(Repo, 'commit-msg', [Shown], Request.UsesEditor, Request.IndexPath) then
     Exit(False);
-  Message := ReadText(Path);
+  // Only when someone could change it: another commit at the same time uses the same file
+  if Request.UsesEditor or (HookPath(Repo, 'prepare-commit-msg') <> '') or
+      Request.WithCommitMessageHook and (HookPath(Repo, 'commit-msg') <> '') then
+    Message := ReadText(Path);
   if (Request.Verbose > 0) and Request.UsesEditor then
     Message := CutAtScissors(Message, Comment);
   Message := CleanUp(Message, Request.Mode, Comment);

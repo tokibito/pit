@@ -114,6 +114,8 @@ type
 
 // The program under test: PIT_BIN, or the one `puy build` has made
 function PitProgram: string;
+// PIT_TEST_FORMAT=sha256 makes all repositories with SHA-256
+function UsesSha256: Boolean;
 
 implementation
 
@@ -147,6 +149,11 @@ begin
     raise Exception.Create('build pit first (puy build): there is no program in dist');
 end;
 
+function UsesSha256: Boolean;
+begin
+  Result := GetEnvironmentVariable('PIT_TEST_FORMAT') = 'sha256';
+end;
+
 function TRunResult.Text: string;
 begin
   Result := Output.Trim;
@@ -178,7 +185,7 @@ begin
   SetVariable('LC_ALL', 'C');
   SetVariable('TZ', 'UTC');
   // Runs any test with the other format
-  if GetEnvironmentVariable('PIT_TEST_FORMAT') = 'sha256' then
+  if UsesSha256 then
     UseSha256;
   Tick(0);
 end;

@@ -632,7 +632,11 @@ begin
     EditText(Repo, Path, ReadText(Path));
   if not Settings.NoVerify and not RunCommitHook(Repo, 'commit-msg', [Shown], Settings.Edit) then
     Refuse();
-  Result := CleanUp(ReadText(Path), Mode, Comment);
+  // Only when someone could change it: another program may use the file at the same time
+  if Settings.Edit or (HookPath(Repo, 'prepare-commit-msg') <> '') or
+      not Settings.NoVerify and (HookPath(Repo, 'commit-msg') <> '') then
+    Text := ReadText(Path);
+  Result := CleanUp(Text, Mode, Comment);
   if Result = '' then
   begin
     Note('error: Empty commit message.');
