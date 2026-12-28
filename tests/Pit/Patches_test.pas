@@ -186,8 +186,9 @@ begin
   if First > 0 then
     Exit;
   Pair.Script(
-    'git format-patch -o out main'#10 + 'git format-patch -q -1 --numbered-files -o out'#10 +
-        'git format-patch --filename-max-length=20 main..HEAD~1'
+    'git format-patch --signature=2.43.0 -o out main'#10 +
+        'git format-patch --signature=2.43.0 -q -1 --numbered-files -o out'#10 +
+        'git format-patch --signature=2.43.0 --filename-max-length=20 main..HEAD~1'
   );
 end;
 
