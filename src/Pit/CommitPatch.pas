@@ -32,6 +32,8 @@ function ChangesOf(
 // Leaves out commits that change nothing at the paths
 function TouchesPaths(const Repo: TRepo; const Spec: TPathSpec): TFunc<TCommit, Boolean>;
 
+// For DiffTrees; nil when there are no paths
+function PathFilterOf(const Spec: TPathSpec): TPathFilter;
 // Whether two trees have the same files at the paths
 function SameAtPaths(
   const Repo: TRepo;
@@ -102,7 +104,7 @@ begin
       raise UnknownRevision(Name);
 end;
 
-function FilterOf(const Spec: TPathSpec): TPathFilter;
+function PathFilterOf(const Spec: TPathSpec): TPathFilter;
 begin
   if (Spec = nil) or Spec.IsEmpty then
     Exit(nil);
@@ -126,7 +128,7 @@ begin
   var OldTree := TOid.Zero;
   if Length(Commit.Parents) > 0 then
     OldTree := Repo.Objects.ReadCommit(Commit.Parents[0]).Tree;
-  Result := DiffTrees(Repo.Objects, OldTree, Commit.Tree, FilterOf(Spec));
+  Result := DiffTrees(Repo.Objects, OldTree, Commit.Tree, PathFilterOf(Spec));
   if RenameScore > 0 then
     Result := DetectRenames(Repo.Objects, Result, RenameScore);
 end;
@@ -149,7 +151,7 @@ function SameAtPaths(
 ): Boolean;
 begin
   Result := (OldTree = NewTree) or
-      (Length(DiffTrees(Repo.Objects, OldTree, NewTree, FilterOf(Spec))) = 0);
+      (Length(DiffTrees(Repo.Objects, OldTree, NewTree, PathFilterOf(Spec))) = 0);
 end;
 
 function SideData(const Repo: TRepo; Mode: Integer; const Id: TOid): TBytes;

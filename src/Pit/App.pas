@@ -19,6 +19,7 @@ uses
   Pit.Config,
   Pit.ConfigCommand,
   Pit.Describe,
+  Pit.FastExport,
   Pit.Files,
   Pit.FormatPatch,
   Pit.Mail,
@@ -35,6 +36,7 @@ uses
   Pit.RevList,
   Pit.RevParse,
   Pit.ShortLog,
+  Pit.ShowBranch,
   Puy.OS,
   Puy.Process,
   System.Generics.Collections,
@@ -50,6 +52,8 @@ begin
   RegisterPlumbing;
   RegisterApply;
   RegisterMail;
+  RegisterFastExport;
+  RegisterShowBranch;
   RegisterRevList;
   RegisterRevParse;
   RegisterMisc;
