@@ -917,9 +917,9 @@ begin
       var Command: TCommand := nil;
       if Length(Words) = 1 then
         Command := ShellCommand(Words[0], [])
-      else if FindProgram(Words[0]) = '' then
-        // `echo` is no program of its own on Windows
-        Command := ShellCommand(QuoteForShell(Words[0]), Copy(Words, 1, Length(Words)))
+      else if (FindProgram(Words[0]) <> '') and not Words[0].Contains('/') then
+        // Windows would look for it in the directory of the submodule first
+        Command := TCommand.Create(FindProgram(Words[0])).Args(Copy(Words, 1, Length(Words)))
       else
         Command := TCommand.Create(Words[0]).Args(Copy(Words, 1, Length(Words)));
       CleanEnvironment(Command);

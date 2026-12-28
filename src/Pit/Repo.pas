@@ -111,7 +111,8 @@ uses
   Pit.Pack,
   Pit.Platform,
   Pit.ReftableStore,
-  Puy.OS;
+  Puy.OS,
+  Puy.Paths;
 
 // Without the characters that would end a part of the identity
 function CleanIdent(const Text: string): string;
@@ -544,6 +545,14 @@ begin
     var Path := SlashPath(Item);
     if not IsRooted(Path) then
       Continue;
+    // The current directory has no links in it
+    try
+      Path := SlashPath(TFilePath(Path).Resolve.ToString);
+    except
+      on EInOutError do
+        // Not there: no directory is below it
+        Continue;
+    end;
     Path := Path.TrimRight(['/']);
     if Directory.StartsWith(Path + '/') and (Length(Path) > Result) then
       Result := Length(Path);

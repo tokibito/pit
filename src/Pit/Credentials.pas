@@ -181,6 +181,9 @@ end;
 
 { cache }
 
+const
+  MaxSocketPath = 100;
+
 function CacheSocket: string;
 begin
   var Old := JoinPath(HomeDirectory, '.git-credential-cache');
@@ -192,13 +195,27 @@ begin
   Result := JoinPath(Result, 'git/credential/socket');
 end;
 
+// The path of a socket has room for about 100 bytes: a longer one is used from its directory
+function ConnectTo(const Socket: string): TUnixClient;
+begin
+  if Length(BytesOf(Socket)) <= MaxSocketPath then
+    Exit(TUnixClient.Connect(Socket, 5000));
+  var Here := TDirectory.GetCurrentDirectory;
+  TDirectory.SetCurrentDirectory(ParentOf(Socket));
+  try
+    Result := TUnixClient.Connect(NameOf(Socket), 5000);
+  finally
+    TDirectory.SetCurrentDirectory(Here);
+  end;
+end;
+
 // Sends a request to the daemon and returns its answer. False when there is no daemon.
 function AskCache(const Socket, Text: string; out Answer: string): Boolean;
 begin
   Answer := '';
   Result := False;
   try
-    var Client := TUnixClient.Connect(Socket, 5000);
+    var Client := ConnectTo(Socket);
     var Bytes := BytesOf(Text);
     Client.WriteBuffer(Bytes, 0, Length(Bytes));
     Client.ShutdownWrite;
@@ -288,6 +305,11 @@ begin
   if Length(Context.Arguments) <> 1 then
     raise EPit.CreateError('usage: pit credential-cache--daemon <socket_path>', 129);
   var Socket := Context.Arguments[0];
+  if Length(BytesOf(Socket)) > MaxSocketPath then
+  begin
+    TDirectory.SetCurrentDirectory(ParentOf(Socket));
+    Socket := NameOf(Socket);
+  end;
   RemoveFile(Socket);
   var Listener := TUnixListener.Listen(Socket);
   EmitLine('ok');

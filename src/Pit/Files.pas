@@ -192,6 +192,9 @@ begin
         if (Try_ = MaxTries) or not IsBusy(E) then
           raise;
     end;
+    // Nor does it replace a file that is read-only
+    if FileExists(Target, False) then
+      TFileSystem.Host.SetReadOnly(Target, False);
     Sleep(10);
   end;
 end;
