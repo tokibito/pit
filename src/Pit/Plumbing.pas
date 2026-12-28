@@ -506,104 +506,6 @@ begin
   Index.Save;
 end;
 
-function RunRevParse(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(
-    Context.Arguments,
-    'verify q|quiet short=? abbrev-ref symbolic-full-name git-dir show-toplevel ' +
-        'is-bare-repository is-inside-work-tree show-prefix absolute-git-dir all'
-  );
-  var Repo := Context.Repo;
-  Result := 0;
-  if Args.Has('git-dir') then
-    if Repo.Prefix = '' then
-      EmitLine('.git')
-    else
-      EmitLine(Repo.GitDir);
-  if Args.Has('absolute-git-dir') then
-    EmitLine(Repo.GitDir);
-  if Args.Has('show-toplevel') then
-  begin
-    Repo.NeedWorkTree;
-    EmitLine(Repo.WorkTree);
-  end;
-  if Args.Has('show-prefix') then
-    EmitLine(Repo.Prefix);
-  if Args.Has('is-bare-repository') then
-    EmitLine(LowerCase(Repo.Bare.ToString));
-  if Args.Has('is-inside-work-tree') then
-    EmitLine(LowerCase((not Repo.Bare).ToString));
-  if Args.Has('all') then
-    for var Item in Repo.Refs.List do
-      EmitLine(Item.Id.ToHex);
-  if Args.Has('verify') and (Length(Args.All) <> 1) then
-  begin
-    if Args.Has('quiet') then
-      Exit(1);
-    raise EPit.Create('Needed a single revision');
-  end;
-  for var Name in Args.All do
-  begin
-    var Id: TOid;
-    if Args.Has('abbrev-ref') or Args.Has('symbolic-full-name') then
-    begin
-      var Full := FullRefName(Repo, Name);
-      if (Name.ToLower.EndsWith('@{u}') or Name.ToLower.EndsWith('@{upstream}')) then
-      begin
-        var Branch := Name.Substring(0, Name.IndexOf('@{'));
-        if Branch = '' then
-          Branch := ShortRefName(Repo.Refs.HeadBranch);
-        Full := UpstreamOf(Repo, Branch);
-      end;
-      if Full = '' then
-        raise UnknownRevision(Name);
-      Full := Repo.Refs.FinalName(Full);
-      if Args.Has('abbrev-ref') then
-        Full := ShortRefName(Full);
-      EmitLine(Full);
-      Continue;
-    end;
-    if Name.Contains('..') and not Args.Has('verify') then
-    begin
-      var Revisions := Default(TRevisionSet);
-      if TryAddRevision(Repo, Name, Revisions) then
-      begin
-        // The right side comes first
-        for var I := High(Revisions.Shown) downto 0 do
-          EmitLine(Revisions.Shown[I].ToHex);
-        for var Item in Revisions.Hidden do
-          EmitLine('^' + Item.ToHex);
-        Continue;
-      end;
-    end;
-    var Text := Name;
-    var Mark := '';
-    if Name.StartsWith('^') then
-    begin
-      Text := Name.Substring(1);
-      Mark := '^';
-    end;
-    if not TryResolve(Repo, Text, Id) then
-    begin
-      if Args.Has('quiet') then
-        Exit(1);
-      if Args.Has('verify') then
-        raise EPit.Create('Needed a single revision');
-      EmitLine(Name);
-      raise UnknownRevision(Name);
-    end;
-    if Args.Has('short') then
-    begin
-      var Digits := 7;
-      if Args.Get('short') <> '' then
-        Digits := Args.GetInt('short', 7);
-      EmitLine(Mark + Repo.Objects.Abbreviate(Id, Digits));
-    end
-    else
-      EmitLine(Mark + Id.ToHex);
-  end;
-end;
-
 function RunUpdateRef(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, 'd m= no-deref');
@@ -811,98 +713,6 @@ begin
   Result := 0;
 end;
 
-function ConfigFile(const Context: TContext; const Args: TArgs): string;
-begin
-  if Args.Has('file') then
-    Exit(Context.FullPath(Args.Get('file')));
-  if Args.Has('global') then
-    Exit(GlobalConfigPath);
-  Result := Context.Repo.GitPath('config');
-end;
-
-function RunConfig(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(
-    Context.Arguments,
-    'get get-all add unset l|list global local f|file= bool remove-section rename-section'
-  );
-  var Names := Args.All;
-  Result := 0;
-  // The newer form with verbs
-  var Verb := '';
-  if Length(Names) > 0 then
-    case Names[0] of
-      'get', 'set', 'unset', 'list':
-      begin
-        Verb := Names[0];
-        Names := Copy(Names, 1, Length(Names));
-      end;
-    end;
-  if Args.Has('remove-section') then
-  begin
-    if not RemoveConfigSection(ConfigFile(Context, Args), Names[0]) then
-      raise EPit.CreateFmt('no such section: %s', [Names[0]]);
-    Exit;
-  end;
-  if Args.Has('rename-section') then
-  begin
-    if not RenameConfigSection(ConfigFile(Context, Args), Names[0], Names[1]) then
-      raise EPit.CreateFmt('no such section: %s', [Names[0]]);
-    Exit;
-  end;
-  if Args.Has('unset') or (Verb = 'unset') then
-  begin
-    if not UnsetConfigValue(ConfigFile(Context, Args), Names[0]) then
-      Exit(5);
-    Exit;
-  end;
-  if (Length(Names) = 2) and not Args.Has('get') then
-  begin
-    SetConfigValue(ConfigFile(Context, Args), Names[0], Names[1], Args.Has('add'));
-    Exit;
-  end;
-  var Config := TConfig.Create;
-  if Args.Has('global') or Args.Has('file') or Args.Has('local') then
-    Config.LoadFile(ConfigFile(Context, Args))
-  else
-  begin
-    // Also outside of a repository
-    try
-      Config := Context.Repo.Config;
-    except
-      on EPit do
-        Config.LoadAll('');
-    end;
-  end;
-  if Args.Has('list') or (Verb = 'list') then
-  begin
-    for var Entry in Config.Entries do
-      if Entry.Bare then
-        EmitLine(Entry.Key)
-      else
-        EmitLine(Entry.Key + '=' + Entry.Value);
-    Exit;
-  end;
-  if Length(Names) <> 1 then
-    raise EPit.CreateError('usage: pit config [<options>] <name> [<value>]', 129);
-  if Args.Has('get-all') then
-  begin
-    var Values := Config.GetAll(Names[0]);
-    for var Value in Values do
-      EmitLine(Value);
-    if Length(Values) = 0 then
-      Exit(1);
-    Exit;
-  end;
-  var Value: string;
-  if not Config.TryGet(Names[0], Value) then
-    Exit(1);
-  if Args.Has('bool') then
-    EmitLine(LowerCase(Config.GetBool(Names[0], False).ToString))
-  else
-    EmitLine(Value);
-end;
-
 function RunCheckIgnore(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, 'q|quiet stdin no-index');
@@ -931,7 +741,6 @@ end;
 procedure RegisterPlumbing;
 begin
   RegisterCommand('init', 'Make a repository', RunInit);
-  RegisterCommand('config', 'Show and change settings', RunConfig);
   RegisterCommand('hash-object', 'Name, and store, the contents of files', RunHashObject);
   RegisterCommand('cat-file', 'Show objects', RunCatFile);
   RegisterCommand('write-tree', 'Store the index as a tree', RunWriteTree);
@@ -940,7 +749,6 @@ begin
   RegisterCommand('ls-tree', 'List a tree', RunLsTree);
   RegisterCommand('ls-files', 'List the files of the index and the work tree', RunLsFiles);
   RegisterCommand('update-index', 'Change single entries of the index', RunUpdateIndex);
-  RegisterCommand('rev-parse', 'Find the names of objects', RunRevParse);
   RegisterCommand('update-ref', 'Change a reference', RunUpdateRef);
   RegisterCommand('symbolic-ref', 'Show and change symbolic references', RunSymbolicRef);
   RegisterCommand('show-ref', 'List references', RunShowRef);

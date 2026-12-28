@@ -27,6 +27,12 @@ type
   // becomes the option `not:all`.
   // `#` allows a number as an option (`-3`), given as the option `#`.
   TArgs = class(TRefObject)
+  public
+    // The command that runs, for `-h` alone, which shows its options
+    class var
+      Command: string;
+    class var
+      Summary: string;
   private
     FValues: TDictionary<string, TArray<string>>;
     FFree: TArray<string>;
@@ -119,9 +125,46 @@ end;
 type
   TOptionKind = (Flag, Value, OptionalValue, ValueUnlessLast);
 
+// A command with its options, one to a line
+function UsageOf(const Options: string): string;
+begin
+  Result := 'usage: git ' + TArgs.Command + ' [<options>] [<args>]' + NewLine + NewLine;
+  if TArgs.Summary <> '' then
+    Result := Result + '    ' + TArgs.Summary + NewLine + NewLine;
+  for var Item in Options.Split([' ']) do
+  begin
+    if (Item = '') or (Item = 'not') then
+      Continue;
+    var Value := '';
+    var Text := Item;
+    if Text.EndsWith('=?') then
+      Value := '[=<value>]'
+    else if Text.EndsWith('=*') then
+      Value := ' [<value>]'
+    else if Text.EndsWith('=') then
+      Value := ' <value>';
+    Text := Text.TrimRight(['=', '?', '*']);
+    var Names: TArray<string> := [];
+    for var Name in Text.Split(['|']) do
+      if Name = '#' then
+        Names := Names + ['-<number>']
+      else if Length(Name) = 1 then
+        Names := Names + ['-' + Name]
+      else
+        Names := Names + ['--' + Name];
+    Result := Result + '    ' + string.Join(', ', Names) + Value + NewLine;
+  end;
+  Result := Result + NewLine;
+end;
+
 constructor TArgs.Create(const Arguments: TArray<string>; const Options: string);
 begin
   inherited Create;
+  if (Length(Arguments) = 1) and (Arguments[0] = '-h') and (Command <> '') then
+  begin
+    Emit(UsageOf(Options));
+    raise EPit.CreateSilent(129);
+  end;
   FValues := TDictionary<string, TArray<string>>.Create;
   var Kinds := TDictionary<string, TOptionKind>.Create;
   // The name under which an option is kept: the last of its names
