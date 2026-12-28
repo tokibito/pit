@@ -228,9 +228,9 @@ begin
   Result.EnvClear;
   // Windows needs some of them to start programs
   var Kept: TArray<string> := ['PATH', 'SystemRoot', 'PATHEXT', 'ProgramFiles', 'TEMP', 'TMP'];
-  for var Name in Kept do
-    if GetEnvironmentVariable(Name) <> '' then
-      Result.Env(Name, GetEnvironmentVariable(Name));
+  for var Item in Kept do
+    if GetEnvironmentVariable(Item) <> '' then
+      Result.Env(Item, GetEnvironmentVariable(Item));
   for var Item in FEnvironment do
     if not Item.EndsWith('=') then
       Result.Env(
