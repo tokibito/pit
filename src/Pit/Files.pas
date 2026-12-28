@@ -171,6 +171,31 @@ begin
   Result := TextOf(TFile.ReadAllBytes(Path));
 end;
 
+// Windows refuses for a moment what another process has open, or a name that is being deleted
+function IsBusy(const Error: EInOutError): Boolean;
+begin
+  Result := IsWindows and (Error.ErrorKind <> TIOErrorKind.ekNotFound) and
+      (Error.ErrorKind <> TIOErrorKind.ekAlreadyExists);
+end;
+
+procedure RenameOver(const Source, Target: string);
+const
+  MaxTries = 50;
+begin
+  for var Try_ := 1 to MaxTries do
+  begin
+    try
+      TFileSystem.Host.Rename(Source, Target);
+      Exit;
+    except
+      on E: EInOutError do
+        if (Try_ = MaxTries) or not IsBusy(E) then
+          raise;
+    end;
+    Sleep(10);
+  end;
+end;
+
 procedure WriteFile(const Path: string; const Contents: TBytes);
 begin
   Inc(TempCounter);
@@ -182,7 +207,7 @@ begin
     Temp := '/' + Temp;
   try
     TFile.WriteAllBytes(Temp, Contents);
-    TFileSystem.Host.Rename(Temp, Path);
+    RenameOver(Temp, Path);
   except
     DeleteFile(Temp);
     raise;
@@ -308,7 +333,8 @@ begin
       FHeld := True;
     except
       on E: EInOutError do
-        if E.ErrorKind = TIOErrorKind.ekAlreadyExists then
+        if (E.ErrorKind = TIOErrorKind.ekAlreadyExists) or
+            IsBusy(E) and FileExists(Path + '.lock', False) then
         begin
           if (Timeout >= 0) and (Waited >= Timeout) then
             raise EPit.CreateFmt('Unable to create ''%s.lock'': File exists.', [Path]);
@@ -317,7 +343,8 @@ begin
         begin
           // Another process may have removed the directory while it was empty
           Inc(Missing);
-          if (E.ErrorKind <> TIOErrorKind.ekNotFound) or (Missing > MaxMissing) then
+          if (E.ErrorKind <> TIOErrorKind.ekNotFound) and not IsBusy(E) or
+              (Missing > MaxMissing) then
             raise;
         end;
     end;
@@ -344,7 +371,7 @@ begin
   TFile.WriteAllBytes(FPath + '.lock', Contents);
   // Once it has its name, another process can already have replaced it
   Result := StateOf(FPath + '.lock');
-  TFileSystem.Host.Rename(FPath + '.lock', FPath);
+  RenameOver(FPath + '.lock', FPath);
   FHeld := False;
 end;
 

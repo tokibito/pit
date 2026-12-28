@@ -34,6 +34,7 @@ uses
   Pit.Output,
   Pit.Pack,
   Pit.PackWriter,
+  Pit.Platform,
   Pit.Promisors,
   Pit.Refs,
   Pit.Revisions,
@@ -214,9 +215,13 @@ begin
   var Repo := Context.Repo;
   var Loose := Repo.Objects.LooseIds;
   var Size: Int64 := 0;
-  // Of disk blocks
+  // Of disk blocks, which Windows does not tell
+  var Unit_ := 4096;
+  if IsWindows then
+    Unit_ := 1;
   for var Id in Loose do
-    Inc(Size, (StateOf(Repo.Objects.PathOfLoose(Id)).Size + 4095) div 4096 * 4);
+    Inc(Size, (StateOf(Repo.Objects.PathOfLoose(Id)).Size + Unit_ - 1) div Unit_ * Unit_);
+  Size := Size div 1024;
   Result := 0;
   if not Args.Has('verbose') then
   begin

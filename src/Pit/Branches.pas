@@ -1077,7 +1077,10 @@ begin
     Repo.Refs.SetSymbolic('HEAD', NewFull);
     Exit;
   end;
-  if OldName <> NewName then
+  // Where the file system does not tell them apart, the new name seems to exist already
+  if (OldName <> NewName) and
+      not ((OldName.ToLower = NewName.ToLower) and
+      Repo.Config.GetBool('core.ignorecase', False)) then
     if Repo.Refs.Exists(NewFull) then
     begin
       if not Args.Has('M') and not Args.Has('force') then

@@ -620,7 +620,7 @@ begin
     x ls-remote h:-x
     x ls-remote ssh://h
     x -c ssh.variant=simple ls-remote ssh://h:22/x
-    x -c ssh.variant=plink ls-remote ssh://h:22$ROOT/r.git
+    x -c ssh.variant=plink ls-remote ssh://h:22/$ROOT/r.git
     x -c protocol.allow=never ls-remote h:x
     x clone -q --depth 1 -u 'false' src up
     '''.Replace('x fetch', 'x -c protocol.version=' + Version + ' fetch')
