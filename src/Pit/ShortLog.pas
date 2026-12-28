@@ -36,6 +36,8 @@ type
 
 // A subject without `[PATCH ...]`
 function CleanLogSubject(const Subject: string): string;
+// Columns a text takes on the screen
+function DisplayWidth(const Text: string): Integer;
 // Breaks the text at spaces into lines of the width, with the indents before the first line and
 // before the others
 function WrapText(const Text: string; Width, FirstIndent, NextIndent: Integer): string;
@@ -101,8 +103,7 @@ begin
   end;
 end;
 
-// Characters that take two columns
-function WidthOf(const Text: string): Integer;
+function DisplayWidth(const Text: string): Integer;
 begin
   Result := 0;
   for var C in Text do
@@ -125,7 +126,7 @@ begin
   var IsFirst := True;
   for var Word in Text.Split([' ']) do
   begin
-    var Size := WidthOf(Word);
+    var Size := DisplayWidth(Word);
     if IsFirst then
     begin
       if Column + Size > Width then

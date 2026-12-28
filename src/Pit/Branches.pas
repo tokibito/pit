@@ -801,6 +801,30 @@ begin
     Item.Id := Repo.HeadCommit;
     Detached := SelectRefs(Repo, Args, [Item]);
   end;
+  if Args.Has('format') then
+  begin
+    var Format := RefFormatFrom(Repo, Args, '');
+    var Shown := Detached;
+    for var Group in Groups do
+      for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group), 'branch.sort') do
+      begin
+        var Wanted := Length(Args.All) = 0;
+        for var Pattern in Args.All do
+          Wanted := Wanted or WildMatch(Pattern, ShortRefName(Item.Name), Args.Has('ignore-case'));
+        if Wanted then
+          Shown := Shown + [Item];
+      end;
+    for var Item in Shown do
+    begin
+      var Named := Item;
+      if Item.Name = 'HEAD' then
+        Named.Name := '(' + DetachedText(Repo) + ')';
+      var Line := Format.Render(Named);
+      if (Line <> '') or not Args.Has('omit-empty') then
+        EmitLine(Line);
+    end;
+    Exit;
+  end;
   if Length(Detached) > 0 then
   begin
     var Text := '(' + DetachedText(Repo) + ')';
@@ -815,7 +839,7 @@ begin
     Upstreams.Add('');
   end;
   for var Group in Groups do
-    for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group)) do
+    for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group), 'branch.sort') do
     begin
       var Text := ShortRefName(Item.Name);
       if (Group = 'refs/remotes/') and Args.Has('all') then
@@ -1091,9 +1115,10 @@ begin
     end;
     Exit;
   end;
-  if (Length(Names) = 0) or Args.Has('list') or HasRefFilter(Args) or Args.Has('n') then
+  if (Length(Names) = 0) or Args.Has('list') or HasRefFilter(Args) or
+      Args.Has('n') or Args.Has('format') then
   begin
-    for var Item in SelectRefs(Repo, Args, Repo.Refs.List('refs/tags/')) do
+    for var Item in SelectRefs(Repo, Args, Repo.Refs.List('refs/tags/'), 'tag.sort') do
     begin
       var Name := ShortRefName(Item.Name);
       var Wanted := Length(Names) = 0;
@@ -1101,6 +1126,13 @@ begin
         Wanted := Wanted or WildMatch(Pattern, Name, False);
       if not Wanted then
         Continue;
+      if Args.Has('format') then
+      begin
+        var Line := RefFormatFrom(Repo, Args, '').Render(Item);
+        if (Line <> '') or not Args.Has('omit-empty') then
+          EmitLine(Line);
+        Continue;
+      end;
       if not Args.Has('n') then
       begin
         EmitLine(Name);

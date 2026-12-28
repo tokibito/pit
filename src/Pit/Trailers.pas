@@ -8,7 +8,12 @@ type
   TTrailer = record
     Name: string;
     Value: string;
+    // With the line breaks it has in the message
+    Folded: string;
   end;
+
+// The lines of the last part when they are trailers, others among them included
+function TrailerLines(const Message: string): TArray<string>;
 
 // The trailers of a message, or none when its last part has other text
 function TrailersOf(const Message: string): TArray<TTrailer>;
@@ -40,7 +45,6 @@ begin
   Result := Line.StartsWith(' ') or Line.StartsWith(#9);
 end;
 
-// The lines of the last part when they are trailers
 function TrailerLines(const Message: string): TArray<string>;
 begin
   Result := [];
@@ -95,11 +99,15 @@ begin
       var Item := Default(TTrailer);
       Item.Name := Copy(Line, 1, Size);
       Item.Value := Line.Substring(Line.IndexOf(':') + 1).Trim;
+      Item.Folded := Item.Value;
       Result := Result + [Item];
       InTrailer := True;
     end
     else if IsFold(Line) and InTrailer then
-      Result[High(Result)].Value := Result[High(Result)].Value + ' ' + Line.Trim
+    begin
+      Result[High(Result)].Value := Result[High(Result)].Value + ' ' + Line.Trim;
+      Result[High(Result)].Folded := Result[High(Result)].Folded + NewLine + Line.TrimRight;
+    end
     else
       InTrailer := False;
   end;

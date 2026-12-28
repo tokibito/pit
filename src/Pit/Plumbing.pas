@@ -17,44 +17,24 @@ uses
   Pit.History,
   Pit.Ignore,
   Pit.Index,
+  Pit.Input,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,
   Pit.Pack,
   Pit.PathSpec,
   Pit.Platform,
+  Pit.RefFormat,
   Pit.RefList,
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Wild,
   Pit.WorkTree,
   Puy.Console,
   System.Classes,
   System.Generics.Collections,
   System.SysUtils;
-
-function ReadInput: TBytes;
-begin
-  var Data := TMemoryStream.Create;
-  var Buffer: TBytes;
-  SetLength(Buffer, 65536);
-  while True do
-  begin
-    var Count := TConsole.Input.Read(Buffer, Length(Buffer));
-    if Count <= 0 then
-      Break;
-    Data.WriteBuffer(Buffer, Count);
-  end;
-  Result := Data.ToBytes;
-end;
-
-function InputLines: TArray<string>;
-begin
-  var Text := Chomp(TextOf(ReadInput));
-  if Text = '' then
-    Exit([]);
-  Result := Text.Split([NewLine]);
-end;
 
 function RunInit(const Context: TContext): Integer;
 begin
@@ -647,43 +627,49 @@ end;
 
 function RunForEachRef(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'format= count=' + RefListFlags);
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'count= s|shell p|perl python tcl exclude= stdin' + RefListFlags
+  );
   var Repo := Context.Repo;
-  var Template := Args.Get('format', '%(objectname) %(objecttype)'#9'%(refname)');
+  var Format := RefFormatFrom(Repo, Args, '%(objectname) %(objecttype)'#9'%(refname)');
+  if Args.GetInt('count', 0) < 0 then
+    raise EPit.CreateError('invalid --count argument: `' + Args.Get('count') + '''', 129);
+  var Patterns := Args.All;
+  if Args.Has('stdin') then
+  begin
+    if Length(Patterns) > 0 then
+      raise EPit.CreateError('unknown arguments supplied with --stdin', 128);
+    Patterns := InputLines;
+  end;
+  var Fits: TFunc<string, string, Boolean> :=
+      function(Name, Pattern: string): Boolean
+      begin
+        var Wanted := Pattern;
+        if Args.Has('ignore-case') and HasWildcards(Pattern) then
+        begin
+          Name := Name.ToLower;
+          Wanted := Wanted.ToLower;
+        end;
+        Result := (Name = Wanted) or Name.StartsWith(Wanted.TrimRight(['/']) + '/') or
+            WildMatch(Wanted, Name, True);
+      end;
   var Shown := 0;
   for var Item in SelectRefs(Repo, Args, Repo.Refs.List) do
   begin
-    var Wanted := Length(Args.All) = 0;
-    for var Name in Args.All do
-      Wanted := Wanted or (Item.Name = Name) or Item.Name.StartsWith(Chomp(Name) + '/') or
-          Name.EndsWith('/') and Item.Name.StartsWith(Name);
+    var Wanted := Length(Patterns) = 0;
+    for var Pattern in Patterns do
+      Wanted := Wanted or Fits(Item.Name, Pattern);
+    for var Pattern in Args.GetAll('exclude') do
+      Wanted := Wanted and not Fits(Item.Name, Pattern);
     if not Wanted then
       Continue;
-    if Args.Has('count') and (Shown >= Args.GetInt('count', 0)) then
+    if (Args.GetInt('count', 0) > 0) and (Shown >= Args.GetInt('count', 0)) then
       Break;
+    var Line := Format.Render(Item);
     Inc(Shown);
-    var Kind: TObjectKind;
-    var Size: Integer;
-    Repo.Objects.TryHead(Item.Id, Kind, Size);
-    var Text := Template.Replace('%(objectname:short)', Repo.Objects.Abbreviate(Item.Id));
-    Text := Text.Replace('%(objectname)', Item.Id.ToHex);
-    Text := Text.Replace('%(objecttype)', KindNames[Kind]);
-    Text := Text.Replace('%(refname:short)', ShortRefName(Item.Name));
-    Text := Text.Replace('%(refname)', Item.Name);
-    Text := Text.Replace('%(symref)', Repo.Refs.SymbolicTarget(Item.Name));
-    if Text.Contains('%(subject)') then
-      Text := Text.Replace(
-        '%(subject)',
-        Repo.Objects.ReadCommit(Repo.Objects.Peel(Item.Id, TObjectKind.Commit)).Subject
-      );
-    if Text.Contains('%(*objectname)') then
-    begin
-      var Peeled := '';
-      if Kind = TObjectKind.Tag then
-        Peeled := Repo.Objects.Peel(Item.Id, TObjectKind.Unknown).ToHex;
-      Text := Text.Replace('%(*objectname)', Peeled);
-    end;
-    EmitLine(Text);
+    if (Line <> '') or not Args.Has('omit-empty') then
+      EmitLine(Line);
   end;
   Result := 0;
 end;

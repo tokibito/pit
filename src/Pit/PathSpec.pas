@@ -1,6 +1,7 @@
 unit Pit.PathSpec;
 
-// Path arguments (gitglossary, "pathspec"): names, directories, patterns, `:/` and `:!`.
+// Path arguments (gitglossary, "pathspec"): names, directories, patterns and the magic words after
+// `:`.
 
 interface
 
@@ -15,14 +16,21 @@ type
     Path: string;
     Wild: Boolean;
     Excluded: Boolean;
+    // `*` does not match `/`
+    Glob: Boolean;
+    IgnoresCase: Boolean;
+    // What has to hold for the attributes of the path, or empty
+    Attributes: string;
     Used: Boolean;
     function Matches(const Name: string): Boolean;
   end;
 
   TPathSpec = class(TRefObject)
   private
+    FRepo: TRepo;
     FItems: TArray<TPathSpecItem>;
     FOnlyExcluded: Boolean;
+    function Fits(const Item: TPathSpecItem; const Path: string): Boolean;
   public
     constructor Create(const Repo: TRepo; const Args: TArray<string>);
     function IsEmpty: Boolean;
@@ -36,6 +44,10 @@ type
     property Items: TArray<TPathSpecItem> read FItems;
   end;
 
+var
+  // Tells whether a path has the attributes of `:(attr:...)`. Without it they are refused.
+  MatchAttributes: function(const Repo: TRepo; const Path, Attributes: string): Boolean;
+
 // An argument as a path from the top of the work tree
 function RepoPath(const Repo: TRepo; const Argument: string): string;
 // A path of the repository as seen from the current directory
@@ -44,27 +56,15 @@ function RelativeTo(const Prefix, Path: string): string;
 implementation
 
 uses
+  Pit.Config,
   Pit.Files,
   Pit.Platform,
   Pit.Wild,
   System.SysUtils;
 
-function RepoPath(const Repo: TRepo; const Argument: string): string;
+// A path from the top without `.` and `..`
+function CleanPath(const Source, Argument: string; const Repo: TRepo): string;
 begin
-  var Source := SlashPath(Argument);
-  if IsRooted(Source) then
-  begin
-    Source := AbsolutePath(Source);
-    if (Source = Repo.WorkTree) or Source.StartsWith(Repo.WorkTree + '/') then
-      Source := Source.Substring(Length(Repo.WorkTree) + 1)
-    else
-      raise EPit.CreateFmt(
-        '%s: ''%s'' is outside repository at ''%s''',
-        [Argument, Argument, Repo.WorkTree]
-      );
-  end
-  else
-    Source := Repo.Prefix + Source;
   Result := '';
   for var Part in Source.Split(['/']) do
   begin
@@ -82,6 +82,25 @@ begin
     else
       Result := JoinPath(Result, Part);
   end;
+end;
+
+function RepoPath(const Repo: TRepo; const Argument: string): string;
+begin
+  var Source := SlashPath(Argument);
+  if IsRooted(Source) then
+  begin
+    Source := AbsolutePath(Source);
+    if (Source = Repo.WorkTree) or Source.StartsWith(Repo.WorkTree + '/') then
+      Source := Source.Substring(Length(Repo.WorkTree) + 1)
+    else
+      raise EPit.CreateFmt(
+        '%s: ''%s'' is outside repository at ''%s''',
+        [Argument, Argument, Repo.WorkTree]
+      );
+  end
+  else
+    Source := Repo.Prefix + Source;
+  Result := CleanPath(Source, Argument, Repo);
 end;
 
 function RelativeTo(const Prefix, Path: string): string;
@@ -106,39 +125,152 @@ function TPathSpecItem.Matches(const Name: string): Boolean;
 begin
   if Path = '' then
     Exit(True);
-  if Name.StartsWith(Path) and
-      ((Length(Name) = Length(Path)) or (Name[Length(Path) + 1] = '/')) then
+  var Wanted := Path;
+  var Given := Name;
+  if IgnoresCase then
+  begin
+    Wanted := Wanted.ToLower;
+    Given := Given.ToLower;
+  end;
+  if Given.StartsWith(Wanted) and
+      ((Length(Given) = Length(Wanted)) or (Given[Length(Wanted) + 1] = '/')) then
     Exit(True);
-  Result := Wild and WildMatch(Path, Name, False);
+  Result := Wild and WildMatch(Wanted, Given, Glob);
+end;
+
+function IsSet(const Variable: string): Boolean;
+begin
+  var Flag: Boolean;
+  Result := (EnvVar(Variable) <> '') and ParseConfigBool(EnvVar(Variable), Flag) and Flag;
+end;
+
+// Takes the magic words off an argument. Returns the rest
+function ReadMagic(
+  const Argument: string;
+  var Item: TPathSpecItem;
+  out IsLiteral, FromTop: Boolean
+): string;
+begin
+  FromTop := False;
+  IsLiteral := False;
+  if IsSet('GIT_LITERAL_PATHSPECS') then
+  begin
+    IsLiteral := True;
+    if IsSet('GIT_GLOB_PATHSPECS') or IsSet('GIT_NOGLOB_PATHSPECS') or
+        IsSet('GIT_ICASE_PATHSPECS') then
+      raise EPit.Create(
+        'global ''literal'' pathspec setting is incompatible with all other global pathspec settings'
+      );
+    Exit(Argument);
+  end;
+  if IsSet('GIT_GLOB_PATHSPECS') and IsSet('GIT_NOGLOB_PATHSPECS') then
+    raise EPit.Create('global ''glob'' and ''noglob'' pathspec settings are incompatible');
+  Item.Glob := IsSet('GIT_GLOB_PATHSPECS');
+  Item.IgnoresCase := IsSet('GIT_ICASE_PATHSPECS');
+  IsLiteral := IsSet('GIT_NOGLOB_PATHSPECS');
+  if not Argument.StartsWith(':') then
+    Exit(Argument);
+  if Argument.StartsWith(':(') then
+  begin
+    var Close := Argument.IndexOf(')');
+    if Close < 0 then
+      raise EPit.CreateFmt('Missing '')'' at the end of pathspec magic in ''%s''', [Argument]);
+    var HasGlob := False;
+    var HasLiteral := False;
+    for var Word in Argument.Substring(2, Close - 2).Split([',']) do
+      case Word of
+        '': ;
+        'top': FromTop := True;
+        'exclude': Item.Excluded := True;
+        'icase': Item.IgnoresCase := True;
+        'glob': HasGlob := True;
+        'literal': HasLiteral := True;
+      else
+        if Word.StartsWith('attr:') then
+          Item.Attributes := Word.Substring(5)
+        else if Word.StartsWith('prefix:') then
+          // Made by git for itself: the path is from the top already
+          FromTop := True
+        else
+          raise EPit.CreateFmt(
+            'Invalid pathspec magic ''%s'' in ''%s''',
+            [Word, Argument]
+          );
+      end;
+    if HasGlob and HasLiteral then
+      raise EPit.CreateFmt('%s: ''literal'' and ''glob'' are incompatible', [Argument]);
+    if HasGlob then
+    begin
+      Item.Glob := True;
+      IsLiteral := False;
+    end;
+    if HasLiteral then
+    begin
+      IsLiteral := True;
+      Item.Glob := False;
+    end;
+    Exit(Argument.Substring(Close + 1));
+  end;
+  var At := 2;
+  while At <= Length(Argument) do
+  begin
+    case Argument[At] of
+      '/': FromTop := True;
+      '!', '^': Item.Excluded := True;
+      ':':
+      begin
+        Inc(At);
+        Break;
+      end;
+    else
+      // Other signs are kept for later use
+      if CharInSet(
+        Argument[At],
+        ['"', '#', '%', '&', '''', ',', '-', ';', '<', '=', '>', '@', '_', '`', '~']
+      ) then
+        raise EPit.CreateFmt(
+          'Unimplemented pathspec magic ''%s'' in ''%s''',
+          [Argument[At].ToString, Argument]
+        );
+      Break;
+    end;
+    Inc(At);
+  end;
+  Result := Copy(Argument, At, Length(Argument));
 end;
 
 constructor TPathSpec.Create(const Repo: TRepo; const Args: TArray<string>);
 begin
   inherited Create;
+  FRepo := Repo;
   FOnlyExcluded := True;
   for var Argument in Args do
   begin
+    // Stands for no path at all
+    if (Argument = ':') and not IsSet('GIT_LITERAL_PATHSPECS') then
+      Continue;
+    if Argument = '' then
+      raise EPit.Create(
+        'empty string is not a valid pathspec. please use . instead if you meant to match all paths'
+      );
     var Item := Default(TPathSpecItem);
     Item.Text := Argument;
-    var Source := Argument;
-    if Source.StartsWith(':!') or Source.StartsWith(':^') then
+    var IsLiteral: Boolean;
+    var FromTop: Boolean;
+    var Source := ReadMagic(Argument, Item, IsLiteral, FromTop);
+    if (Item.Attributes <> '') and not Assigned(MatchAttributes) then
+      raise EPit.CreateFmt('pathspec magic ''attr'' is not supported in ''%s''', [Argument]);
+    if FromTop then
     begin
-      Item.Excluded := True;
-      Source := Source.Substring(2);
-    end;
-    if Source.StartsWith(':/') then
-      Item.Path := Source.Substring(2)
-    else if Source.StartsWith(':(top)') then
-      Item.Path := Source.Substring(6)
+      // `..` and `.` count there too
+      if Source <> '' then
+        Item.Path := CleanPath(Source, Argument, Repo);
+    end
+    else if Source <> '' then
+      Item.Path := RepoPath(Repo, Source)
     else
-    begin
-      if Source = '' then
-        raise EPit.Create(
-          'empty string is not a valid pathspec. please use . instead if you meant to match all paths'
-        );
-      Item.Path := RepoPath(Repo, Source);
-    end;
-    Item.Wild := HasWildcards(Item.Path);
+      Item.Path := Repo.Prefix.TrimRight(['/']);
+    Item.Wild := not IsLiteral and HasWildcards(Item.Path);
     if not Item.Excluded then
       FOnlyExcluded := False;
     FItems := FItems + [Item];
@@ -150,20 +282,26 @@ begin
   Result := Length(FItems) = 0;
 end;
 
+function TPathSpec.Fits(const Item: TPathSpecItem; const Path: string): Boolean;
+begin
+  Result := Item.Matches(Path) and
+      ((Item.Attributes = '') or MatchAttributes(FRepo, Path, Item.Attributes));
+end;
+
 function TPathSpec.Matches(const Path: string): Boolean;
 begin
   if Length(FItems) = 0 then
     Exit(True);
   Result := FOnlyExcluded;
   for var I := 0 to High(FItems) do
-    if not FItems[I].Excluded and FItems[I].Matches(Path) then
+    if not FItems[I].Excluded and Fits(FItems[I], Path) then
     begin
       FItems[I].Used := True;
       Result := True;
     end;
   if Result then
     for var Item in FItems do
-      if Item.Excluded and Item.Matches(Path) then
+      if Item.Excluded and Fits(Item, Path) then
         Exit(False);
 end;
 
@@ -173,7 +311,7 @@ begin
     Exit(True);
   for var Item in FItems do
     if not Item.Excluded then
-      if (Item.Path = '') or Item.Wild or Item.Matches(Directory) or
+      if (Item.Path = '') or Item.Wild or Item.IgnoresCase or Item.Matches(Directory) or
           Item.Path.StartsWith(Directory + '/') then
         Exit(True);
   Result := False;
