@@ -217,18 +217,23 @@ begin
   Result := Result + NewLine;
 end;
 
+// The second byte tells the level. git has the one of the lowest there.
+function Compressed(const Data: TBytes): TBytes;
+begin
+  ZCompress(Data, Result);
+  Result[1] := $01;
+end;
+
 function BinaryPatchText(const Old, New: TBytes): string;
   function Side(const Source, Target: TBytes): string;
   begin
-    var Whole: TBytes;
-    ZCompress(Target, Whole);
+    var Whole := Compressed(Target);
     if (Length(Source) > 0) and (Length(Target) > 0) then
     begin
       var Delta := MakeDelta(Source, Target, Length(Whole));
       if Length(Delta) > 0 then
       begin
-        var Smaller: TBytes;
-        ZCompress(Delta, Smaller);
+        var Smaller := Compressed(Delta);
         if Length(Smaller) < Length(Whole) then
           Exit(PartText('delta', Length(Delta), Smaller));
       end;

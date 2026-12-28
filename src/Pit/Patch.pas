@@ -22,6 +22,8 @@ type
     Raw: Boolean;
     Context: Integer;
     FullIndex: Boolean;
+    // Of the lines of Stat
+    StatWidth: Integer;
     // Show nothing
     Quiet: Boolean;
     // Percent; 0 looks for no renames
@@ -61,6 +63,7 @@ class function TShowOptions.Default: TShowOptions;
 begin
   Result := System.Default(TShowOptions);
   Result.Context := 3;
+  Result.StatWidth := 80;
   Result.RenameScore := DefaultRenameScore;
 end;
 
@@ -253,9 +256,6 @@ type
     Unmerged: Boolean;
   end;
 
-const
-  StatWidth = 80;
-
 function Scale(Value, Width, Highest: Integer): Integer;
 begin
   if Value = 0 then
@@ -263,7 +263,7 @@ begin
   Result := 1 + Integer(Int64(Value) * (Width - 1) div Highest);
 end;
 
-procedure ShowStat(const Stats: TArray<TFileStat>);
+procedure ShowStat(const Stats: TArray<TFileStat>; StatWidth: Integer);
 begin
   var NameWidth := 0;
   var Highest := 0;
@@ -500,7 +500,7 @@ begin
         else
           EmitLine(Item.Added.ToString + #9 + Item.Deleted.ToString + #9 + Item.Name);
     if Options.Stat then
-      ShowStat(Stats);
+      ShowStat(Stats, Options.StatWidth);
     if Options.Stat or Options.ShortStat then
       ShowTotals(Stats);
   end;

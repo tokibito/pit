@@ -18,13 +18,19 @@ uses
   Pit.Basic,
   Pit.Branches,
   Pit.Command,
+  Pit.Describe,
   Pit.Files,
+  Pit.FormatPatch,
+  Pit.Mail,
+  Pit.MailMap,
   Pit.Maintenance,
   Pit.Merging,
+  Pit.Notes,
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
   Pit.Remotes,
+  Pit.ShortLog,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -36,6 +42,12 @@ begin
   RegisterMaintenance;
   RegisterPlumbing;
   RegisterApply;
+  RegisterMail;
+  RegisterFormatPatch;
+  RegisterMailMap;
+  RegisterShortLog;
+  RegisterDescribe;
+  RegisterNotes;
 end;
 
 function UsageText: string;

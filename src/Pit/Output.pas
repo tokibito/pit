@@ -13,6 +13,9 @@ procedure Emit(const Text: string);
 procedure EmitLine(const Text: string);
 procedure EmitBytes(const Bytes: TBytes);
 procedure FlushOutput;
+// Keeps what is written from now on for EndCapture, which returns it. They can be nested.
+procedure BeginCapture;
+function EndCapture: TBytes;
 // To the error output, after what was written to the standard output
 procedure Note(const Text: string);
 
@@ -56,10 +59,25 @@ const
 
 var
   Pending: TByteBuilder;
+  // What was pending when each capture started
+  Outer: TArray<TByteBuilder>;
+
+procedure BeginCapture;
+begin
+  Outer := Outer + [Pending];
+  Pending := TByteBuilder.Create;
+end;
+
+function EndCapture: TBytes;
+begin
+  Result := Pending.ToBytes;
+  Pending := Outer[High(Outer)];
+  SetLength(Outer, Length(Outer) - 1);
+end;
 
 procedure FlushOutput;
 begin
-  if (Pending = nil) or (Pending.Size = 0) then
+  if (Pending = nil) or (Pending.Size = 0) or (Length(Outer) > 0) then
     Exit;
   var Bytes := Pending.ToBytes;
   Pending.Clear;
