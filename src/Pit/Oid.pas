@@ -49,6 +49,8 @@ type
     // The table starts at the offset of the file
     constructor Create(const Data: TBytes; Offset, ACount: Integer);
     function At(Position: Integer): TOid;
+    // The first 32 bits
+    function HeadAt(Position: Integer): Cardinal;
     // The first position from Low to High (which is not looked at) that is not below Id
     function LowerBound(const Id: TOid; Low, High: Integer): Integer;
     // The position, or -1
@@ -182,9 +184,51 @@ begin
   );
 end;
 
+function TOidTable.HeadAt(Position: Integer): Cardinal;
+begin
+  Result := BlockOf(Position)[(Position and (1 shl BlockBits - 1)) * (OidSize shr 2)];
+end;
+
 function TOidTable.LowerBound(const Id: TOid; Low, High: Integer): Integer;
 begin
   var Head := Cardinal(Id.A shr 32);
+  if High - Low > 64 then
+  begin
+    // The names are spread evenly, so that the place can be guessed: all in the range have the
+    // same first byte (or the range is the whole table)
+    var Share := Int64(Head and $FFFFFF);
+    var Bits := 24;
+    if High - Low = FCount then
+    begin
+      Share := Int64(Head);
+      Bits := 32;
+    end;
+    var Guess := Low + Integer(Int64(High - Low) * Share shr Bits);
+    var Step := 8;
+    var Found := HeadAt(Guess);
+    if Found < Head then
+    begin
+      Low := Guess + 1;
+      while (Low + Step < High) and (HeadAt(Low + Step) < Head) do
+      begin
+        Inc(Low, Step + 1);
+        Step := 2 * Step;
+      end;
+      if (Low + Step < High) and (HeadAt(Low + Step) > Head) then
+        High := Low + Step;
+    end
+    else if Found > Head then
+    begin
+      High := Guess;
+      while (High - Step > Low) and (HeadAt(High - Step) > Head) do
+      begin
+        Dec(High, Step);
+        Step := 2 * Step;
+      end;
+      if (High - Step > Low) and (HeadAt(High - Step) < Head) then
+        Low := High - Step + 1;
+    end;
+  end;
   while Low < High do
   begin
     var Middle := (Low + High) shr 1;
@@ -452,13 +496,12 @@ end;
 
 function TOid.ToHex: string;
 begin
-  // Faster than one loop over the digits that shifts by a variable amount
-  Result := IntToHex(Int64(A shr 32), 8) + IntToHex(Int64(A and $FFFFFFFF), 8) +
-      IntToHex(Int64(B shr 32), 8) + IntToHex(Int64(B and $FFFFFFFF), 8) +
-      IntToHex(Int64(C shr 32), 8);
+  // Faster than a loop over the digits
+  Result := IntToHex(Int64.Truncate(A), 16) + IntToHex(Int64.Truncate(B), 16);
   if OidSize = 32 then
-    Result := Result + IntToHex(Int64(C and $FFFFFFFF), 8) + IntToHex(Int64(D shr 32), 8) +
-        IntToHex(Int64(D and $FFFFFFFF), 8);
+    Result := Result + IntToHex(Int64.Truncate(C), 16) + IntToHex(Int64.Truncate(D), 16)
+  else
+    Result := Result + IntToHex(Int64(C shr 32), 8);
   Result := LowerCase(Result);
 end;
 

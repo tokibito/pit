@@ -33,6 +33,7 @@ uses
   Pit.Revisions,
   Pit.Sparse,
   Pit.Status,
+  Pit.TreeScan,
   Pit.WorkTree,
   Puy.Console,
   System.Classes,
@@ -233,7 +234,10 @@ end;
 
 function RunRm(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'cached f|force r q|quiet n|dry-run ignore-unmatch sparse');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'cached f|force r q|quiet n|dry-run ignore-unmatch sparse'
+  );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   if Length(Args.All) = 0 then
@@ -1377,11 +1381,62 @@ begin
   end;
 end;
 
+// Whether the path is the same in both trees
+function SameEntry(
+  const Objects: TObjectStore;
+  const OldTree, NewTree: TOid;
+  const Path: string
+): Boolean;
+begin
+  Result := False;
+  var OldTop := OldTree;
+  var NewTop := NewTree;
+  var Rest := Path;
+  while True do
+  begin
+    var Slash := Rest.IndexOf('/');
+    var Name := Rest;
+    if Slash >= 0 then
+      Name := Rest.Substring(0, Slash);
+    var Old: TTreeEntry;
+    var New: TTreeEntry;
+    var HasOld := Objects.FindInTree(OldTop, Name, Old);
+    var HasNew := Objects.FindInTree(NewTop, Name, New);
+    if not HasOld and not HasNew or (Old.Id = New.Id) and (Old.Mode = New.Mode) then
+      Exit(True);
+    if Slash < 0 then
+      Exit(False);
+    Rest := Rest.Substring(Slash + 1);
+    // A file has nothing below it
+    if not Old.IsTree or not New.IsTree then
+    begin
+      var Found: TTreeEntry;
+      Exit(
+        not (Old.IsTree and Objects.FindInTree(Old.Id, Rest, Found)) and
+            not (New.IsTree and Objects.FindInTree(New.Id, Rest, Found))
+      );
+    end;
+    OldTop := Old.Id;
+    NewTop := New.Id;
+  end;
+end;
+
 // Whether the files that match are the same in both trees
 function SameIn(const Repo: TRepo; const OldTree, NewTree: TOid; const Spec: TPathSpec): Boolean;
 begin
   if OldTree = NewTree then
     Exit(True);
+  // Plain paths are looked up in both trees
+  var IsPlain := not OldTree.IsZero;
+  for var Item in Spec.Items do
+    IsPlain := IsPlain and not Item.Wild and not Item.Excluded and (Item.Path <> '');
+  if IsPlain then
+  begin
+    for var Item in Spec.Items do
+      if not SameEntry(Repo.Objects, OldTree, NewTree, Item.Path) then
+        Exit(False);
+    Exit(True);
+  end;
   // Only the directories that lead to the paths are read
   var Filter: TPathFilter :=
       function(const Path: string; IsDirectory: Boolean): Boolean
@@ -1623,6 +1678,8 @@ begin
   var Seen := THashSet<TOid>.Create;
   try
     var AddTree: TProc<TOid, string, Boolean> := nil;
+    var HasSpec := not Spec.IsEmpty;
+    var Scan := TTreeScan.Create;
     AddTree :=
         procedure(Id: TOid; Path: string; IsShown: Boolean)
         begin
@@ -1630,18 +1687,29 @@ begin
             Exit;
           if IsShown then
             Lines.Add(Id.ToHex + ' ' + Path);
-          for var Entry in Repo.Objects.ReadTree(Id) do
+          var Prefix := Path;
+          if Path <> '' then
+            Prefix := Path + '/';
+          // Most entries were seen before: only the names of the others are read
+          var Data := Repo.Objects.ReadKind(Id, TObjectKind.Tree);
+          var Cursor := TTreeCursor.Create(Data);
+          for var Start in Scan.NewEntries(Path, Data) do
           begin
-            var Below := JoinPath(Path, Entry.Name);
-            if Entry.IsTree then
+            Cursor.MoveTo(Start);
+            if Cursor.IsSubmodule then
+              Continue;
+            var Entry := Cursor.Id;
+            if Seen.Contains(Entry) then
+              Continue;
+            var Below := Prefix + Cursor.Name;
+            if Cursor.IsTree then
             begin
-              if not IsShown or Spec.IsEmpty or Spec.CanMatchBelow(Below) then
-                AddTree(Entry.Id, Below, IsShown);
+              if not IsShown or not HasSpec or Spec.CanMatchBelow(Below) then
+                AddTree(Entry, Below, IsShown);
             end
-            else if (Entry.Mode <> ModeSubmodule) and
-                (not IsShown or Spec.IsEmpty or Spec.Matches(Below)) and Seen.Add(Entry.Id) and
+            else if (not IsShown or not HasSpec or Spec.Matches(Below)) and Seen.Add(Entry) and
                 IsShown then
-              Lines.Add(Entry.Id.ToHex + ' ' + Below);
+              Lines.Add(Entry.ToHex + ' ' + Below);
           end;
         end;
     for var Name in Names do

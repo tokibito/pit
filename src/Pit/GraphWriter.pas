@@ -425,7 +425,7 @@ begin
       Kept := FBase.Layers;
     while (Length(Kept) > 0) and
         ((Kept[High(Kept)].Count <= FOptions.SizeMultiple * Total) or
-            (FOptions.MaxCommits > 0) and (Total > FOptions.MaxCommits)) do
+        (FOptions.MaxCommits > 0) and (Total > FOptions.MaxCommits)) do
     begin
       var Top := Kept[High(Kept)];
       Kept := Copy(Kept, 0, High(Kept));
@@ -626,7 +626,8 @@ begin
 end;
 
 const
-  GraphUsage = 'usage: pit commit-graph verify [--object-dir <dir>] [--shallow] [--[no-]progress]'#10 +
+  GraphUsage =
+      'usage: pit commit-graph verify [--object-dir <dir>] [--shallow] [--[no-]progress]'#10 +
       '   or: pit commit-graph write [--object-dir <dir>] [--append]'#10 +
       '                              [--split[=<strategy>]] [--reachable | --stdin-packs | --stdin-commits]'#10 +
       '                              [--changed-paths] [--[no-]max-new-filters <n>] [--[no-]progress]'#10 +

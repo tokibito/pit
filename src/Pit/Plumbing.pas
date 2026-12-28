@@ -410,7 +410,7 @@ begin
   var ShowsStage := Args.Has('stage') or Args.Has('unmerged');
   var ShowsAll := Args.Has('cached') or ShowsStage or
       not (Args.Has('others') or Args.Has('deleted') or Args.Has('modified') or
-          Args.Has('resolve-undo'));
+      Args.Has('resolve-undo'));
   var Changed := TDictionary<string, string>.Create;
   var Tree: TWorkTree := nil;
   try

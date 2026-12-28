@@ -269,7 +269,9 @@ begin
   Assert(Succeeds(Box.Pit('r', ['log', '-p'])) = Succeeds(Box.Git('r', ['log', '-p'])));
   // A damaged one is not used
   Box.WriteFile('r/.git/objects/pack/multi-pack-index', 'nonsense');
-  Assert(Succeeds(Box.Pit('r', ['log', '--oneline'])) = Succeeds(Box.Git('r', ['log', '--oneline'])));
+  Assert(
+    Succeeds(Box.Pit('r', ['log', '--oneline'])) = Succeeds(Box.Git('r', ['log', '--oneline']))
+  );
   Assert(Box.Pit('r', ['multi-pack-index', 'verify']).Code <> 0);
 end;
 

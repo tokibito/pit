@@ -59,6 +59,12 @@ type
     function TreeAt(Position: Integer): TOid;
     function TimeAt(Position: Integer): Int64;
     function ParentsAt(Position: Integer): TArray<Integer>;
+    // All of these at once, which is faster
+    procedure LoadAt(
+      Position: Integer;
+      out Id, Tree: TOid;
+      out Time, Generation: Int64
+    );
     // More than the number of every parent
     function GenerationAt(Position: Integer): Int64;
     // The one that every file has, even when there are dates to use instead
@@ -119,7 +125,9 @@ begin
   if (Length(Data) < 8 + 12 + 1024 + OidSize) or (BE32(Data, 0) <> GraphSignature) then
     raise EPit.CreateError('commit-graph file is too small or has another signature');
   if Data[4] <> 1 then
-    raise EPit.CreateError('commit-graph version ' + Data[4].ToString + ' does not match version 1');
+    raise EPit.CreateError(
+      'commit-graph version ' + Data[4].ToString + ' does not match version 1'
+    );
   var HashVersion := 1;
   if OidSize = 32 then
     HashVersion := 2;
@@ -270,6 +278,9 @@ end;
 
 function TCommitGraph.LayerOf(var Position: Integer): TGraphLayer;
 begin
+  // Mostly there is only one
+  if (Length(FLayers) = 1) and (Position < FCount) then
+    Exit(FLayers[0]);
   for var I := High(FLayers) downto 0 do
     if Position >= FLayers[I].Below then
     begin
@@ -327,9 +338,11 @@ end;
 function TCommitGraph.ParentsAt(Position: Integer): TArray<Integer>;
 begin
   var Layer := LayerOf(Position);
-  var Column := OidSize div 4;
-  var First := Layer.Cell(Position, Column);
-  var Second := Layer.Cell(Position, Column + 1);
+  var At: Integer;
+  var Row := Layer.RowOf(Position, At);
+  Inc(At, OidSize shr 2);
+  var First := Row[At];
+  var Second := Row[At + 1];
   if First = NoParent then
     Exit([]);
   if Second = NoParent then
@@ -338,7 +351,7 @@ begin
     Exit([Integer(First), Integer(Second)]);
   // Three or more: the others are in a list of their own
   Result := [Integer(First)];
-  var At := Integer(Second and $7FFFFFFF);
+  At := Integer(Second and $7FFFFFFF);
   repeat
     if At >= Layer.FEdgeSize then
       raise EPit.Create('commit-graph extra-edges pointer out of bounds');
@@ -354,12 +367,15 @@ function TCommitGraph.GenerationAt(Position: Integer): Int64;
 begin
   if not FHasDates then
     Exit(LevelAt(Position));
-  Result := TimeAt(Position);
   var Layer := LayerOf(Position);
+  var At: Integer;
+  var Row := Layer.RowOf(Position, At);
+  Inc(At, OidSize shr 2 + 2);
+  Result := Int64(Row[At] and 3) shl 32 or Int64(Row[At + 1]);
   var Offset := BE32(Layer.Data, Layer.FGenerations + 4 * Position);
   if Offset >= $80000000 then
   begin
-    var At := Integer(Offset and $7FFFFFFF) * 8;
+    At := Integer(Offset and $7FFFFFFF) * 8;
     if At + 8 > Layer.FFarSize then
       raise EPit.Create('commit-graph overflow generation data is too small');
     Offset := Int64(BE64(Layer.Data, Layer.FFarGenerations + At));
@@ -379,6 +395,26 @@ begin
   if (Stop < Start) or (Stop > Layer.FFiltersSize) then
     Exit([]);
   Result := Copy(Layer.Data, Layer.FFilters + Integer(Start), Integer(Stop - Start));
+end;
+
+procedure TCommitGraph.LoadAt(
+  Position: Integer;
+  out Id, Tree: TOid;
+  out Time, Generation: Int64
+);
+begin
+  var Whole := Position;
+  var Layer := LayerOf(Position);
+  Id := Layer.FNames.At(Position);
+  var At: Integer;
+  var Row := Layer.RowOf(Position, At);
+  Tree := TOid.FromWords(Row, At);
+  Inc(At, OidSize shr 2 + 2);
+  Time := Int64(Row[At] and 3) shl 32 or Int64(Row[At + 1]);
+  if FHasDates then
+    Generation := GenerationAt(Whole)
+  else
+    Generation := Int64(Row[At] shr 2);
 end;
 
 { Loading }

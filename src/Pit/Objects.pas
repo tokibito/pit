@@ -28,6 +28,24 @@ type
     function IsTree: Boolean;
   end;
 
+  // Goes over the entries of a tree without making records of all of them
+  TTreeCursor = record
+  private
+    FData: TBytes;
+    FStart, FNameEnd, FNext: Integer;
+  public
+    class function Create(const Data: TBytes): TTreeCursor; static;
+    // Goes to the entry that starts there
+    procedure MoveTo(Start: Integer);
+    // Moves to the next entry. Returns False after the last one
+    function Next: Boolean;
+    function IsTree: Boolean;
+    function IsSubmodule: Boolean;
+    function Mode: Integer;
+    function Name: string;
+    function Id: TOid;
+  end;
+
   TObjectStore = class;
 
   // The texts of a commit that comes from the commit graph are read when they are asked for
@@ -42,6 +60,8 @@ type
     function GetParents: TArray<TOid>;
     procedure SetParents(const Value: TArray<TOid>);
     procedure Parse(const Data: TBytes);
+    // From the first line after the parents on
+    procedure ParseTexts(const Data: TBytes; Start: Integer);
     function GetAuthor: string;
     function GetCommitter: string;
     function GetExtra: string;
@@ -76,6 +96,12 @@ type
     Message: string;
   end;
 
+  // An entry that was looked up, or that is not there when its mode is 0
+  TTreeLookup = record
+    Tree: TOid;
+    Entry: TTreeEntry;
+  end;
+
   TObjectStore = class(TBaseSource)
   private
     FDirectory: string;
@@ -93,6 +119,8 @@ type
     // By the position in the graph
     FGraphCommits: TArray<TCommit>;
     FGraphTest: TFunc<Boolean>;
+    // The last entries that were looked up in trees, by the tree
+    FLookups: TArray<TTreeLookup>;
     FTrees: TDictionary<TOid, TArray<TTreeEntry>>;
     FLoose: TDictionary<Integer, TArray<TOid>>;
     function LoosePath(const Id: TOid): string;
@@ -123,6 +151,8 @@ type
     function ReadLoose(const Id: TOid): TRawObject;
     function ReadBlob(const Id: TOid): TBytes;
     function ReadTree(const Id: TOid): TArray<TTreeEntry>;
+    // One entry of a tree, or one below it for a path with `/`. Faster than ReadTree
+    function FindInTree(const Tree: TOid; const Path: string; out Entry: TTreeEntry): Boolean;
     // Always the same object for a name
     function ReadCommit(const Id: TOid): TCommit;
     function ReadParents(const Commit: TCommit): TArray<TCommit>;
@@ -178,6 +208,7 @@ implementation
 uses
   Pit.Files,
   Pit.Zlib,
+  Puy.Bytes,
   System.Classes,
   System.Math,
   System.ZLib;
@@ -193,7 +224,15 @@ end;
 
 function TCommit.Subject: string;
 begin
-  // The lines up to the first empty one, joined
+  // The lines up to the first empty one, joined. Mostly there is only one
+  var Text := GetMessage;
+  var Stop := Text.IndexOf(NewLine);
+  if (Stop > 0) and ((Stop = Length(Text) - 1) or (Text[Stop + 2] = NewLine)) then
+  begin
+    Result := Text.Substring(0, Stop).TrimRight;
+    if Result.Trim <> '' then
+      Exit;
+  end;
   Result := '';
   for var Line in Message.Split([NewLine]) do
   begin
@@ -225,14 +264,79 @@ begin
   Result := Hash.Id;
 end;
 
+{ TTreeCursor }
+
+class function TTreeCursor.Create(const Data: TBytes): TTreeCursor;
+begin
+  Result := Default(TTreeCursor);
+  Result.FData := Data;
+end;
+
+procedure TTreeCursor.MoveTo(Start: Integer);
+begin
+  FNext := Start;
+  Next;
+end;
+
+function TTreeCursor.Next: Boolean;
+begin
+  FStart := FNext;
+  if FStart >= Length(FData) then
+    Exit(False);
+  FNameEnd := IndexOfByte(FData, 0, FStart);
+  FNext := FNameEnd + 1 + OidSize;
+  if (FNameEnd < 0) or (FNext > Length(FData)) then
+    raise EPit.Create('too-short tree object');
+  Result := True;
+end;
+
+// The mode is 40000 for a tree, 160000 for a submodule, and starts with 10 or 12 for the others
+function TTreeCursor.IsTree: Boolean;
+begin
+  Result := (FData[FStart] = 52) or (FData[FStart] = 48);
+end;
+
+function TTreeCursor.IsSubmodule: Boolean;
+begin
+  Result := (FData[FStart] = 49) and (FData[FStart + 1] = 54);
+end;
+
+function TTreeCursor.Mode: Integer;
+begin
+  Result := 0;
+  var At := FStart;
+  while FData[At] <> 32 do
+  begin
+    if (FData[At] < 48) or (FData[At] > 55) then
+      raise EPit.Create('malformed mode in tree entry');
+    Result := Result * 8 + FData[At] - 48;
+    Inc(At);
+  end;
+end;
+
+function TTreeCursor.Name: string;
+begin
+  // The mode has five digits or six
+  var At := FStart + 5;
+  while FData[At] <> 32 do
+    Inc(At);
+  Result := TextOf(FData, At + 1, FNameEnd - At - 1);
+end;
+
+function TTreeCursor.Id: TOid;
+begin
+  Result := TOid.FromBytes(FData, FNameEnd + 1);
+end;
+
 function ParseTree(const Data: TBytes): TArray<TTreeEntry>;
 begin
-  var Entries := TVec<TTreeEntry>.Create;
+  // No entry is shorter than its name of one byte and the shortest mode
+  SetLength(Result, Length(Data) div (OidSize + 4) + 1);
+  var Count := 0;
   var At := 0;
   var Size := Length(Data);
   while At < Size do
   begin
-    var Entry := Default(TTreeEntry);
     var Mode := 0;
     while Data[At] <> 32 do
     begin
@@ -243,17 +347,18 @@ begin
     end;
     Inc(At);
     var Start := At;
-    while Data[At] <> 0 do
-      Inc(At);
-    if At + OidSize >= Size then
+    At := IndexOfByte(Data, 0, At);
+    if (At < 0) or (At + OidSize >= Size) then
       raise EPit.Create('too-short tree object');
-    Entry.Mode := Mode;
-    Entry.Name := TextOf(Data, Start, At - Start);
-    Entry.Id := TOid.FromBytes(Data, At + 1);
-    Entries.Add(Entry);
+    if Count = Length(Result) then
+      SetLength(Result, 2 * Count);
+    Result[Count].Mode := Mode;
+    Result[Count].Name := TextOf(Data, Start, At - Start);
+    Result[Count].Id := TOid.FromBytes(Data, At + 1);
+    Inc(Count);
     Inc(At, 1 + OidSize);
   end;
-  Result := Entries.ToArray;
+  SetLength(Result, Count);
 end;
 
 function BuildTree(const Entries: TArray<TTreeEntry>): TBytes;
@@ -360,10 +465,12 @@ begin
   // Asks the store while it is known
   GetParents;
   var Store := FStore;
-  if Store = nil then
-    Exit;
   FStore := nil;
-  Parse(Store.ReadKind(Id, TObjectKind.Commit));
+  // What the graph has is not looked at again
+  ParseTexts(
+    Store.ReadKind(Id, TObjectKind.Commit),
+    6 + HexSize + Length(FParents) * (8 + HexSize)
+  );
 end;
 
 function TCommit.GetParents: TArray<TOid>;
@@ -423,8 +530,14 @@ begin
     FParents := FParents + [TOid.FromHexBytes(Data, At + 7)];
     Inc(At, 8 + HexSize);
   end;
-  var Text := TextOf(Data, At, Length(Data) - At);
-  At := 0;
+  ParseTexts(Data, At);
+  Time := TimeOf(FCommitter);
+end;
+
+procedure TCommit.ParseTexts(const Data: TBytes; Start: Integer);
+begin
+  var Text := TextOf(Data, Start, Length(Data) - Start);
+  var At := 0;
   while At < Length(Text) do
   begin
     var Stop := Text.IndexOf(NewLine, At);
@@ -444,7 +557,6 @@ begin
     else
       FExtra := FExtra + Line + NewLine;
   end;
-  Time := TimeOf(FCommitter);
 end;
 
 function BuildCommit(
@@ -788,6 +900,89 @@ begin
   FTrees.Add(Id, Result);
 end;
 
+// Looks for a name without making an array of all entries
+function FindEntry(const Data: TBytes; const Name: string): TTreeEntry;
+begin
+  Result := Default(TTreeEntry);
+  Result.Name := Name;
+  // The name with the space before it and the zero after it. An object name could have the same
+  // bytes, so that the mode in front has to be there too.
+  var Wanted := BytesOf(' ' + Name + #0);
+  var At := BytesIndexOf(Data, Wanted, 0);
+  while At >= 0 do
+  begin
+    if At >= 5 then
+    begin
+      var First := At - 5;
+      if (Data[First] <> 52) and (At >= 6) then
+        Dec(First);
+      var Mode := 0;
+      for var I := First to At - 1 do
+        if (Data[I] < 48) or (Data[I] > 55) then
+        begin
+          Mode := 0;
+          Break;
+        end
+        else
+          Mode := Mode * 8 + Data[I] - 48;
+      case Mode of
+        ModeTree, ModeFile, ModeExecutable, ModeLink, ModeSubmodule:
+        begin
+          Result.Mode := Mode;
+          Result.Id := TOid.FromBytes(Data, At + Length(Wanted));
+          Exit;
+        end;
+      end;
+    end;
+    At := BytesIndexOf(Data, Wanted, At + 1);
+  end;
+end;
+
+function TObjectStore.FindInTree(
+  const Tree: TOid;
+  const Path: string;
+  out Entry: TTreeEntry
+): Boolean;
+const
+  LookupCount = 1024;
+begin
+  Result := False;
+  Entry := Default(TTreeEntry);
+  if FLookups = nil then
+    SetLength(FLookups, LookupCount);
+  var Current := Tree;
+  var Start := 0;
+  while True do
+  begin
+    var Slash := Path.IndexOf('/', Start);
+    var Stop := Slash;
+    if Slash < 0 then
+      Stop := Length(Path);
+    var Name := Path.Substring(Start, Stop - Start);
+    // The tree of a commit is looked at again for the next one
+    var Slot := Integer(Current.A and (LookupCount - 1));
+    if (FLookups[Slot].Tree = Current) and (FLookups[Slot].Entry.Name = Name) then
+      Entry := FLookups[Slot].Entry
+    else
+    begin
+      Entry := FindEntry(ReadKind(Current, TObjectKind.Tree), Name);
+      FLookups[Slot].Tree := Current;
+      FLookups[Slot].Entry := Entry;
+    end;
+    if Entry.Mode = 0 then
+      Exit(False);
+    if Slash < 0 then
+      Exit(True);
+    if Entry.Mode <> ModeTree then
+    begin
+      Entry := Default(TTreeEntry);
+      Exit(False);
+    end;
+    Current := Entry.Id;
+    Start := Slash + 1;
+  end;
+end;
+
 function TObjectStore.GetGraph: TCommitGraph;
 begin
   if not FGraphLoaded then
@@ -810,10 +1005,7 @@ begin
   Result.FStore := Self;
   Result.Position := Position;
   Result.Number := FCommitCount;
-  Result.Id := FGraph.IdAt(Position);
-  Result.Tree := FGraph.TreeAt(Position);
-  Result.Time := FGraph.TimeAt(Position);
-  Result.Generation := FGraph.GenerationAt(Position);
+  FGraph.LoadAt(Position, Result.Id, Result.Tree, Result.Time, Result.Generation);
   Inc(FCommitCount);
   FGraphCommits[Position] := Result;
 end;
@@ -979,6 +1171,8 @@ begin
   for var Pack in GetPacks do
   begin
     var Position := Pack.LowerBound(Id);
+    if (Digits >= 7) and not Pack.HasAlike(Position, Id) then
+      Continue;
     if Position > 0 then
       Digits := Max(Digits, CommonDigits(Id, Pack.IdAt(Position - 1)) + 1);
     if (Position < Pack.Count) and (Pack.IdAt(Position) = Id) then

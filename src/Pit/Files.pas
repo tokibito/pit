@@ -100,14 +100,22 @@ begin
     Result := Directory + '/' + Name;
 end;
 
+// Several times faster than LastIndexOf for names of this length
+function LastSlash(const Path: string): Integer;
+begin
+  Result := Length(Path);
+  while (Result > 0) and (Path[Result] <> '/') do
+    Dec(Result);
+end;
+
 function ParentOf(const Path: string): string;
 begin
-  Result := Copy(Path, 1, Path.LastIndexOf('/'));
+  Result := Copy(Path, 1, LastSlash(Path) - 1);
 end;
 
 function NameOf(const Path: string): string;
 begin
-  Result := Path.Substring(Path.LastIndexOf('/') + 1);
+  Result := Path.Substring(LastSlash(Path));
 end;
 
 function StateOf(const Path: string): TFileState;

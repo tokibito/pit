@@ -100,6 +100,9 @@ type
     function Find(const Id: TOid): Integer;
     // The first position whose name is not below Id
     function LowerBound(const Id: TOid): Integer;
+    // Whether a name next to the position, which is where Id is or would be, has the same first
+    // seven digits
+    function HasAlike(Position: Integer; const Id: TOid): Boolean;
     // An array that has at least Count bytes of the pack from the offset on, or all up to the end
     // of the pack, and where they start in it
     function Range(const Offset: Int64; Count: Integer; out Start: Integer): TBytes;
@@ -526,6 +529,16 @@ begin
   if First > 0 then
     Low := Integer(BE32(FIndex, 8 + (First - 1) * 4));
   Result := FNames.LowerBound(Id, Low, Integer(BE32(FIndex, 8 + First * 4)));
+end;
+
+function TPack.HasAlike(Position: Integer; const Id: TOid): Boolean;
+begin
+  var Head := Cardinal(Id.A shr 36);
+  if (Position > 0) and (FNames.HeadAt(Position - 1) shr 4 = Head) then
+    Exit(True);
+  if (Position < FCount) and (FNames.At(Position) = Id) then
+    Inc(Position);
+  Result := (Position < FCount) and (FNames.HeadAt(Position) shr 4 = Head);
 end;
 
 function TPack.Find(const Id: TOid): Integer;

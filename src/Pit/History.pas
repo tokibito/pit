@@ -135,7 +135,7 @@ begin
       Break;
     if (Child + 1 < FCount) and
         ((FKeys[Child + 1] > FKeys[Child]) or
-            (FKeys[Child + 1] = FKeys[Child]) and (FOrders[Child + 1] < FOrders[Child])) then
+        (FKeys[Child + 1] = FKeys[Child]) and (FOrders[Child + 1] < FOrders[Child])) then
       Inc(Child);
     if (Key > FKeys[Child]) or (Key = FKeys[Child]) and (Order < FOrders[Child]) then
       Break;

@@ -426,46 +426,52 @@ end;
 procedure TChecker.CheckTree(const Id: TOid; const Data: TBytes);
 begin
   var Links := TVec<TOid>.Create;
-  var Seen := THashSet<string>.Create;
   var Name := 'tree ' + Id.ToHex;
-  try
-    var Last := '';
-    var At := 0;
-    for var Entry in ParseTree(Data) do
-    begin
-      if Data[At] = 48 then
-        Report('warning', Name, 'zeroPaddedFilemode: contains zero-padded file modes');
-      At := IndexOfByte(Data, 0, At) + 1 + OidSize;
-      case Entry.Mode of
-        ModeFile, ModeExecutable, ModeLink, ModeTree, ModeSubmodule, $81B4: ;
-      else
-        Report('warning', Name, 'badFilemode: contains bad file modes');
-      end;
-      if Entry.Name = '' then
-        Report('warning', Name, 'emptyName: contains empty pathname')
-      else if Entry.Name.Contains('/') then
-        Report('warning', Name, 'fullPathname: contains full pathnames')
-      else if Entry.Name = '.' then
-        Report('warning', Name, 'hasDot: contains ''.''')
-      else if Entry.Name = '..' then
-        Report('warning', Name, 'hasDotdot: contains ''..''')
-      else if Entry.Name.ToLower = '.git' then
-        Report('warning', Name, 'hasDotgit: contains ''.git''');
-      if Entry.Id.IsZero then
-        Report('warning', Name, 'nullSha1: contains entries pointing to null sha1');
-      if not Seen.Add(Entry.Name) then
-        Report('error', Name, 'duplicateEntries: contains duplicate file entries');
-      var Key := Entry.Name;
-      if Entry.IsTree then
-        Key := Key + '/';
-      if Key < Last then
-        Report('error', Name, 'treeNotSorted: not properly sorted');
-      Last := Key;
-      if Entry.Mode <> ModeSubmodule then
-        Links.Add(Entry.Id);
+  var Last := '';
+  var At := 0;
+  var Entries := ParseTree(Data);
+  for var Number := 0 to High(Entries) do
+  begin
+    var Entry := Entries[Number];
+    if Data[At] = 48 then
+      Report('warning', Name, 'zeroPaddedFilemode: contains zero-padded file modes');
+    At := IndexOfByte(Data, 0, At) + 1 + OidSize;
+    case Entry.Mode of
+      ModeFile, ModeExecutable, ModeLink, ModeTree, ModeSubmodule, $81B4: ;
+    else
+      Report('warning', Name, 'badFilemode: contains bad file modes');
     end;
-  finally
-    Seen.Free;
+    if Entry.Name = '' then
+      Report('warning', Name, 'emptyName: contains empty pathname')
+    else if Entry.Name.Contains('/') then
+      Report('warning', Name, 'fullPathname: contains full pathnames')
+    else if Entry.Name = '.' then
+      Report('warning', Name, 'hasDot: contains ''.''')
+    else if Entry.Name = '..' then
+      Report('warning', Name, 'hasDotdot: contains ''..''')
+    else if (Entry.Name[1] = '.') and (Entry.Name.ToLower = '.git') then
+      Report('warning', Name, 'hasDotgit: contains ''.git''');
+    if Entry.Id.IsZero then
+      Report('warning', Name, 'nullSha1: contains entries pointing to null sha1');
+    // What is between a file and a directory of the same name starts with it too
+    var Other := Number - 1;
+    while (Other >= 0) and Entries[Other].Name.StartsWith(Entry.Name) do
+    begin
+      if Length(Entries[Other].Name) = Length(Entry.Name) then
+      begin
+        Report('error', Name, 'duplicateEntries: contains duplicate file entries');
+        Break;
+      end;
+      Dec(Other);
+    end;
+    var Key := Entry.Name;
+    if Entry.IsTree then
+      Key := Key + '/';
+    if Key < Last then
+      Report('error', Name, 'treeNotSorted: not properly sorted');
+    Last := Key;
+    if Entry.Mode <> ModeSubmodule then
+      Links.Add(Entry.Id);
   end;
   FLinks.Add(Id, Links.ToArray);
 end;

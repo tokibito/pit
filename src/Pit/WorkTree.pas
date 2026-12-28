@@ -196,7 +196,10 @@ begin
     Exit(TWorkState.TypeChanged);
   if (NewId <> Entry.Id) or (NewMode <> Entry.Mode) or Entry.IntentToAdd then
     Exit(TWorkState.Modified);
-  if not Entry.HasState(State) then
+  // Written once more, an index that is newer than the file saves the comparison
+  if not Entry.HasState(State) or
+      Index.IsRacy(Entry) and (State.Modified div 1000000000 < TInstant.Now.ToUnixSeconds) and
+      (State.Changed div 1000000000 < TInstant.Now.ToUnixSeconds) then
   begin
     Entry.SetState(State);
     Refreshed := True;

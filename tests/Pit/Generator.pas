@@ -337,7 +337,9 @@ begin
     4: FPair.Do_('pack-refs --all');
   else
     // Each one continues with what the other one has packed
-    FPair.Sandbox.Pit('g', ['gc', '-q']);
+    // `git repack -a -d` leaves commits that it has dropped in the commit graph, and `git fsck`
+    // complains about them then
+    FPair.Sandbox.Pit('g', ['-c', 'gc.writeCommitGraph=false', 'gc', '-q']);
     FPair.Sandbox.Git('p', ['gc', '-q']);
   end;
   FPair.Fsck;

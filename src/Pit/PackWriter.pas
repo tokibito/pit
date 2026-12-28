@@ -101,6 +101,7 @@ uses
   Pit.Delta,
   Pit.Files,
   Pit.History,
+  Pit.TreeScan,
   Pit.Zlib,
   Puy.Bytes,
   Puy.Isolates,
@@ -324,13 +325,11 @@ begin
   var Head: TArray<Integer> := [$52494458, 1, 1];
   if OidSize = 32 then
     Head[2] := 2;
-  Result := WithChecksum(
-    [
-      ArrayToBytes(Head, TByteOrder.BigEndian),
-      ArrayToBytes(Order, TByteOrder.BigEndian),
-      PackHash
-    ]
-  );
+  Result := WithChecksum([
+    ArrayToBytes(Head, TByteOrder.BigEndian),
+    ArrayToBytes(Order, TByteOrder.BigEndian),
+    PackHash
+  ]);
 end;
 
 // The items are in the order of the pack
@@ -1484,6 +1483,7 @@ type
   private
     FObjects: TObjectStore;
     FSeen: THashSet<TOid>;
+    FScan: TTreeScan;
     FTrees, FBlobs, FPending: TVec<TPackItem>;
   public
     constructor Create(const AObjects: TObjectStore);
@@ -1497,6 +1497,7 @@ begin
   inherited Create;
   FObjects := AObjects;
   FSeen := THashSet<TOid>.Create;
+  FScan := TTreeScan.Create;
   FTrees := TVec<TPackItem>.Create;
   FBlobs := TVec<TPackItem>.Create;
   FPending := TVec<TPackItem>.Create;
@@ -1528,30 +1529,19 @@ begin
     if not IsHidden then
       FTrees.Add(Current);
     var Data := FObjects.ReadKind(Current.Id, TObjectKind.Tree);
-    var Size := Length(Data);
-    var At := 0;
-    while At < Size do
+    var Cursor := TTreeCursor.Create(Data);
+    for var Start in FScan.NewEntries(Current.Name, Data) do
     begin
-      // The mode is 40000, 160000 or the one of a file
-      var NameEnd := IndexOfByte(Data, 0, At);
-      if (NameEnd < 0) or (NameEnd + OidSize >= Size) then
-        raise EPit.Create('too-short tree object');
-      var Start := At;
-      At := NameEnd + 1 + OidSize;
-      if (Data[Start] = 49) and (Data[Start + 1] = 54) then
+      Cursor.MoveTo(Start);
+      if Cursor.IsSubmodule then
         Continue;
-      var Id := TOid.FromBytes(Data, NameEnd + 1);
+      var Id := Cursor.Id;
       if not FSeen.Add(Id) then
         Continue;
-      var IsTree := Data[Start] = 52;
-      if not IsTree and IsHidden then
-        Continue;
-      Start := IndexOfByte(Data, 32, Start) + 1;
-      var Name := TextOf(Data, Start, NameEnd - Start);
-      if IsTree then
-        Add(FPending, Id, JoinPath(Current.Name, Name))
-      else
-        Add(FBlobs, Id, JoinPath(Current.Name, Name));
+      if Cursor.IsTree then
+        Add(FPending, Id, JoinPath(Current.Name, Cursor.Name))
+      else if not IsHidden then
+        Add(FBlobs, Id, JoinPath(Current.Name, Cursor.Name));
     end;
   end;
 end;

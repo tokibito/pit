@@ -195,6 +195,13 @@ begin
   while (I < Length(Old)) or (J < Length(New)) do
   begin
     var Order := 0;
+    if (I < Length(Old)) and (J < Length(New)) and (Old[I].Id = New[J].Id) and
+        (Old[I].Mode = New[J].Mode) and (Old[I].Name = New[J].Name) then
+    begin
+      Inc(I);
+      Inc(J);
+      Continue;
+    end;
     if I = Length(Old) then
       Order := 1
     else if J = Length(New) then
@@ -211,12 +218,6 @@ begin
         Order := -1
       else if X > Y then
         Order := 1;
-    end;
-    if (Order = 0) and (Old[I].Id = New[J].Id) and (Old[I].Mode = New[J].Mode) then
-    begin
-      Inc(I);
-      Inc(J);
-      Continue;
     end;
     if Assigned(Filter) then
     begin

@@ -201,6 +201,8 @@ end;
 // Deletes loose objects that nothing refers to and that are older than the limit
 procedure PruneLoose(const Repo: TRepo; const Before: Int64; Show, DryRun: Boolean);
 begin
+  if Length(Repo.Objects.LooseIds) = 0 then
+    Exit;
   var HasDeleted := False;
   var Known := THashSet<TOid>.Create;
   var Times: TDictionary<TOid, Int64> := nil;
@@ -277,8 +279,8 @@ type
   private
     FRepo: TRepo;
     FOptions: TRepackOptions;
-    // The packs there were
-    FOld: TArray<TPack>;
+    // The packs there were, and those of them that stay
+    FOld, FKept: TArray<TPack>;
     function IsKept(const Pack: TPack): Boolean;
     function InKeptPack(const Id: TOid): Boolean;
     function Write(
@@ -299,6 +301,9 @@ begin
   FRepo := ARepo;
   FOptions := AOptions;
   FOld := ARepo.Objects.Packs;
+  for var Pack in FOld do
+    if IsKept(Pack) then
+      FKept := FKept + [Pack];
 end;
 
 function TRepacker.IsKept(const Pack: TPack): Boolean;
@@ -309,8 +314,8 @@ end;
 
 function TRepacker.InKeptPack(const Id: TOid): Boolean;
 begin
-  for var Pack in FOld do
-    if IsKept(Pack) and (Pack.Find(Id) >= 0) then
+  for var Pack in FKept do
+    if Pack.Find(Id) >= 0 then
       Exit(True);
   Result := False;
 end;

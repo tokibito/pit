@@ -30,6 +30,21 @@ type
 // The operations that make Target from Base, or an empty array when they take more than Limit
 function MakeDelta(const Base, Target: TBytes; Limit: Integer): TBytes;
 
+// How many bytes are the same from the two places on. Long runs are compared by the library.
+function CommonRun(
+  const A: TBytes;
+  AStart: Integer;
+  const B: TBytes;
+  BStart, Max: Integer
+): Integer;
+// The same for the bytes before the two places
+function CommonRunBefore(
+  const A: TBytes;
+  AStop: Integer;
+  const B: TBytes;
+  BStop, Max: Integer
+): Integer;
+
 implementation
 
 uses
@@ -122,8 +137,12 @@ begin
   end;
 end;
 
-// How many bytes are the same from the two places on. Long runs are compared by the library.
-function CommonRun(const A: TBytes; AStart: Integer; const B: TBytes; BStart, Max: Integer): Integer;
+function CommonRun(
+  const A: TBytes;
+  AStart: Integer;
+  const B: TBytes;
+  BStart, Max: Integer
+): Integer;
 begin
   Result := 0;
   var Step := 32;
@@ -144,7 +163,6 @@ begin
     Inc(Result);
 end;
 
-// The same for the bytes before the two places
 function CommonRunBefore(
   const A: TBytes;
   AStop: Integer;

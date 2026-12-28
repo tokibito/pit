@@ -121,7 +121,10 @@ begin
   Pair.Run(['sparse-checkout', 'set', '--stdin'], 'x'#10'"w s/\346\227\245\346\234\254"'#10);
   Pair.Compare;
   Same(Pair, 'info/sparse-checkout');
-  Pair.Run(['sparse-checkout', 'check-rules'], 'a/f'#10'x/f'#10'top'#10'"w s/\346\227\245\346\234\254/f"'#10);
+  Pair.Run(
+    ['sparse-checkout', 'check-rules'],
+    'a/f'#10'x/f'#10'top'#10'"w s/\346\227\245\346\234\254/f"'#10
+  );
   Pair.Run(['sparse-checkout', 'check-rules', '-z'], 'a/f'#0'x/f'#0'top'#0);
   Pair.Write('rules', '/a/'#10'!/a/b/'#10);
   Pair.Run(
