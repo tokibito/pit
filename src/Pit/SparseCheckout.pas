@@ -113,12 +113,7 @@ begin
   if IsOn then
     Checkout.Sparse := TSparse.Create(Lines, IsCone);
   Checkout.ApplySparse;
-  if Length(Checkout.LeftDirty) > 0 then
-    Note(
-      'warning: The following paths are not up to date and were left despite sparse patterns:'#10#9 +
-          string.Join(#10#9, Checkout.LeftDirty) +
-          #10#10'After fixing the above paths, you may want to run `git sparse-checkout reapply`.'
-    );
+  Checkout.WarnLeft;
   SetSparseConfig(Repo, IsOn, IsOn and IsCone);
   if IsOn then
     SaveSparse(Repo, Lines);

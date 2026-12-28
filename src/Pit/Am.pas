@@ -334,6 +334,8 @@ procedure TMailRun.Advance;
 begin
   Inc(FNext);
   WriteState('next', FNext.ToString);
+  if not FRepo.HeadCommit.IsZero then
+    WriteState('abort-safety', FRepo.HeadCommit.ToHex);
   for var Name in ['author-script', 'final-commit', 'patch-merge-index'] do
     RemoveFile(StatePath(Name));
 end;
@@ -475,32 +477,7 @@ end;
 procedure ResetPaths(const Repo: TRepo; const Target: TOid);
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-  var Tree := TWorkTree.Create(Repo);
-  var Wanted := TDictionary<string, TFileEntry>.Create;
-  try
-    for var Item in FlattenTree(Repo.Objects, Target) do
-      Wanted.Add(Item.Path, Item);
-    var Removed := TVec<string>.Create;
-    for var Entry in Index.Entries do
-      if not Wanted.ContainsKey(Entry.Path) and
-          ((Removed.Count = 0) or (Removed.Last <> Entry.Path)) then
-        Removed.Add(Entry.Path);
-    for var Path in Removed.ToArray do
-    begin
-      Tree.Remove(Path);
-      Index.Remove(Path);
-    end;
-    for var Item in Wanted.Values do
-    begin
-      var Entry: TIndexEntry;
-      if Index.TryGet(Item.Path, Entry) and (Entry.Id = Item.Id) and (Entry.Mode = Item.Mode) then
-        Continue;
-      Tree.ClearWay(Item.Path);
-      Index.Put(Tree.WriteEntry(Item.Path, Item.Mode, Item.Id));
-    end;
-  finally
-    Wanted.Free;
-  end;
+  TCheckout.Create(Repo, Index).Unstage(Target, 'failed to clean index');
   Index.Save;
 end;
 
@@ -579,7 +556,19 @@ begin
   var HeadTree := FRepo.HeadTree;
   var Merged := MergeTrees(FRepo.Objects, BaseTree, HeadTree, TheirTree, MergeSettings);
   var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree, True);
-  TCheckout.Create(FRepo, Index).Move(HeadTree, Merged.Tree, TCheckoutReason.ByMerge);
+  var Checkout := TCheckout.Create(FRepo, Index);
+  Checkout.Conflicts := Merged.Conflicted;
+  try
+    Checkout.Move(HeadTree, Merged.Tree, TCheckoutReason.ByMerge);
+  except
+    on E: EPit do
+    begin
+      // The mail waits until the user has made room for it
+      Note(E.Prefix + E.Message);
+      Note('error: Failed to merge in the changes.');
+      Exit(False);
+    end;
+  end;
   for var Path in Merged.Conflicted do
     Index.Remove(Path);
   for var Entry in Merged.Stages do

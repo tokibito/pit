@@ -88,6 +88,7 @@ uses
   Pit.Color,
   Pit.CommitMessage,
   Pit.Committing,
+  Pit.Config,
   Pit.Files,
   Pit.Format,
   Pit.History,
@@ -161,53 +162,14 @@ begin
   Result := Index.HasConflicts or (Length(Tree.Changes(Index, nil, True)) > 0);
 end;
 
-// As `git reset --merge`: takes back what a merge has done and keeps other local changes
-procedure ResetMerge(const Repo: TRepo; const Target: TOid);
+// Undoes what is staged and conflicts, and keeps other changes
+procedure ResetMerge(const Repo: TRepo; const Target: TOid; const Name: string);
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-  var Tree := TWorkTree.Create(Repo);
-  var Sparse := LoadSparse(Repo);
-  var Wanted := TDictionary<string, TFileEntry>.Create;
-  try
-    for var Item in FlattenTree(Repo.Objects, Repo.Objects.ReadCommit(Target).Tree) do
-      Wanted.Add(Item.Path, Item);
-    var Removed := TVec<string>.Create;
-    for var Entry in Index.Entries do
-      if not Wanted.ContainsKey(Entry.Path) and
-          ((Removed.Count = 0) or (Removed.Last <> Entry.Path)) then
-        Removed.Add(Entry.Path);
-    for var Path in Removed.ToArray do
-    begin
-      Tree.Remove(Path);
-      Index.Remove(Path);
-    end;
-    CheckoutAttributes(Repo).UseTree(Repo.Objects.ReadCommit(Target).Tree);
-    for var Item in Wanted.Values do
-    begin
-      var Entry: TIndexEntry;
-      if Index.TryGet(Item.Path, Entry) and (Entry.Id = Item.Id) and (Entry.Mode = Item.Mode) then
-        Continue;
-      if Entry.SkipWorktree then
-      begin
-        Entry.Id := Item.Id;
-        Entry.Mode := Item.Mode;
-        Index.Put(Entry);
-        Continue;
-      end;
-      if (Sparse <> nil) and not Sparse.Includes(Item.Path) and not Index.Contains(Item.Path) then
-      begin
-        // The merge has removed it, but it was not in the work tree before either
-        Entry := MakeEntry(Item.Path, Item.Mode, Item.Id);
-        Entry.SkipWorktree := True;
-        Index.Put(Entry);
-        Continue;
-      end;
-      Tree.ClearWay(Item.Path);
-      Index.Put(Tree.WriteEntry(Item.Path, Item.Mode, Item.Id));
-    end;
-  finally
-    Wanted.Free;
-  end;
+  TCheckout.Create(Repo, Index).Unstage(
+    Repo.Objects.ReadCommit(Target).Tree,
+    'Could not reset index file to revision ''' + Name + '''.'
+  );
   Index.Save;
 end;
 
@@ -1310,7 +1272,7 @@ begin
     if not IsFile(Repo.GitPath('MERGE_HEAD')) then
       raise EPit.Create('There is no merge to abort (MERGE_HEAD missing).');
     var Head := Repo.HeadCommit;
-    ResetMerge(Repo, Head);
+    ResetMerge(Repo, Head, 'HEAD');
     Repo.Refs.SetDirect('ORIG_HEAD', Head);
     Repo.Refs.UpdateFrom('HEAD', Head, Head, 'reset: moving to HEAD');
     ClearOperation(Repo);
@@ -1487,6 +1449,7 @@ type
     SignKey: string;
     SignOff: Boolean;
     Edit: Boolean;
+    FastForward: Boolean;
   end;
 
 function DescribeCommit(const Repo: TRepo; const Commit: TCommit): string;
@@ -1721,32 +1684,144 @@ begin
   WriteText(Repo.GitPath(Sequencer + '/todo'), Text);
 end;
 
+// Notes where HEAD is, also for a single commit in the middle of a sequence
 procedure SaveSafety(const Repo: TRepo);
 begin
-  WriteText(Repo.GitPath(Sequencer + '/abort-safety'), Repo.HeadCommit.ToHex + NewLine);
+  if IsDirectory(Repo.GitPath(Sequencer)) then
+    WriteText(Repo.GitPath(Sequencer + '/abort-safety'), Repo.HeadCommit.ToHex + NewLine);
 end;
 
-function LoadTodo(const Repo: TRepo): TArray<TOid>;
+// Whether HEAD is where the sequence has left it
+function IsWhereLeft(const Repo: TRepo): Boolean;
+begin
+  var Path := Repo.GitPath(Sequencer + '/abort-safety');
+  Result := IsFile(Path) and (ReadText(Path).Trim = Repo.HeadCommit.ToHex);
+end;
+
+function LoadTodo(const Repo: TRepo; out Action: TPickAction): TArray<TOid>;
 begin
   Result := [];
+  Action := TPickAction.Pick;
   var Path := Repo.GitPath(Sequencer + '/todo');
   if IsFile(Path) then
     for var Line in Chomp(ReadText(Path)).Split([NewLine]) do
-      if Line <> '' then
+      if (Line <> '') and not Line.StartsWith('#') then
+      begin
+        if Line.StartsWith('revert') then
+          Action := TPickAction.Undo;
         Result := Result + [ResolveCommit(Repo, Line.Split([' '])[1])];
+      end;
+end;
+
+// What the later commits of a sequence need after a stop
+procedure SaveOptions(const Repo: TRepo; const Options: TPickOptions; const Args: TArgs);
+begin
+  var Path := Repo.GitPath(Sequencer + '/opts');
+  var Add: TProc<string, string> :=
+      procedure(Name, Value: string)
+      begin
+        SetConfigValue(Path, 'options.' + Name, Value, True);
+      end;
+  if Options.NoCommit then
+    Add('no-commit', 'true');
+  if Args.Has('edit') then
+    Add('edit', 'true')
+  else if Args.Has('no-edit') then
+    Add('edit', 'false');
+  if Options.AllowEmpty or Options.KeepRedundant then
+    Add('allow-empty', 'true');
+  if Options.KeepRedundant then
+    Add('keep-redundant-commits', 'true');
+  if Options.SignOff then
+    Add('signoff', 'true');
+  if Options.AddOrigin then
+    Add('record-origin', 'true');
+  if Args.Has('ff') then
+    Add('allow-ff', 'true');
+  if Options.Mainline > 0 then
+    Add('mainline', Options.Mainline.ToString);
+  if Options.Strategy <> '' then
+    Add('strategy', Options.Strategy);
+  if Options.Signing = TSigning.Always then
+    Add('gpg-sign', Options.SignKey);
+  for var Choice in Args.GetAll('strategy-option') do
+    Add('strategy-option', Choice);
+end;
+
+procedure LoadOptions(const Repo: TRepo; var Options: TPickOptions);
+begin
+  var Path := Repo.GitPath(Sequencer + '/opts');
+  if not IsFile(Path) then
+    Exit;
+  var Config := TConfig.Create;
+  Config.LoadFile(Path);
+  Options.NoCommit := Config.GetBool('options.no-commit', False);
+  Options.Edit := Config.GetBool('options.edit', False);
+  Options.AllowEmpty := Config.GetBool('options.allow-empty', False);
+  Options.KeepRedundant := Config.GetBool('options.keep-redundant-commits', False);
+  Options.SignOff := Config.GetBool('options.signoff', False);
+  Options.AddOrigin := Config.GetBool('options.record-origin', False);
+  Options.FastForward := Config.GetBool('options.allow-ff', False);
+  Options.Mainline := Config.GetInt('options.mainline', 0);
+  Options.Strategy := Config.Get('options.strategy');
+  Options.Choices := Config.GetAll('options.strategy-option');
+  if Config.TryGet('options.gpg-sign', Options.SignKey) then
+    Options.Signing := TSigning.Always;
+end;
+
+// Makes the commit the current one when it comes right after HEAD
+function FastForwardTo(const Repo: TRepo; const Id: TOid): Boolean;
+begin
+  var Head := Repo.HeadCommit;
+  var Commit := Repo.Objects.ReadCommit(Id);
+  Result := (Length(Commit.Parents) = 1) and (Commit.FirstParent = Head);
+  if not Result then
+    Exit;
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
+  TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Commit.Tree);
+  Index.Save;
+  Repo.Refs.UpdateFrom('HEAD', Head, Id, 'cherry-pick: fast-forward');
+end;
+
+procedure RequireNothingStaged(const Repo: TRepo; Action: TPickAction);
+begin
+  if HasStagedChanges(Repo) then
+    raise EPit.CreateError(
+      'your local changes would be overwritten by ' + WordOf(Action) + '.'#10 +
+          'hint: commit your changes or stash them to proceed.'#10 +
+          'fatal: ' + WordOf(Action) + ' failed',
+      128
+    );
 end;
 
 // Picks the commits in order. Stops at the first one that needs help.
-function PickAll(const Repo: TRepo; const Ids: TArray<TOid>; const Options: TPickOptions): Integer;
+function PickAll(
+  const Repo: TRepo;
+  const Ids: TArray<TOid>;
+  const Options: TPickOptions;
+  IsSequence: Boolean
+): Integer;
 begin
   for var I := 0 to High(Ids) do
   begin
-    var IsSequence := IsDirectory(Repo.GitPath(Sequencer));
     if IsSequence then
       SaveTodo(Repo, Copy(Ids, I, Length(Ids)), Options.Action);
-    var Outcome := PickCommit(Repo, Ids[I], Options);
-    if (Outcome <> TPickResult.Done) and IsSequence then
-      SaveSafety(Repo);
+    var Outcome := TPickResult.Done;
+    try
+      if not (Options.FastForward and FastForwardTo(Repo, Ids[I])) then
+        Outcome := PickCommit(Repo, Ids[I], Options);
+    except
+      on E: EPit do
+      begin
+        SaveSafety(Repo);
+        if (E.Message = '') or E.Message.Contains(#10'fatal: ') then
+          raise;
+        E.Message := E.Message + #10'fatal: ' + WordOf(Options.Action) + ' failed';
+        E.ExitCode := 128;
+        raise;
+      end;
+    end;
+    SaveSafety(Repo);
     var Commit := Repo.Objects.ReadCommit(Ids[I]);
     if Outcome = TPickResult.Conflict then
     begin
@@ -1757,15 +1832,21 @@ begin
         'error: could not ' + Verb + ' ' + Repo.Objects.Abbreviate(Ids[I]) + '... ' +
             Commit.Subject
       );
-      Note(
-        'hint: After resolving the conflicts, mark them with'#10 +
-            'hint: "git add/rm <pathspec>", then run'#10'hint: "git ' + WordOf(Options.Action) +
-            ' --continue".'#10'hint: You can instead skip this commit with "git ' +
-            WordOf(Options.Action) +
-            ' --skip".'#10'hint: To abort and get back to the state before "git ' +
-            WordOf(Options.Action) + '",'#10'hint: run "git ' + WordOf(Options.Action) +
-            ' --abort".'
-      );
+      if Options.NoCommit then
+        Note(
+          'hint: after resolving the conflicts, mark the corrected paths'#10 +
+              'hint: with ''git add <paths>'' or ''git rm <paths>'''
+        )
+      else
+        Note(
+          'hint: After resolving the conflicts, mark them with'#10 +
+              'hint: "git add/rm <pathspec>", then run'#10'hint: "git ' + WordOf(Options.Action) +
+              ' --continue".'#10'hint: You can instead skip this commit with "git ' +
+              WordOf(Options.Action) +
+              ' --skip".'#10'hint: To abort and get back to the state before "git ' +
+              WordOf(Options.Action) + '",'#10'hint: run "git ' + WordOf(Options.Action) +
+              ' --abort".'
+        );
       RememberConflicts(Repo, Options.AutoUpdate);
       Exit(1);
     end;
@@ -1779,17 +1860,17 @@ begin
         False
       );
       Status.ShowLong(False);
-      Note(
-        'The previous cherry-pick is now empty, possibly due to conflict resolution.'#10 +
-            'If you wish to commit it anyway, use:'#10#10'    git commit --allow-empty'#10#10 +
-            'Otherwise, please use ''git cherry-pick --skip'''
-      );
+      if Options.Action = TPickAction.Pick then
+        Note(
+          'The previous cherry-pick is now empty, possibly due to conflict resolution.'#10 +
+              'If you wish to commit it anyway, use:'#10#10'    git commit --allow-empty'#10#10 +
+              'Otherwise, please use ''git cherry-pick --skip'''
+        );
       Exit(1);
     end;
-    if IsSequence then
-      SaveSafety(Repo);
   end;
-  RemoveTree(Repo.GitPath(Sequencer));
+  if IsSequence then
+    RemoveTree(Repo.GitPath(Sequencer));
   Result := 0;
 end;
 
@@ -1806,7 +1887,6 @@ begin
   var HeadName := 'CHERRY_PICK_HEAD';
   if Action = TPickAction.Undo then
     HeadName := 'REVERT_HEAD';
-  var InProgress := Repo.Refs.Exists(HeadName) or IsDirectory(Repo.GitPath(Sequencer));
   var Options := Default(TPickOptions);
   Options.Action := Action;
   Options.Mainline := Args.GetInt('mainline', 0);
@@ -1826,43 +1906,95 @@ begin
   Options.SignKey := Args.Get('gpg-sign');
   Options.SignOff := Args.Has('signoff');
   Options.Edit := Args.Has('edit');
-  if (Args.Has('abort') or Args.Has('continue') or Args.Has('skip')) and
-      not InProgress then
-    raise EPit.CreateError(
-      'no cherry-pick or revert in progress'#10'fatal: ' + WordOf(Action) + ' failed',
-      128
-    );
+  Options.FastForward := Args.Has('ff');
   if Args.Has('quit') then
   begin
     ClearOperation(Repo);
     RemoveTree(Repo.GitPath(Sequencer));
     Exit(0);
   end;
-  if Args.Has('abort') then
+  if Args.Has('abort') or Args.Has('continue') or Args.Has('skip') then
   begin
-    var Target := Repo.HeadCommit;
-    if IsFile(Repo.GitPath(Sequencer + '/head')) then
-      Target := TOid.Parse(ReadText(Repo.GitPath(Sequencer + '/head')).Trim);
-    ResetMerge(Repo, Target);
-    SetOrigHead(Repo);
-    Repo.Refs.Update('HEAD', Target, 'reset: moving to ' + Target.ToHex);
-    ClearOperation(Repo);
-    ForgetConflicts(Repo);
-    RemoveTree(Repo.GitPath(Sequencer));
-    Exit(0);
-  end;
-  if Args.Has('continue') or Args.Has('skip') then
-  begin
+    var Fixed: TArray<string> := [
+      'no-commit',
+      'x',
+      'mainline',
+      'allow-empty',
+      'keep-redundant-commits',
+      'strategy',
+      'strategy-option',
+      'signoff',
+      'edit',
+      'ff'
+    ];
+    for var Name in Fixed do
+      if Args.Has(Name) then
+        for var Way in ['abort', 'continue', 'skip'] do
+          if Args.Has(Way) then
+            raise EPit.CreateFmt('%s: --%s cannot be used with --%s', [WordOf(Action), Name, Way]);
+    var Failed := #10'fatal: ' + WordOf(Action) + ' failed';
+    var IsSequence := IsFile(Repo.GitPath(Sequencer + '/todo'));
+    var IsStopped := Repo.Refs.Exists('CHERRY_PICK_HEAD') or Repo.Refs.Exists('REVERT_HEAD');
+    if not IsSequence and not IsStopped then
+      if Args.Has('skip') then
+        raise EPit.CreateError('no ' + WordOf(Action) + ' in progress' + Failed, 128)
+      else
+        raise EPit.CreateError('no cherry-pick or revert in progress' + Failed, 128);
+    var Begun := Action;
+    var Rest := LoadTodo(Repo, Begun);
+    if Args.Has('continue') and IsSequence and (Begun <> Action) then
+      raise EPit.CreateError(
+        'cannot ' + WordOf(Action) + ' during a ' + WordOf(Begun) + '.' + Failed,
+        128
+      );
+    var Head := Repo.HeadCommit;
+    if Args.Has('abort') then
+    begin
+      var Target := Head;
+      if IsSequence then
+        Target := TOid.Parse(ReadText(Repo.GitPath(Sequencer + '/head')).Trim);
+      if IsSequence and not IsWhereLeft(Repo) then
+        // The user has made commits
+        Note('warning: You seem to have moved HEAD. Not rewinding, check your HEAD!')
+      else
+      begin
+        ResetMerge(Repo, Target, Target.ToHex);
+        SetOrigHead(Repo);
+        Repo.Refs.Update('HEAD', Target, 'reset: moving to ' + Target.ToHex);
+        ClearOperation(Repo);
+        ForgetConflicts(Repo);
+      end;
+      RemoveTree(Repo.GitPath(Sequencer));
+      Exit(0);
+    end;
     if Args.Has('skip') then
     begin
-      var Head := Repo.HeadCommit;
-      ResetMerge(Repo, Head);
+      if not Repo.Refs.Exists(HeadName) then
+      begin
+        if not IsSequence or (Begun <> Action) then
+          raise EPit.CreateError('no ' + WordOf(Action) + ' in progress' + Failed, 128);
+        if not IsWhereLeft(Repo) then
+          raise EPit.CreateError(
+            'there is nothing to skip'#10'hint: have you committed already?'#10 +
+                'hint: try "git ' + WordOf(Action) + ' --continue"' + Failed,
+            128
+          );
+      end;
+      try
+        ResetMerge(Repo, Head, Head.ToHex);
+      except
+        on E: EPit do
+        begin
+          E.Message := E.Message + #10'error: failed to skip the commit' + Failed;
+          raise;
+        end;
+      end;
       SetOrigHead(Repo);
       Repo.Refs.UpdateFrom('HEAD', Head, Head, 'reset: moving to ' + Head.ToHex);
       ClearOperation(Repo);
       ForgetConflicts(Repo);
     end
-    else if Repo.Refs.Exists(HeadName) then
+    else if IsStopped then
     begin
       // Without a terminal nobody could edit the message
       var Arguments: TArray<string> := [];
@@ -1872,8 +2004,15 @@ begin
       if Result <> 0 then
         Exit;
     end;
-    var Rest := LoadTodo(Repo);
-    Exit(PickAll(Repo, Copy(Rest, 1, Length(Rest)), Options));
+    if not IsSequence then
+      Exit(0);
+    LoadOptions(Repo, Options);
+    if Options.Strategy = 'subtree' then
+      Options.Choices := Options.Choices + ['subtree'];
+    Options.Action := Begun;
+    if (Length(Rest) > 1) and not Options.NoCommit then
+      RequireNothingStaged(Repo, Begun);
+    Exit(PickAll(Repo, Copy(Rest, 1, Length(Rest)), Options, True));
   end;
 
   if Length(Args.All) = 0 then
@@ -1886,13 +2025,6 @@ begin
       Doing + ' is not possible because you have unmerged files.'#10 +
           'hint: Fix them up in the work tree, and then use ''git add/rm <file>'''#10 +
           'hint: as appropriate to mark resolution and make a commit.'#10 +
-          'fatal: ' + WordOf(Action) + ' failed',
-      128
-    );
-  if not Options.NoCommit and HasStagedChanges(Repo) then
-    raise EPit.CreateError(
-      'your local changes would be overwritten by ' + WordOf(Action) + '.'#10 +
-          'hint: commit your changes or stash them to proceed.'#10 +
           'fatal: ' + WordOf(Action) + ' failed',
       128
     );
@@ -1920,33 +2052,32 @@ begin
       );
   end
   else
-    Ids := Revisions.Shown;
-  if InProgress and (Length(Ids) > 1) then
-    raise EPit.CreateError(
-      WordOf(Action) + ' is already in progress'#10'fatal: ' + WordOf(Action) + ' failed',
-      128
-    );
-  if Args.Has('ff') and (Length(Ids) = 1) and
-      (Repo.Objects.ReadCommit(Ids[0]).FirstParent = Repo.HeadCommit) then
+    for var Id in Revisions.Shown do
+      if not TArray.Contains<TOid>(Ids, Id) then
+        Ids := Ids + [Id];
+  var IsSequence := Length(Ids) > 1;
+  if IsSequence then
   begin
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-    TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(Ids[0]).Tree);
-    Index.Save;
-    Repo.Refs.UpdateFrom(
-      'HEAD',
-      Repo.Objects.ReadCommit(Ids[0]).FirstParent,
-      Ids[0],
-      'cherry-pick: fast-forward'
-    );
-    Exit(0);
-  end;
-  if (Length(Ids) > 1) and not Options.NoCommit then
-  begin
+    if IsDirectory(Repo.GitPath(Sequencer)) then
+    begin
+      var Ways := '--continue | --abort | --quit';
+      if Repo.Refs.Exists(HeadName) then
+        Ways := '--continue | --skip | --abort | --quit';
+      raise EPit.CreateError(
+        WordOf(Action) + ' is already in progress'#10'hint: try "git ' + WordOf(Action) + ' (' +
+            Ways + ')"'#10'fatal: ' + WordOf(Action) + ' failed',
+        128
+      );
+    end;
     MakeDirectories(Repo.GitPath(Sequencer));
     WriteText(Repo.GitPath(Sequencer + '/head'), Repo.HeadCommit.ToHex + NewLine);
+    SaveOptions(Repo, Options, Args);
     SaveSafety(Repo);
+    SaveTodo(Repo, Ids, Action);
   end;
-  Result := PickAll(Repo, Ids, Options);
+  if not Options.NoCommit then
+    RequireNothingStaged(Repo, Action);
+  Result := PickAll(Repo, Ids, Options, IsSequence);
 end;
 
 function RunCherryPick(const Context: TContext): Integer;

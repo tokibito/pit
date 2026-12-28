@@ -407,17 +407,31 @@ begin
     end;
 end;
 
-procedure SwitchOrphan(const Repo: TRepo; const Name: string; KeepIndex: Boolean);
+// Start is the commit whose files are checked out, or an empty string for HEAD
+procedure SwitchOrphan(
+  const Repo: TRepo;
+  const Name, Start: string;
+  KeepFiles, Force: Boolean
+);
 begin
   if Repo.Refs.Exists('refs/heads/' + Name) then
     raise EPit.CreateFmt('a branch named ''%s'' already exists', [Name]);
-  if not KeepIndex then
+  var NewTree := EmptyTree;
+  if KeepFiles then
+    NewTree := Repo.HeadTree;
+  if Start <> '' then
+    NewTree := Repo.Objects.ReadCommit(ResolveCommit(Repo, Start)).Tree;
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
+  if Force then
+    TCheckout.Create(Repo, Index).Force(NewTree)
+  else
   begin
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-    TCheckout.Create(Repo, Index).Move(Repo.HeadTree, EmptyTree);
-    Index.Save;
+    CheckNoConflicts(Index);
+    TCheckout.Create(Repo, Index).Move(Repo.HeadTree, NewTree);
   end;
+  Index.Save;
   Repo.Refs.SetSymbolic('HEAD', 'refs/heads/' + Name);
+  ClearOperation(Repo);
   Note('Switched to a new branch ''' + Name + '''');
 end;
 
@@ -480,7 +494,9 @@ begin
   var Quiet := Args.Has('quiet');
   if Args.Has('orphan') then
   begin
-    SwitchOrphan(Repo, Args.Get('orphan'), False);
+    if Length(Names) > 0 then
+      raise EPit.Create('''--orphan'' cannot take <start-point>');
+    SwitchOrphan(Repo, Args.Get('orphan'), '', False, Force);
     Exit(0);
   end;
   if Args.Has('create') or Args.Has('force-create') then
@@ -615,8 +631,8 @@ begin
       for var Item in FlattenTree(Repo.Objects, Options.Tree) do
       begin
         var Old: TIndexEntry;
-        if Index.TryGet(Item.Path, Old) and Old.SkipWorktree and (Old.Id = Item.Id) and
-            (Old.Mode = Item.Mode) then
+        // As above
+        if Index.TryGet(Item.Path, Old) and Old.SkipWorktree then
           Continue;
         if Spec.Matches(Item.Path) then
         begin
@@ -627,7 +643,8 @@ begin
       // A path that is only in the index is known too
       if Options.Exact then
         for var Entry in Index.Entries do
-          if Spec.Matches(Entry.Path) and (Entry.Stage > 0) and Names.Add(Entry.Path) then
+          if not Entry.SkipWorktree and Spec.Matches(Entry.Path) and (Entry.Stage > 0) and
+              Names.Add(Entry.Path) then
             Blocked := Blocked + [Entry.Path];
     end;
     Spec.CheckAllMatched;
@@ -641,7 +658,8 @@ begin
 
     if Options.Exact and not Options.Tree.IsZero then
       for var Entry in Index.Entries do
-        if Spec.Matches(Entry.Path) and not Names.Contains(Entry.Path) then
+        if not Entry.SkipWorktree and Spec.Matches(Entry.Path) and
+            not Names.Contains(Entry.Path) then
         begin
           if Options.Files then
             Tree.Remove(Entry.Path);
@@ -758,7 +776,12 @@ begin
   Result := 0;
   if Args.Has('orphan') then
   begin
-    SwitchOrphan(Repo, Args.Get('orphan'), True);
+    var Start := '';
+    if Length(Names) > 0 then
+      Start := Names[0];
+    if Length(Names) + Length(Args.AfterDashes) > 1 then
+      raise EPit.Create('''--orphan'' and updating paths cannot be used together');
+    SwitchOrphan(Repo, Args.Get('orphan'), Start, True, Args.Has('force'));
     Exit;
   end;
   if Args.Has('b') or Args.Has('B') then

@@ -121,6 +121,10 @@ type
     // Deletes files that are in the way of Path: one instead of a parent directory, or what is in
     // a directory at Path
     procedure ClearWay(const Path: string);
+    // What is at the path, without following a link. fkOther when there is nothing
+    function KindOf(const Path: string): TFileKind;
+    // The first file, or link, that is where Path needs a directory, or an empty string
+    function FileAbove(const Path: string): string;
     // Every file below a directory
     function FilesBelow(const Directory: string): TArray<string>;
   end;
@@ -623,6 +627,32 @@ begin
   RemoveEmptyDirectories(ParentOf(Full), FRepo.WorkTree);
   if NameOf(Path) = '.gitattributes' then
     ResetAttributes(FRepo);
+end;
+
+function TWorkTree.KindOf(const Path: string): TFileKind;
+begin
+  Result := TFileKind.fkOther;
+  if FileAbove(Path) <> '' then
+    Exit;
+  var State := StateOf(FRepo.FullPath(Path));
+  if State.Exists then
+    Result := State.Kind;
+end;
+
+function TWorkTree.FileAbove(const Path: string): string;
+begin
+  var Slash := Path.IndexOf('/');
+  while Slash >= 0 do
+  begin
+    Result := Path.Substring(0, Slash);
+    var State := StateOf(FRepo.FullPath(Result));
+    if not State.Exists then
+      Exit('');
+    if State.Kind <> TFileKind.fkDirectory then
+      Exit;
+    Slash := Path.IndexOf('/', Slash + 1);
+  end;
+  Result := '';
 end;
 
 procedure TWorkTree.ClearWay(const Path: string);

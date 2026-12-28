@@ -23,6 +23,8 @@ type
     Wider: Boolean;
     [Help('Use texts with many equal lines.')]
     Ambiguous: Boolean;
+    [Help('Also stash, rebase by a list, apply patches and so on, with files in the way.')]
+    Newer: Boolean;
     [Positional, Required]
     First: Int64;
     [Positional]
@@ -47,6 +49,7 @@ begin
     Options.More := Arguments.More;
     Options.Wider := Arguments.Wider;
     Options.Ambiguous := Arguments.Ambiguous;
+    Options.Newer := Arguments.Newer;
     try
       RunFuzz(Options);
     except

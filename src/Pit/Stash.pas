@@ -208,13 +208,13 @@ begin
   var HasStaged := False;
   for var Change in Staged do
     HasStaged := HasStaged or Spec.Matches(Change.Path);
-  if Options.StagedOnly then
-  begin
-    if not HasStaged then
-      Exit(False);
-  end
-  else if not HasStaged and (Length(Unstaged) = 0) and (Length(Made.Untracked) = 0) then
+  if not HasStaged and (Length(Unstaged) = 0) and (Length(Made.Untracked) = 0) then
     Exit(False);
+  if Options.StagedOnly and not HasStaged then
+  begin
+    Note('No staged changes');
+    raise EPit.CreateSilent(1);
+  end;
   for var Entry in Index.Entries do
     if Entry.IntentToAdd and not Options.Patch then
     begin
@@ -267,10 +267,27 @@ begin
   else
   begin
     var Work := CopyOf(Index);
+    var Added := '';
+    for var Change in Staged do
+      if Change.Status = 'A' then
+        Added := Added + #0 + Change.Path;
+    Added := Added + #0;
     for var Change in Unstaged do
       if Change.Status = 'D' then
-        Work.Remove(Change.Path)
+      begin
+        // As git does, where a directory is now
+        // and with a new file that is staged only
+        if (Files.KindOf(Change.Path) <> TFileKind.fkDirectory) and
+            not Added.Contains(#0 + Change.Path + #0) then
+          Work.Remove(Change.Path);
+      end
       else
+        Work.Put(Files.StoreFile(Change.Path, Change.OldMode));
+    // Files that were only taken out of the index are written over too
+    for var Change in Staged do
+      if (Change.Status = 'D') and (Change.OldMode <> ModeSubmodule) and
+          Spec.Matches(Change.Path) and
+          (Files.KindOf(Change.Path) in [TFileKind.fkFile, TFileKind.fkSymLink]) then
         Work.Put(Files.StoreFile(Change.Path, Change.OldMode));
     Made.WorkTree := WriteTreeOf(Work, Repo.Objects);
   end;
@@ -468,11 +485,6 @@ begin
   var Made: TMadeStash;
   if not MakeStash(Repo, Index, Options, Made) then
   begin
-    if Options.StagedOnly then
-    begin
-      Note('No staged changes');
-      Exit(1);
-    end;
     if not Options.Quiet then
       EmitLine('No local changes to save');
     Exit(0);
@@ -593,6 +605,139 @@ begin
     Result.Number := Number;
 end;
 
+// Returns whether all untracked files of the stash are back. The ones that are here stay.
+function RestoreUntracked(const Repo: TRepo; const Stash: TStash): Boolean;
+begin
+  Result := True;
+  if Stash.Untracked.IsZero then
+    Exit;
+  var Files := TWorkTree.Create(Repo);
+  for var Item in FlattenTree(Repo.Objects, Repo.Objects.ReadCommit(Stash.Untracked).Tree) do
+  begin
+    var Blocker := Files.FileAbove(Item.Path);
+    if Blocker <> '' then
+    begin
+      Note('fatal: cannot create directory at ''' + Blocker + ''': File exists');
+      Result := False;
+      // git stops here
+      Break;
+    end
+    else if StateOf(Repo.FullPath(Item.Path)).Exists then
+    begin
+      Note(Item.Path + ' already exists, no checkout');
+      Result := False;
+    end
+    else
+      Files.WriteEntry(Item.Path, Item.Mode, Item.Id);
+  end;
+  if not Result then
+    Note('error: could not restore untracked files from stash');
+end;
+
+// Makes the change between two trees in a copy of the index. As a patch, not as a merge: what does
+// not fit is an error.
+function ApplyStaged(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const OldTree, NewTree: TOid;
+  out Tree: TOid
+): Boolean;
+begin
+  Tree := TOid.Zero;
+  var Fits := True;
+  var Work := CopyOf(Index);
+  var New := TVec<TIndexEntry>.Create;
+  var Fail: TProc<string> :=
+      procedure(Text: string)
+      begin
+        Note('error: ' + Text);
+        Fits := False;
+      end;
+  for var Change in DiffTrees(Repo.Objects, OldTree, NewTree) do
+  begin
+    var Entry: TIndexEntry;
+    var IsThere := Index.TryGet(Change.Path, Entry);
+    if Change.Status = 'A' then
+    begin
+      if IsThere then
+        Fail(Change.Path + ': already exists in index')
+      else
+        New.Add(MakeEntry(Change.Path, Change.NewMode, Change.NewId));
+      Continue;
+    end;
+    if not IsThere then
+    begin
+      Fail(Change.Path + ': does not exist in index');
+      Continue;
+    end;
+    var IsType := (Entry.Mode and $F000) <> (Change.OldMode and $F000);
+    if IsType then
+    begin
+      Fail(Change.Path + ': wrong type');
+      Continue;
+    end;
+    if Entry.Mode <> Change.OldMode then
+      Note(
+        'warning: ' + Change.Path + ' has type ' + IntToOctal(Entry.Mode) + ', expected ' +
+            IntToOctal(Change.OldMode)
+      );
+    var Id := Change.NewId;
+    if Entry.Id <> Change.OldId then
+    begin
+      var FailedAt := 1;
+      var Data: TBytes := [];
+      if (Change.Status = 'M') and (Entry.Mode <> ModeSubmodule) then
+        if Change.NewId = Change.OldId then
+        begin
+          FailedAt := 0;
+          Id := Entry.Id;
+        end
+        else
+        begin
+          if ApplyChange(
+            Repo.Objects.ReadBlob(Entry.Id),
+            Repo.Objects.ReadBlob(Change.OldId),
+            Repo.Objects.ReadBlob(Change.NewId),
+            Data,
+            FailedAt
+          ) then
+            Id := Repo.Objects.Write(TObjectKind.Blob, Data);
+        end;
+      if FailedAt <> 0 then
+      begin
+        Fail('patch failed: ' + Change.Path + ':' + FailedAt.ToString);
+        Fail(Change.Path + ': patch does not apply');
+        Continue;
+      end;
+    end;
+    if Change.Status = 'D' then
+      Work.Remove(Change.Path)
+    else
+    begin
+      var Mode := Change.NewMode;
+      if Change.NewMode = Change.OldMode then
+        Mode := Entry.Mode;
+      New.Add(MakeEntry(Change.Path, Mode, Id));
+    end;
+  end;
+  if not Fits then
+    Exit(False);
+  for var Entry in New.ToArray do
+  begin
+    var Room := Work.Entries;
+    for var Other in Room do
+      if Other.Path.StartsWith(Entry.Path + '/') or Entry.Path.StartsWith(Other.Path + '/') then
+      begin
+        Fail('''' + Entry.Path + ''' appears as both a file and as a directory');
+        Fail('unable to add cache entry for ' + Entry.Path);
+        Exit(False);
+      end;
+    Work.Put(Entry);
+  end;
+  Tree := WriteTreeOf(Work, Repo.Objects);
+  Result := True;
+end;
+
 // Merges the changes of a stash into the index and the work tree. Returns the exit code
 function DoApply(
   const Repo: TRepo;
@@ -617,22 +762,37 @@ begin
   var NewIndex := Current;
   if WithIndex and (IndexTree <> BaseTree) and (IndexTree <> Current) then
   begin
-    var Merged := MergeTrees(Repo.Objects, BaseTree, Current, IndexTree, Options);
-    if not Merged.IsClean then
+    if not ApplyStaged(Repo, Index, BaseTree, IndexTree, NewIndex) then
       raise EPit.CreateError('conflicts in index. Try without --index.');
-    NewIndex := Merged.Tree;
     // git resets the index in between
     TraceReset(Repo);
+    if Current <> Repo.HeadTree then
+    begin
+      // and does not merge over what was staged and no longer is
+      var Names: TArray<string> := [];
+      for var Change in DiffTrees(Repo.Objects, Repo.HeadTree, Current) do
+        Names := Names + [Change.Path];
+      TCheckout.Create(Repo, Index).ResetIndex(Repo.HeadTree);
+      Index.Save;
+      raise EPit.CreateError(
+        'Your local changes to the following files would be overwritten by merge:'#10'  ' +
+            string.Join(' ', Names)
+      );
+    end;
   end;
 
   Result := 0;
+  var Changed: TArray<string> := [];
   if StashTree = BaseTree then
     EmitLine('Already up to date.')
   else
   begin
     var Merged := MergeTrees(Repo.Objects, BaseTree, Current, StashTree, Options);
     var Checkout := TCheckout.Create(Repo, Index);
-    Checkout.Conflicts := Merged.Conflicted;
+    // Nothing else has these changes, so they are written outside of a sparse checkout too
+    for var Change in DiffTrees(Repo.Objects, Current, Merged.Tree) do
+      Changed := Changed + [Change.Path];
+    Checkout.Conflicts := Merged.Conflicted + Changed;
     Checkout.Move(Current, Merged.Tree, TCheckoutReason.ByMerge);
     if not Quiet then
       for var Text in Merged.Messages do
@@ -661,25 +821,20 @@ begin
         end;
   end;
   if WithIndex then
-    TCheckout.Create(Repo, Index).ResetIndex(NewIndex);
-  Index.Save;
-
-  if Stash.Untracked.IsZero then
-    Exit;
-  var Files := TWorkTree.Create(Repo);
-  for var Item in FlattenTree(Repo.Objects, Repo.Objects.ReadCommit(Stash.Untracked).Tree) do
   begin
-    var State := StateOf(Repo.FullPath(Item.Path));
-    if State.Exists then
+    TCheckout.Create(Repo, Index).ResetIndex(NewIndex);
+    // One that the stash has deleted is not only left out
+    for var Path in Changed do
     begin
-      Note(Item.Path + ' already exists, no checkout');
-      Result := 1;
-    end
-    else
-      Files.WriteEntry(Item.Path, Item.Mode, Item.Id);
+      var Entry: TIndexEntry;
+      if Index.TryGet(Path, Entry) and Entry.SkipWorktree then
+      begin
+        Entry.SkipWorktree := False;
+        Index.Put(Entry);
+      end;
+    end;
   end;
-  if Result <> 0 then
-    Note('error: could not restore untracked files from stash');
+  Index.Save;
 end;
 
 function ApplyStash(
@@ -702,12 +857,15 @@ begin
       if E.Message <> '' then
         Note(E.Prefix + E.Message);
       Result := E.ExitCode;
-      if WithIndex then
-        Note('Index was not unstashed.');
       if E.Message.StartsWith('conflicts in index') then
         Exit;
+      if WithIndex then
+        Note('Index was not unstashed.');
     end;
   end;
+  // Also when the rest has failed
+  if not RestoreUntracked(Context.Repo, Stash) then
+    Result := 1;
   if Quiet then
     Exit;
   var Proc: TCommandProc;

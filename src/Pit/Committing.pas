@@ -85,6 +85,11 @@ const
     'AUTO_MERGE'
   );
 begin
+  // Without a commit that waits, a sequence with nothing after it is done too
+  var Todo := Repo.GitPath('sequencer/todo');
+  if (Repo.Refs.Exists('CHERRY_PICK_HEAD') or Repo.Refs.Exists('REVERT_HEAD')) and IsFile(Todo) and
+      (Length(Chomp(ReadText(Todo)).Split([NewLine])) <= 1) then
+    RemoveTree(Repo.GitPath('sequencer'));
   for var Name in Names do
     if Name.EndsWith('_HEAD') and (Name <> 'MERGE_HEAD') then
       Repo.Refs.RemoveRoot(Name)

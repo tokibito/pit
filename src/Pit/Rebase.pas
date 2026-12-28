@@ -281,7 +281,7 @@ begin
   Result := True;
   for var Item in Items do
   begin
-    if not Item.IsCommand then
+    if not Item.IsCommand or (Item.Verb = TTodoVerb.Drop) then
       Continue;
     if not Item.IsMelt then
       Break;
@@ -1245,9 +1245,26 @@ begin
         );
         Code := 0;
       end;
-      TTodoVerb.SetLabel: SetLabel(FirstWord(Item.Text));
-      TTodoVerb.Reset: RunReset(Item);
-      TTodoVerb.Merge: Code := RunMerge(Item);
+      TTodoVerb.SetLabel, TTodoVerb.Reset, TTodoVerb.Merge:
+        try
+          case Item.Verb of
+            TTodoVerb.SetLabel: SetLabel(FirstWord(Item.Text));
+            TTodoVerb.Reset: RunReset(Item);
+          else
+            Code := RunMerge(Item);
+          end;
+        except
+          on E: EPit do
+          begin
+            // The commits after it would be at the wrong place without it
+            ClearProgress;
+            if E.Message <> '' then
+              Note(E.Prefix + E.Message);
+            PutBack;
+            Note(RescheduledHint(FormatTodo(FRepo, [Item]).Trim));
+            Code := 1;
+          end;
+        end;
       TTodoVerb.UpdateRef:
       begin
         // The new place of the reference is noted until the end
@@ -1550,6 +1567,8 @@ begin
   Index.Save;
   ClearOperation(FRepo);
   ForgetConflicts(FRepo);
+  if (Load('done').Trim = '') and not CheckFirst(FTodo) then
+    raise EPit.CreateError('please fix this using ''git rebase --edit-todo''.');
   var Chain := Chomp(Load('current-fixups')).Split([NewLine]);
   if (Load('current-fixups') <> '') and (Load('amend').Trim = FRepo.HeadCommit.ToHex) then
   begin

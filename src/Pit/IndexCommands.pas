@@ -1626,7 +1626,7 @@ begin
     for var Entry in Index.Entries do
     begin
       if (Entry.Path = Last) or (Entry.Stage <> Stage) and not AllStages or
-          not Entry.Path.StartsWith(Repo.Prefix) then
+          Entry.SkipWorktree or not Entry.Path.StartsWith(Repo.Prefix) then
         Continue;
       Last := Entry.Path;
       CheckOut(Entry.Path);

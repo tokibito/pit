@@ -28,6 +28,8 @@ type
     FUntracked: TVec<string>;
     // Untracked files that would be deleted
     FLost: TVec<string>;
+    // Directories with untracked files where a tracked file was that goes away
+    FFull: TVec<string>;
     // Nil when all files are wanted
     FSparse: TSparse;
     FLeftDirty: TArray<string>;
@@ -52,6 +54,9 @@ type
     procedure Force(const NewTree: TOid);
     // As Force, but raises before the first change when an untracked file would be lost
     procedure GoBack(const NewTree: TOid);
+    // `reset --merge`: undoes what is staged and conflicts, and keeps the other local changes.
+    // Raises before the first change when one of them would be lost. Failure ends the message.
+    procedure Unstage(const NewTree: TOid; const Failure: string);
     // Sets the index to the tree and leaves the files alone
     procedure ResetIndex(const NewTree: TOid);
     // Raises when files that are neither tracked nor ignored are at one of the paths
@@ -59,6 +64,8 @@ type
     // Writes the files that are wanted but were left out, and removes the others. Files with
     // changes stay (LeftDirty).
     procedure ApplySparse;
+    // Tells about LeftDirty
+    procedure WarnLeft;
     property Tree: TWorkTree read FTree;
     property Sparse: TSparse read FSparse write FSparse;
     property LeftDirty: TArray<string> read FLeftDirty;
@@ -75,6 +82,7 @@ uses
   Pit.Files,
   Pit.Ignore,
   Pit.Objects,
+  Pit.Output,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -88,6 +96,7 @@ begin
   FDirty := TVec<string>.Create;
   FUntracked := TVec<string>.Create;
   FLost := TVec<string>.Create;
+  FFull := TVec<string>.Create;
   FSparse := LoadSparse(ARepo);
 end;
 
@@ -148,6 +157,16 @@ begin
   end;
 end;
 
+procedure TCheckout.WarnLeft;
+begin
+  if Length(FLeftDirty) > 0 then
+    Note(
+      'warning: The following paths are not up to date and were left despite sparse patterns:'#10#9 +
+          string.Join(#10#9, FLeftDirty) +
+          #10#10'After fixing the above paths, you may want to run `git sparse-checkout reapply`.'
+    );
+end;
+
 procedure TCheckout.Describe(const RefName: string; const Commit: TOid);
 begin
   ConverterOf(FRepo).RefName := RefName;
@@ -165,6 +184,9 @@ begin
   var NewMode: Integer;
   var NewId: TOid;
   var Refreshed: Boolean;
+  // There may be other files now where it was
+  if DirectoryExists(FRepo.FullPath(Path), False) then
+    Exit(False);
   // A file that is gone has nothing to lose
   Result := FTree.Check(FIndex, Entry, NewMode, NewId, Refreshed) in
       [TWorkState.Same, TWorkState.Deleted];
@@ -210,7 +232,8 @@ end;
 
 procedure TCheckout.RaiseBlocked(Reason: TCheckoutReason);
 begin
-  if (FDirty.Count = 0) and (FUntracked.Count = 0) and (FLost.Count = 0) then
+  if (FDirty.Count = 0) and (FUntracked.Count = 0) and (FLost.Count = 0) and
+      (FFull.Count = 0) then
     Exit;
   var Operation := 'checkout';
   var Before := 'switch branches';
@@ -229,6 +252,13 @@ begin
     Text := 'Your local changes to the following files would be overwritten by ' + Operation +
         ':'#10#9 + string.Join(#10#9, FDirty.ToArray) +
         #10'Please commit your changes or stash them before you ' + Before + '.'#10;
+  if FFull.Count > 0 then
+  begin
+    if Text <> '' then
+      Text := Text + 'error: ';
+    Text := Text + 'Updating the following directories would lose untracked files in them:'#10#9 +
+        string.Join(#10#9, FFull.ToArray) + #10#10;
+  end;
   if FUntracked.Count > 0 then
   begin
     if Text <> '' then
@@ -295,7 +325,10 @@ begin
         end;
         Continue;
       end;
-      if (Entry.Id <> Change.OldId) or (Entry.Mode <> Change.OldMode) or
+      if (Entry.Mode <> ModeSubmodule) and DirectoryExists(FRepo.FullPath(Change.Path), False) and
+          (Length(FTree.FilesBelow(Change.Path)) > 0) then
+        FFull.Add(Change.Path)
+      else if (Entry.Id <> Change.OldId) or (Entry.Mode <> Change.OldMode) or
           not IsClean(Change.Path) then
         FDirty.Add(Change.Path)
       else
@@ -306,6 +339,8 @@ begin
     begin
       if (Change.NewMode = ModeSubmodule) and DirectoryExists(FRepo.FullPath(Change.Path)) then
         // Its files are from when it was here before
+      else if not IsWanted(Change.Path) then
+        // It is only noted in the index
       else if Change.Status = 'A' then
       begin
         CheckAbsent(Change.Path, Ignore.IsIgnored);
@@ -342,7 +377,10 @@ begin
     PutFile(Change.Path, Change.NewMode, Change.NewId);
   FTree.FinishEntries(FIndex);
   if FSparse <> nil then
+  begin
     ApplySparse;
+    WarnLeft;
+  end;
   FIndex.MatchTrees(FRepo.Objects, NewTree);
   FIndex.ClearUndo;
 end;
@@ -351,10 +389,90 @@ procedure TCheckout.GoBack(const NewTree: TOid);
 begin
   var New: TArray<string> := [];
   for var Item in FlattenTree(FRepo.Objects, NewTree) do
-    if (Item.Mode <> ModeSubmodule) and not FIndex.Contains(Item.Path) then
+    if (Item.Mode <> ModeSubmodule) and IsWanted(Item.Path) and
+        not FIndex.Contains(Item.Path) then
       New := New + [Item.Path];
   CheckUntracked(New, TCheckoutReason.ByGoingBack);
   Force(NewTree);
+end;
+
+procedure TCheckout.Unstage(const NewTree: TOid; const Failure: string);
+begin
+  var Refuse: TProc<string> :=
+      procedure(Text: string)
+      begin
+        raise EPit.CreateError(Text + #10'fatal: ' + Failure, 128);
+      end;
+  var Unmerged := TDictionary<string, Boolean>.Create;
+  var Wanted := TDictionary<string, TFileEntry>.Create;
+  var Removed := TVec<string>.Create;
+  var Written := TVec<TFileEntry>.Create;
+  var Ignore := TIgnore.Create(FRepo);
+  try
+    for var Path in FIndex.UnmergedPaths do
+      Unmerged.Add(Path, True);
+    for var Item in FlattenTree(FRepo.Objects, NewTree) do
+    begin
+      Wanted.Add(Item.Path, Item);
+      var Entry: TIndexEntry;
+      var IsUnmerged := Unmerged.ContainsKey(Item.Path);
+      if not IsUnmerged and FIndex.TryGet(Item.Path, Entry) then
+      begin
+        if (Entry.Id = Item.Id) and (Entry.Mode = Item.Mode) then
+          Continue;
+        if not IsClean(Item.Path) then
+          Refuse('Entry ''' + Item.Path + ''' not uptodate. Cannot merge.');
+      end
+      else if IsWanted(Item.Path) and
+          not ((Item.Mode = ModeSubmodule) and DirectoryExists(FRepo.FullPath(Item.Path))) and
+          (not IsUnmerged or DirectoryExists(FRepo.FullPath(Item.Path), False)) then
+      begin
+        CheckAbsent(Item.Path, Ignore.IsIgnored);
+        if FUntracked.Count > 0 then
+          if DirectoryExists(FRepo.FullPath(FUntracked[0]), False) then
+            Refuse('Updating ''' + FUntracked[0] + ''' would lose untracked files in it')
+          else
+            Refuse(
+              'Untracked working tree file ''' + FUntracked[0] +
+                  ''' would be overwritten by merge.'
+            );
+      end;
+      Written.Add(Item);
+    end;
+    for var Entry in FIndex.Entries do
+      if not Wanted.ContainsKey(Entry.Path) and
+          ((Removed.Count = 0) or (Removed.Last <> Entry.Path)) then
+      begin
+        if not Unmerged.ContainsKey(Entry.Path) and not IsClean(Entry.Path) then
+          Refuse('Entry ''' + Entry.Path + ''' not uptodate. Cannot merge.');
+        Removed.Add(Entry.Path);
+      end;
+  finally
+    Wanted.Free;
+    Unmerged.Free;
+  end;
+  for var Path in Removed.ToArray do
+  begin
+    FTree.Remove(Path);
+    FIndex.Remove(Path);
+  end;
+  FIndex.HasMovedFiles := True;
+  CheckoutAttributes(FRepo).UseTree(NewTree);
+  for var Item in Written.ToArray do
+  begin
+    var Entry: TIndexEntry;
+    if FIndex.TryGet(Item.Path, Entry) and Entry.SkipWorktree then
+    begin
+      Entry.Id := Item.Id;
+      Entry.Mode := Item.Mode;
+      FIndex.Put(Entry);
+    end
+    else
+      PutFile(Item.Path, Item.Mode, Item.Id);
+  end;
+  FTree.FinishEntries(FIndex);
+  FIndex.MatchTrees(FRepo.Objects, NewTree);
+  FIndex.ClearUndo;
 end;
 
 procedure TCheckout.Force(const NewTree: TOid);
@@ -402,7 +520,10 @@ begin
   end;
   FTree.FinishEntries(FIndex);
   if FSparse <> nil then
+  begin
     ApplySparse;
+    WarnLeft;
+  end;
   FIndex.MatchTrees(FRepo.Objects, NewTree);
   FIndex.ClearUndo;
 end;

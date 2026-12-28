@@ -407,6 +407,19 @@ procedure TStatus.OperationLines;
 begin
   var HasConflicts := Length(Index.UnmergedPaths) > 0;
   case CurrentOperation(FRepo) of
+    TOperation.None:
+      // Between two commits of a sequence
+      if IsFile(FRepo.GitPath('sequencer/todo')) then
+      begin
+        var Name := 'cherry-pick';
+        if ReadText(FRepo.GitPath('sequencer/todo')).StartsWith('revert') then
+          Name := 'revert';
+        EmitLine(Name.Substring(0, 1).ToUpper + Name.Substring(1) + ' currently in progress.');
+        EmitLine('  (run "git ' + Name + ' --continue" to continue)');
+        EmitLine('  (use "git ' + Name + ' --skip" to skip this patch)');
+        EmitLine('  (use "git ' + Name + ' --abort" to cancel the ' + Name + ' operation)');
+        EmitLine('');
+      end;
     TOperation.Merging: MergeLines(HasConflicts);
     TOperation.CherryPicking, TOperation.Reverting:
     begin

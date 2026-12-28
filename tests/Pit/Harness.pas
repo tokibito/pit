@@ -78,6 +78,7 @@ type
     // Compares the standard output too
     CompareOutput: Boolean;
     CompareReflogs: Boolean;
+    IgnoreEmptyFolders: Boolean;
     constructor Create; overload;
     constructor Create(const InitArgs: TArray<string>); overload;
     // Runs the same command with both and compares the results. Returns the one of git.
@@ -108,6 +109,8 @@ type
     procedure CheckPatch;
     function Has(const Name: string): Boolean;
     property Sandbox: TSandbox read FSandbox;
+    // Adds a line to the history, for what is done without these methods
+    procedure Remember(const Line: string);
     // What was done, as a shell script
     property History: TArray<string> read FHistory;
   end;
@@ -400,7 +403,10 @@ begin
   var Line := 'git';
   for var Item in Args do
     Line := Line + ' ' + ShellQuote(Item);
-  FHistory := FHistory + [Line];
+  if Input <> '' then
+    FHistory := FHistory + ['printf %s ' + ShellQuote(Input) + ' | ' + Line]
+  else
+    FHistory := FHistory + [Line];
   Result := FSandbox.Git(GitSide, Args, Input);
   var Mine := FSandbox.Pit(PitSide, Args, Input);
   if (Result.Code = 0) <> (Mine.Code = 0) then
@@ -441,6 +447,11 @@ begin
       ];
   FSandbox.WriteBytes(GitSide + '/' + Name, Contents);
   FSandbox.WriteBytes(PitSide + '/' + Name, Contents);
+end;
+
+procedure TPair.Remember(const Line: string);
+begin
+  FHistory := FHistory + [Line];
 end;
 
 procedure TPair.Write(const Name, Contents: string);
@@ -589,6 +600,10 @@ begin
       begin
         var Lines := FSandbox.Tool('find', Side, Listing).Output.Split([#10]);
         TArray.Sort<string>(Lines);
+        if IgnoreEmptyFolders then
+          for var I := High(Lines) downto 0 do
+            if Lines[I].EndsWith('/') then
+              Delete(Lines, I, 1);
         Result := string.Join(#10, Lines);
       end;
   Check('files', SortedListing(GitSide), SortedListing(PitSide));

@@ -98,6 +98,7 @@ uses
   Pit.Format,
   Pit.History,
   Pit.Output,
+  Pit.Refs,
   Pit.Revisions,
   System.Generics.Collections,
   System.Hash,
@@ -224,6 +225,12 @@ begin
     TTodoVerb.Exec, TTodoVerb.SetLabel, TTodoVerb.Reset, TTodoVerb.UpdateRef:
     begin
       Result.Text := Rest;
+      Name := TakeWord(Rest);
+      if (Result.Verb = TTodoVerb.SetLabel) and
+          (Name.StartsWith('#') or not IsValidRefName('refs/rewritten/' + Name)) then
+        Error := '''' + Name + ''' is not a valid label';
+      if (Result.Verb = TTodoVerb.UpdateRef) and not Name.StartsWith('refs/') then
+        Error := 'update-ref requires a fully qualified refname e.g. refs/heads/' + Name;
       Exit;
     end;
     TTodoVerb.Fixup, TTodoVerb.Merge:

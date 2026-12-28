@@ -752,7 +752,7 @@ function RunReset(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'soft mixed hard keep q|quiet p|patch recurse-submodules=? no-recurse-submodules'
+    'soft mixed hard keep merge q|quiet p|patch recurse-submodules=? no-recurse-submodules'
   );
   var Repo := Context.Repo;
   var Names := Args.Free;
@@ -773,14 +773,15 @@ begin
   var Paths := Names + Args.AfterDashes;
   if Args.Has('patch') then
   begin
-    if Args.Has('soft') or Args.Has('mixed') or Args.Has('hard') or Args.Has('keep') then
+    if Args.Has('soft') or Args.Has('mixed') or Args.Has('hard') or Args.Has('keep') or
+        Args.Has('merge') then
       raise EPit.Create('options ''--patch'' and ''--{hard,mixed,soft}'' cannot be used together');
     Exit(RunResetPatch(Repo, Target, Paths));
   end;
   Result := 0;
   if Length(Paths) > 0 then
   begin
-    var Kinds: TArray<string> := ['soft', 'hard', 'keep'];
+    var Kinds: TArray<string> := ['soft', 'hard', 'keep', 'merge'];
     for var Kind in Kinds do
       if Args.Has(Kind) then
         raise EPit.CreateFmt('Cannot do %s reset with paths.', [Kind]);
@@ -855,6 +856,8 @@ begin
       end;
       Checkout.ResetIndex(NewTree);
     end
+    else if Args.Has('merge') then
+      Checkout.Unstage(NewTree, 'Could not reset index file to revision ''' + Target + '''.')
     else if Args.Has('hard') then
       Checkout.Force(NewTree)
     else
@@ -863,7 +866,8 @@ begin
     Index.Save;
     if Recursing then
       MoveSubmodules(Repo, Args.Has('hard'));
-    if not Args.Has('hard') and not Args.Has('keep') and not Args.Has('quiet') then
+    if not Args.Has('hard') and not Args.Has('keep') and not Args.Has('merge') and
+        not Args.Has('quiet') then
       ShowUnstaged(Checkout.Tree, Index);
   end;
   if not NewId.IsZero then

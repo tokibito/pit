@@ -35,6 +35,7 @@ uses
   Pit.Repo,
   Pit.Rerere,
   Pit.Revisions,
+  Pit.Sparse,
   Pit.Stash,
   Pit.Status,
   Pit.Trailers,
@@ -244,6 +245,13 @@ begin
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   CheckOptions(Args);
+  if Args.Get('fixup').StartsWith('reword:') and
+      (Args.Has('patch') or Args.Has('interactive') or Args.Has('all') or Args.Has('include') or
+      Args.Has('only')) then
+    raise EPit.Create(
+      'reword option of ''--fixup'' and ''--patch/--interactive/--all/--include/--only'' ' +
+          'cannot be used together'
+    );
   if Args.Has('patch') or Args.Has('interactive') then
     Exit(CommitChosen(Context, Args));
   var Melt := MeltingOf(Repo, Args);
@@ -353,7 +361,10 @@ begin
       for var Item in FlattenTree(Repo.Objects, Repo.HeadTree) do
       begin
         Spec.Matches(Item.Path);
-        Partial.Put(MakeEntry(Item.Path, Item.Mode, Item.Id));
+        var Entry := MakeEntry(Item.Path, Item.Mode, Item.Id);
+        var Known: TIndexEntry;
+        Entry.SkipWorktree := Index.TryGet(Item.Path, Known) and Known.SkipWorktree;
+        Partial.Put(Entry);
       end;
     end;
     for var Entry in Index.Entries do
@@ -372,7 +383,14 @@ begin
     end;
   end
   else if Args.Has('all') then
-    UpdateTracked(Repo, Index, Tree, TPathSpec.Create(Repo, []), Silent);
+    UpdateTracked(
+      Repo,
+      Index,
+      Tree,
+      TPathSpec.Create(Repo, []),
+      Silent,
+      TSparseGuard.Create(Repo, Index, False)
+    );
   var Committed := Index;
   if Partial <> nil then
     Committed := Partial;
