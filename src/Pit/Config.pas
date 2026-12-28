@@ -49,7 +49,8 @@ type
     procedure LoadScope(const Path, Scope: string);
     // Reads the global files, then the one of the repository, which may be empty, and then what
     // the environment and the command line have
-    procedure LoadAll(const LocalPath: string);
+    // GitDir is the one of a linked work tree, which can have its own file too
+    procedure LoadAll(const LocalPath: string; const GitDir: string = '');
     procedure LoadParameters;
     // `-c name=value`
     procedure Override(const Key, Value: string);
@@ -491,13 +492,20 @@ begin
   FScope := 'local';
   if FLocalPath <> '' then
     LoadFile(FLocalPath);
+  if (FGitDir <> '') and GetBool('extensions.worktreeconfig', False) then
+  begin
+    FScope := 'worktree';
+    LoadFile(FGitDir + '/config.worktree');
+  end;
   LoadParameters;
 end;
 
-procedure TConfig.LoadAll(const LocalPath: string);
+procedure TConfig.LoadAll(const LocalPath, GitDir: string);
 begin
   FLocalPath := LocalPath;
-  FGitDir := ParentOf(LocalPath);
+  FGitDir := GitDir;
+  if FGitDir = '' then
+    FGitDir := ParentOf(LocalPath);
   if (Base = '') and (NameOf(FGitDir) = '.git') then
     Base := ParentOf(FGitDir);
   LoadFiles;

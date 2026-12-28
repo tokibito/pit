@@ -52,7 +52,7 @@ procedure RunExternalDiff(
   const Command, Path: string;
   const OldData, NewData: TBytes;
   const OldId, NewId: TOid;
-  OldMode, NewMode, Counter, Total: Integer
+  OldMode, NewMode, Total: Integer
 );
 
 // The rules of core.whitespace and the attribute, as in the configuration
@@ -66,6 +66,7 @@ implementation
 uses
   Pit.Attributes,
   Pit.Config,
+  Pit.Convert,
   Pit.Files,
   Pit.Merge,
   Pit.Objects,
@@ -161,56 +162,92 @@ end;
 // tests/Pit/Drivers_test.pas.
 function BuiltInHeading(const Name: string; out IgnoreCase: Boolean): string;
 const
-  Control = '!^\s*(?:if|else|for|while|do|switch|case|return|throw|catch|new)\b'#10;
+  Control = '!^\s*(?:if|else|for|foreach|while|do|switch|return|throw|catch|new|using)\b'#10;
 begin
-  IgnoreCase := (Name = 'ada') or (Name = 'css') or (Name = 'fortran') or (Name = 'fountain');
+  IgnoreCase := (Name = 'ada') or (Name = 'css') or (Name = 'fortran') or (Name = 'fountain') or
+      (Name = 'html');
   Result := '';
   case Name of
-    'ada': Result := '^\s*((?:procedure|function|package|protected|task)\b.*)$';
-    'bash': Result := '^\s*((?:function\s+\w+|\w+\s*\(\s*\)).*)$';
-    'bibtex': Result := '^\s*(@\w+\s*\{?\s*[^\s,{}]*)';
-    'cpp': Result := '!^\s*\w+\s*:(?!:)'#10'^((?:::\s*)?[A-Za-z_].*)$';
+    'ada':
+      Result := '!\bis\s+new\b'#10 +
+          '!\brenames\b'#10 +
+          '^\s*((?:procedure|function|package|protected|task)\b.*)$';
+    'bash':
+      Result := '^\s*(\w+\s*\(\s*\))'#10 +
+          '^\s*(function\s+\w+\s*(?:\(\s*\)\s*)?[{(\[].*)$';
+    'bibtex':
+      Result := '^\s*(@\w+\s*\{?\s*[^\s,{}]*)';
+    'cpp':
+      Result := '!^\s*\w+:\s*(?:$|//|/\*)'#10 +
+          '^((?:::\s*)?[A-Za-z_].*)$';
     'csharp':
       Result := Control +
-          '^\s*((?:\w+\s+)*(?:class|interface|struct|enum|record|namespace)\s.*)$'#10 +
-          '^\s*((?:[\w.<>\[\],?]+\s+)+[\w.<>]+\s*\([^;]*)$';
-    'css': Result := '![:;]\s*$'#10'^([.#@:\[]?\w.*)$';
-    'dts': Result := '![;=]'#10'^\s*((?:/|&|\w).*)$';
+          '^\s*((?:\w+\s+)*(?:class|interface|struct|enum|record)\s.*)$'#10 +
+          '^\s*(namespace\s.*)$'#10 +
+          '^\s*((?:[\w.<>\[\]]+\s+)+[\w.<>]+\s*\(.*\))\s*$'#10 +
+          '^\s*((?:(?:public|private|protected|internal|static|virtual|override|sealed|ab' +
+          'stract)\s+)+[\w.<>\[\]]+\s+\w+)\s*$';
+    'css':
+      Result := '![:;]\s*$'#10 +
+          '^([.#@:\[]?\w.*)$';
+    'dts':
+      Result := '![;=]'#10 +
+          '^\s*((?:/\s*\{|&?[A-Za-z_]).*)$';
     'elixir':
-      Result := '^\s*((?:def|defp|defmodule|defmacro|defmacrop|defimpl|defprotocol|test)\s.*)$';
+      Result := '^\s*((?:def|defp|defmodule|defmacro|defimpl|defprotocol|test)\s.*)$';
     'fortran':
-      Result := '!^(?:c|\*|\s*!)'#10'!^\s*module\s+procedure\b'#10 +
-          '^\s*((?:[\w()*=]+\s+)*(?:program|module|subroutine|function|block\s+data)\s+\w.*)$';
-    'fountain': Result := '^((?:\.\w|(?:int|ext|est|i/e)[. /]).*)$';
-    'golang': Result := '^\s*(func\b.*)$'#10'^\s*(type\s.*\b(?:struct|interface)\b.*)$';
-    'html': Result := '^\s*(<h[1-6].*)$';
+      Result := '!^[c*]'#10 +
+          '!^\s*!'#10 +
+          '!^\s*module\s+procedure\b'#10 +
+          '^\s*((?:[\w()*]+\s+)*(?:program|module|subroutine|function|block\s+data)\s+\w.' +
+          '*)$';
+    'fountain':
+      Result := '^((?:\.[^.]|(?:int|ext|est|i/e)[./ ]).*)$';
+    'golang':
+      Result := '^\s*(func.*)$'#10 +
+          '^\s*(type\s.*(?:struct|interface)\s*\{?)';
+    'html':
+      Result := '^\s*(<h[1-6](?:\s.*)?>.*)$';
     'java':
-      Result := Control + '^\s*((?:[\w-]+\s+)*(?:class|interface|enum|record)\s.*)$'#10 +
+      Result := '!^\s*(?:if|for|while|do|switch|return|throw|catch|new)\b'#10 +
+          '^\s*((?:[\w-]+\s+)*(?:class|interface|enum|record)\s.*)$'#10 +
           '^\s*((?:[\w.<>\[\],?&]+\s+)+\w+\s*\([^;]*)$';
-    'kotlin': Result := '^\s*((?:\w+\s+)*(?:fun|class|interface)\s.*)$';
-    'markdown': Result := '^( {0,3}#{1,6}\s.*)$';
-    'matlab': Result := '^\s*((?:function|classdef)\s.*)$'#10'^((?:%%|##)\s.*)$';
+    'kotlin':
+      Result := '^\s*((?:\w+\s+)*(?:fun|class|interface)\s.*)$';
+    'markdown':
+      Result := '^( {0,3}#{1,6}\s.*)$';
+    'matlab':
+      Result := '^\s*((?:function|classdef)\s.*)$'#10 +
+          '^((?:%%%?|##)\s.*)$';
     'objc':
       Result := Control +
-          '^\s*([-+]\s*\(.*)$'#10'^(@(?:interface|implementation|protocol)\s.*)$'#10 +
+          '^\s*([-+]\s*\([^)]*\)\s*\w.*)$'#10 +
+          '^(@(?:interface|implementation|protocol)\s.*)$'#10 +
           '^\s*((?:\w+\s+)+\w+\s*\([^;]*)$';
     'pascal':
-      Result := '^((?:class\s+)?(?:procedure|function|constructor|destructor)\b.*)$'#10 +
-          '^((?:interface|implementation|initialization|finalization)\b.*)$'#10 +
+      Result := '^((?:(?:class\s+)?(?:procedure|function)|constructor|destructor|interface|impl' +
+          'ementation|initialization|finalization).*)$'#10 +
           '^(.*=\s*(?:class|record)\b.*)$';
-    'perl': Result :=
-        '^(package\s.*)$'#10'^(sub\s[^;]*)$'#10'^(=head\d\s.*)$'#10'^((?:BEGIN|END)\b.*)$';
+    'perl':
+      Result := '^package\s.*'#10 +
+          '^sub\s+[\w:'']+\s*(\([^)]*\))?\s*(?::[^;#{]*)?\{?\s*(?:#.*)?$'#10 +
+          '^(BEGIN|END|INIT|CHECK|UNITCHECK|AUTOLOAD|DESTROY)\s*\{?\s*(?:#.*)?$'#10 +
+          '^=head\d\s.*';
     'php':
-      Result := '^\s*((?:\w+\s+)*function\b.*)$'#10 +
-          '^\s*((?:(?:final|abstract)\s+)*(?:class|interface|trait|enum)\b.*)$';
-    'python': Result := '^\s*((?:class|def|async\s+def)\s.*)$';
-    'ruby': Result := '^\s*((?:class|module|def)\s.*)$';
+      Result := '^\s*((?:(?:public|protected|private|static|abstract|final)\s+)*function.*)$'#10 +
+          '^\s*((?:(?:final|abstract)\s+)?(?:class|interface|trait|enum).*)$';
+    'python':
+      Result := '^\s*((?:class|def|async\s+def)\s.*)$';
+    'ruby':
+      Result := '^\s*((?:class|module|def)\s.*)$';
     'rust':
-      Result :=
-          '^\s*((?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern(?:\s+"[^"]*")?)\s+)*' +
-          '(?:struct|enum|union|mod|trait|fn|impl|macro_rules!)[<\s][^;]*)$';
-    'scheme': Result := '^\s*(\((?:def|library|module|struct|class).*)$';
-    'tex': Result := '^(\\(?:part|chapter|(?:sub)*section)\*?\{.*)$';
+      Result := '^\s*((?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern\s+"[^"]*")\s+)?(' +
+          '?:struct|enum|union|mod|trait|fn|impl|macro_rules!)[<\s][^;]*)$';
+    'scheme':
+      Result := '^\s*(\((?:define|def(?:struct|method|record)?|(?:library|module|struct|class)\' +
+          '*?)[\s-].*)$';
+    'tex':
+      Result := '^(\\(?:part|chapter|(?:sub)*section)\*?\{.*)$';
   end;
 end;
 
@@ -284,6 +321,7 @@ end;
 
 var
   TempCount: Integer;
+  ExternalCount: Integer;
 
 // A file with the contents that has the name of the path at its end
 function TempFileFor(const Path: string; const Data: TBytes): string;
@@ -310,11 +348,7 @@ begin
       Command.Dir(Repo.WorkTree);
     var Output := Command.Stdin(TStdio.Null).Stderr(TStdio.Inherit).Output(False);
     if not Output.Status.Success then
-    begin
-      if Output.Status.Kind = TExitKind.Exited then
-        Note('error: running ''' + Line + ''' failed: ' + Output.Status.ToString);
       raise EPit.Create('unable to read files to diff');
-    end;
     Result := Output.Stdout;
   finally
     RemoveTempFile(Temp);
@@ -386,9 +420,10 @@ procedure RunExternalDiff(
   const Command, Path: string;
   const OldData, NewData: TBytes;
   const OldId, NewId: TOid;
-  OldMode, NewMode, Counter, Total: Integer
+  OldMode, NewMode, Total: Integer
 );
 begin
+  Inc(ExternalCount);
   var Temps: TArray<string> := [];
   var Side: TFunc<Integer, TBytes, TOid, TArray<string>> :=
       function(Mode: Integer; Data: TBytes; Id: TOid): TArray<string>
@@ -409,7 +444,7 @@ begin
     var Process := ShellCommand(Command, Args);
     if Repo.WorkTree <> '' then
       Process.Dir(Repo.WorkTree);
-    Process.Env('GIT_DIFF_PATH_COUNTER', Counter.ToString);
+    Process.Env('GIT_DIFF_PATH_COUNTER', ExternalCount.ToString);
     Process.Env('GIT_DIFF_PATH_TOTAL', Total.ToString);
     Process.Env('GIT_PREFIX', Repo.Prefix);
     if RunShown(Process) <> 0 then
@@ -478,7 +513,10 @@ begin
     begin
       Result.Conflicts := 1;
       if (Status.Kind = TExitKind.Signaled) or (Status.Code > 128) then
-        raise EPit.CreateError('Failed to execute internal merge');
+        raise EPit.CreateError(
+          'failed to execute internal merge'#10'Merge with strategy ort failed.',
+          2
+        );
     end;
     Result.Contents := ReadFile(JoinPath(Folder, Files[1]));
   finally
@@ -489,6 +527,18 @@ end;
 
 procedure AttachMergeDrivers(const Repo: TRepo);
 begin
+  StoreAgain :=
+      function(const Path: string; const Data: TBytes): TBytes
+      begin
+        var Converter := ConverterOf(Repo);
+        var WasOn := Converter.Renormalize;
+        Converter.Renormalize := True;
+        try
+          Result := Converter.ToStored(Path, Converter.ToWork(Path, Data, TOid.Zero));
+        finally
+          Converter.Renormalize := WasOn;
+        end;
+      end;
   MergeDriver :=
       function(
         const Path: string;

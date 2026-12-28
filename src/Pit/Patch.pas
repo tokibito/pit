@@ -92,6 +92,8 @@ type
     KnownId: TFunc<string, Boolean>;
     // In the patches of merges, also changes that are as in one of the parents (`-c`)
     AllCombined: Boolean;
+    // How submodules are shown: short, log or diff
+    Submodule: string;
     class function Default: TShowOptions; static;
     function HasAny: Boolean;
     // Without colors when there are none
@@ -104,8 +106,9 @@ type
   TContents = record
     Old, New: TBytes;
     Driver: TDiffDriver;
-    // Among the files that are shown, from 1
-    Position, Total: Integer;
+    Total: Integer;
+    // The new version is a file of the work tree
+    IsFile: Boolean;
   end;
 
 // What a change is about. The readers give contents that are not in the object database, or are nil
@@ -123,6 +126,17 @@ procedure ShowChanges(
   // Shows the patch of an unmerged path
   const Combined: TProc<TChange> = nil
 );
+
+type
+  TSubmoduleViewer = procedure(
+    const Repo: TRepo;
+    const Change: TChange;
+    const Options: TShowOptions
+  );
+
+var
+  // Shows a submodule as log or diff. Set by the unit that knows submodules
+  ShowSubmodule: TSubmoduleViewer;
 
 // `create mode`, `rename` and so on, as commit and merge show them
 procedure ShowSummary(const Changes: TArray<TChange>);
@@ -179,6 +193,7 @@ begin
   Result.OldPrefix := 'a/';
   Result.NewPrefix := 'b/';
   Result.SpaceMarks := '+';
+  Result.Submodule := 'short';
 end;
 
 function TShowOptions.Paint(const Slot, Text: string): string;
@@ -204,11 +219,14 @@ begin
       Quiet or Check or DirStat;
 end;
 
-function SubmoduleText(const Id: TOid): TBytes;
+function SubmoduleText(const Id: TOid; IsDirty: Boolean = False): TBytes;
 begin
   if Id.IsZero then
     Exit([]);
-  Result := BytesOf('Subproject commit ' + Id.ToHex + NewLine);
+  var Text := 'Subproject commit ' + Id.ToHex;
+  if IsDirty then
+    Text := Text + '-dirty';
+  Result := BytesOf(Text + NewLine);
 end;
 
 function LoadContents(
@@ -226,10 +244,13 @@ begin
   else if (Change.OldMode <> 0) and not Change.OldId.IsZero then
     Result.Old := Repo.Objects.ReadBlob(Change.OldId);
   if Change.NewMode = ModeSubmodule then
-    Result.New := SubmoduleText(Change.NewId)
+    Result.New := SubmoduleText(Change.NewId, (Change.Dirt and not DirtCommits) <> 0)
   else if Change.NewMode <> 0 then
     if Assigned(ReadNew) then
-      Result.New := ReadNew(Change)
+    begin
+      Result.New := ReadNew(Change);
+      Result.IsFile := True;
+    end
     else if not Change.NewId.IsZero then
       Result.New := Repo.Objects.ReadBlob(Change.NewId);
 end;
@@ -628,6 +649,9 @@ begin
     External := Repo.Config.Get('diff.external');
   if External <> '' then
   begin
+    var NewId := Change.NewId;
+    if Contents.IsFile then
+      NewId := TOid.Zero;
     RunExternalDiff(
       Repo,
       External,
@@ -635,13 +659,24 @@ begin
       Contents.Old,
       Contents.New,
       Change.OldId,
-      Change.NewId,
+      NewId,
       Change.OldMode,
       Change.NewMode,
-      Contents.Position,
       Contents.Total
     );
     Exit;
+  end;
+  // A program that fails ends the command before the header
+  var Old := Contents.Old;
+  var New := Contents.New;
+  var IsConverted := not Options.NoTextConv and (Contents.Driver.TextConv <> '') and
+      (Change.OldMode <> ModeLink) and (Change.NewMode <> ModeLink);
+  if IsConverted and (Change.OldId <> Change.NewId) then
+  begin
+    if Change.OldMode <> 0 then
+      Old := ConvertToText(Repo, Contents.Driver, Old, Change.OldId);
+    if Change.NewMode <> 0 then
+      New := ConvertToText(Repo, Contents.Driver, New, Change.NewId);
   end;
   var OldPath := Change.OldPath;
   var NewPath := Change.Path;
@@ -695,25 +730,14 @@ begin
       end;
   if Change.IsRewrite then
     Header := Header + ['dissimilarity index ' + Change.Score.ToString + '%'];
-  if Change.OldId = Change.NewId then
+  var IsDirtyOnly := Change.OldId = Change.NewId;
+  if IsDirtyOnly and ((Change.Dirt = 0) or (Change.NewMode <> ModeSubmodule)) then
   begin
     EmitHeader();
     Exit;
   end;
-  var Old := Contents.Old;
-  var New := Contents.New;
-  var BinaryFiles := False;
-  if Options.NoTextConv or (Contents.Driver.TextConv = '') or (Change.OldMode = ModeLink) or
-      (Change.NewMode = ModeLink) then
-    BinaryFiles := not Options.AsText and
-        (Contents.Driver.IsBinary(Old) or Contents.Driver.IsBinary(New))
-  else
-  begin
-    if Change.OldMode <> 0 then
-      Old := ConvertToText(Repo, Contents.Driver, Old, Change.OldId);
-    if Change.NewMode <> 0 then
-      New := ConvertToText(Repo, Contents.Driver, New, Change.NewId);
-  end;
+  var BinaryFiles := not IsConverted and not Options.AsText and
+      (Contents.Driver.IsBinary(Old) or Contents.Driver.IsBinary(New));
   var Line := 'index ';
   if Options.FullIndex or Options.Binary and BinaryFiles then
     Line := Line + Change.OldId.ToHex + '..' + Change.NewId.ToHex
@@ -722,7 +746,8 @@ begin
         ShownId(Repo, Options, Change.NewId);
   if Change.OldMode = Change.NewMode then
     Line := Line + ' ' + IntToOctal(Change.NewMode);
-  Header := Header + [Line];
+  if not IsDirtyOnly then
+    Header := Header + [Line];
   var OldSide := '/dev/null';
   if Change.OldMode <> 0 then
     OldSide := SideName(Options.OldPrefix, OldPath);
@@ -763,6 +788,13 @@ procedure ShowPatch(
   const Options: TShowOptions
 );
 begin
+  if (Options.Submodule <> 'short') and (Change.Status <> 'U') and
+      ((Change.OldMode = ModeSubmodule) or (Change.NewMode = ModeSubmodule)) and
+      Assigned(ShowSubmodule) then
+  begin
+    ShowSubmodule(Repo, Change, Options);
+    Exit;
+  end;
   if Change.Status <> 'T' then
   begin
     ShowOnePatch(Repo, Change, Contents, Options);
@@ -1291,11 +1323,11 @@ begin
   if Options.Patch or NeedsStat then
   begin
     SetLength(Loaded, Length(Changes));
+    PrefetchChanges(Repo.Objects, Changes, not Assigned(ReadNew));
     for var I := 0 to High(Changes) do
       if Changes[I].Status <> 'U' then
       begin
         Loaded[I] := LoadContents(Repo, Changes[I], ReadNew, Options.ReadOld);
-        Loaded[I].Position := I + 1;
         Loaded[I].Total := Length(Changes);
       end;
   end;

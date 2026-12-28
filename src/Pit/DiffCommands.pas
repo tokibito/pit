@@ -36,13 +36,17 @@ uses
   System.SysUtils;
 
 // The tracked files as they are in the work tree
-function WorkTreeFiles(const Repo: TRepo; const Index: TIndex; const Tree: TWorkTree): TArray<
-  TFileEntry
->;
+function WorkTreeFiles(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const Tree: TWorkTree;
+  // Of the work tree since the index
+  const Changes: TArray<TChange>
+): TArray<TFileEntry>;
 begin
   var Changed := TDictionary<string, TChange>.Create;
   try
-    for var Change in Tree.Changes(Index, nil, False) do
+    for var Change in Changes do
       Changed.Add(Change.Path, Change);
     var Files := TVec<TFileEntry>.Create;
     for var Entry in Index.Entries do
@@ -133,6 +137,23 @@ begin
     var Entry: TIndexEntry;
     if not Index.TryGetStage(Path, Stage, Entry) then
       Exit(False);
+    if Entry.Mode = ModeSubmodule then
+    begin
+      // Without its commit there is nothing to compare
+      EmitLine(Options.Paint('diff.meta', 'diff --cc ' + QuotePath(Path)));
+      var Other: TIndexEntry;
+      Index.TryGetStage(Path, 3, Other);
+      EmitLine(
+        Options.Paint(
+          'diff.meta',
+          'index ' + ShownId(Repo, Options, Entry.Id) + ',' + ShownId(Repo, Options, Other.Id) +
+              '..' + ShownId(Repo, Options, TOid.Zero)
+        )
+      );
+      EmitLine(Options.Paint('diff.meta', '--- ' + QuotePath(Options.OldPrefix + Path)));
+      EmitLine(Options.Paint('diff.meta', '+++ ' + QuotePath(Options.NewPrefix + Path)));
+      Exit(True);
+    end;
     var Parent := Default(TParentFile);
     Parent.Mode := Entry.Mode;
     Parent.Id := Entry.Id;
@@ -199,7 +220,8 @@ function WithContents(const Changes: TArray<TChange>): TArray<TChange>;
 begin
   var Kept := TVec<TChange>.Create;
   for var Change in Changes do
-    if (Change.OldId <> Change.NewId) or (Change.OldMode <> Change.NewMode) then
+    if (Change.OldId <> Change.NewId) or (Change.OldMode <> Change.NewMode) or
+        (Change.Dirt <> 0) then
       Kept.Add(Change);
   Result := Kept.ToArray;
 end;
@@ -451,11 +473,19 @@ begin
   SortChanges(Result);
 end;
 
-function ReaderFor(const Repo: TRepo; const Tree: TWorkTree): TContentReader;
+function ReaderFor(
+  const Repo: TRepo;
+  const Tree: TWorkTree;
+  const Index: TIndex = nil
+): TContentReader;
 begin
   Result :=
       function(const Change: TChange): TBytes
       begin
+        // One that is left out of the work tree counts as unchanged
+        var Entry: TIndexEntry;
+        if (Index <> nil) and Index.TryGet(Change.Path, Entry) and Entry.SkipWorktree then
+          Exit(Repo.Objects.ReadBlob(Entry.Id));
         Result := Tree.ReadContents(Change.Path, StateOf(Repo.FullPath(Change.Path)));
       end;
 end;
@@ -547,18 +577,43 @@ begin
   Result := Finish(Repo, Args, Changes, Shown, Reader);
 end;
 
-// Tells which files of the work tree are as in the index, so that the names of their objects are
-// known
-function CleanFiles(const Tree: TWorkTree; const Index: TIndex): TFunc<string, Boolean>;
+// What is different in the work tree since a tree. KnownId tells which files are as in the index, so
+// that the names of their objects are known
+function ChangesSince(
+  const Repo: TRepo;
+  const OldFiles: TArray<TFileEntry>;
+  const Index: TIndex;
+  const Tree: TWorkTree;
+  out KnownId: TFunc<string, Boolean>
+): TArray<TChange>;
 begin
-  var Dirty: TArray<string> := [];
-  for var Change in Tree.Changes(Index, nil, False) do
-    Dirty := Dirty + [Change.Path];
-  Dirty := Dirty + Index.UnmergedPaths;
-  Result :=
+  var Changes := Tree.Changes(Index, nil, False);
+  var Files := WorkTreeFiles(Repo, Index, Tree, Changes);
+  Result := DiffFiles(OldFiles, Files);
+  var Dirty := THashSet<string>.Create;
+  for var Path in Index.UnmergedPaths do
+    Dirty.Add(Path);
+  for var Item in Changes do
+  begin
+    Dirty.Add(Item.Path);
+    if Item.Dirt = 0 then
+      Continue;
+    // A submodule with changes of its own, which can have the commit the tree has
+    var IsKnown := False;
+    for var I := 0 to High(Result) do
+      if Result[I].Path = Item.Path then
+      begin
+        Result[I].Dirt := Item.Dirt;
+        IsKnown := True;
+      end;
+    if not IsKnown then
+      Result := Result + [Item];
+  end;
+  SortChanges(Result);
+  KnownId :=
       function(Path: string): Boolean
       begin
-        Result := not TArray.Contains<string>(Dirty, Path);
+        Result := not Dirty.Contains(Path);
       end;
 end;
 
@@ -743,7 +798,8 @@ begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   var Tree := TWorkTree.Create(Repo);
   Tree.StoreMode := TStoreMode.Warns;
-  var Reader := ReaderFor(Repo, Tree);
+  Tree.IgnoreInSubmodules := IgnoreInSubmodules(Args);
+  var Reader := ReaderFor(Repo, Tree, Index);
   var Changes: TArray<TChange>;
   var OldTree := TOid.Zero;
   var Combined: TProc<TChange> := nil;
@@ -751,8 +807,9 @@ begin
   if Length(Trees) = 1 then
   begin
     OldTree := Trees[0];
-    Options.KnownId := CleanFiles(Tree, Index);
-    Changes := DiffFiles(FlattenTree(Repo.Objects, OldTree), WorkTreeFiles(Repo, Index, Tree));
+    var IsKnown: TFunc<string, Boolean>;
+    Changes := ChangesSince(Repo, FlattenTree(Repo.Objects, OldTree), Index, Tree, IsKnown);
+    Options.KnownId := IsKnown;
     NameSides(Repo, Args, Options, 'c/', 'w/');
   end
   else
@@ -1124,10 +1181,12 @@ begin
     );
   Repo.NeedWorkTree;
   var Tree := TWorkTree.Create(Repo);
-  var Reader := ReaderFor(Repo, Tree);
-  Options.KnownId := CleanFiles(Tree, Index);
+  Tree.IgnoreInSubmodules := IgnoreInSubmodules(Args);
+  var Reader := ReaderFor(Repo, Tree, Index);
   var OldFiles := FlattenTree(Repo.Objects, OldTree);
-  var Changes := DiffFiles(OldFiles, WorkTreeFiles(Repo, Index, Tree));
+  var IsKnown: TFunc<string, Boolean>;
+  var Changes := ChangesSince(Repo, OldFiles, Index, Tree, IsKnown);
+  Options.KnownId := IsKnown;
   if Options.Raw then
     for var Path in Index.UnmergedPaths do
       for var Item in OldFiles do
@@ -1176,7 +1235,8 @@ begin
   var Spec := TPathSpec.Create(Repo, Args.All);
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   var Tree := TWorkTree.Create(Repo);
-  var Reader := ReaderFor(Repo, Tree);
+  Tree.IgnoreInSubmodules := IgnoreInSubmodules(Args);
+  var Reader := ReaderFor(Repo, Tree, Index);
   var Changes := WithContents(Tree.Changes(Index, nil, False));
   var Shown := False;
   var Stage := 0;

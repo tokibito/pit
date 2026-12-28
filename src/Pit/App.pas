@@ -12,21 +12,30 @@ implementation
 uses
   Pit.Am,
   Pit.Apply,
+  Pit.Archive,
   Pit.Attributes,
   Pit.Base,
   Pit.Basic,
+  Pit.Bisect,
   Pit.Blame,
   Pit.Branches,
+  Pit.Bundles,
+  Pit.Clean,
   Pit.Command,
+  Pit.CommitCommand,
   Pit.Config,
   Pit.ConfigCommand,
   Pit.Convert,
+  Pit.Credentials,
   Pit.Describe,
   Pit.DiffCommands,
+  Pit.Drivers,
   Pit.FastExport,
   Pit.Files,
   Pit.FormatPatch,
+  Pit.GraphWriter,
   Pit.Grep,
+  Pit.Hooks,
   Pit.IndexCommands,
   Pit.Log,
   Pit.Mail,
@@ -34,18 +43,33 @@ uses
   Pit.Maintenance,
   Pit.Merging,
   Pit.Misc,
+  Pit.MultiPackWriter,
   Pit.Notes,
   Pit.ObjectCommands,
   Pit.Output,
   Pit.Pager,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.Promisors,
   Pit.RangeDiff,
+  Pit.Rebase,
+  Pit.RefCommands,
+  Pit.RemoteCommands,
   Pit.Remotes,
+  Pit.Repacking,
+  Pit.Repo,
+  Pit.Rerere,
   Pit.RevList,
   Pit.RevParse,
+  Pit.Serving,
   Pit.ShortLog,
   Pit.ShowBranch,
+  Pit.Signing,
+  Pit.SparseCheckout,
+  Pit.Stash,
+  Pit.SubmoduleCommands,
+  Pit.Trailers,
+  Pit.WorktreeCommands,
   Puy.OS,
   Puy.Process,
   System.Generics.Collections,
@@ -58,9 +82,15 @@ begin
   RegisterLog;
   RegisterBlame;
   RegisterGrep;
+  RegisterCommit;
   RegisterBranches;
   RegisterMerging;
   RegisterRemotes;
+  RegisterRemoteCommands;
+  RegisterPromisors;
+  RegisterCredentials;
+  RegisterServing;
+  RegisterBundles;
   RegisterMaintenance;
   RegisterPlumbing;
   RegisterAttributes;
@@ -81,6 +111,22 @@ begin
   RegisterShortLog;
   RegisterDescribe;
   RegisterNotes;
+  RegisterHooks;
+  RegisterTrailers;
+  RegisterSigning;
+  RegisterArchive;
+  RegisterRebase;
+  RegisterStash;
+  RegisterClean;
+  RegisterBisect;
+  RegisterRerere;
+  RegisterGraph;
+  RegisterMultiPack;
+  RegisterRepacking;
+  RegisterSparse;
+  RegisterRefCommands;
+  RegisterWorktreeCommands;
+  RegisterSubmoduleCommands;
 end;
 
 function UsageText: string;
@@ -159,7 +205,7 @@ begin
         if Equal <= 0 then
           raise EPit.CreateFmt('invalid config format: %s', [Value]);
         var Variable := Value.Substring(Equal + 1);
-        if not HasEnvVar(Variable) then
+        if not IsEnvSet(Variable) then
           raise EPit.CreateFmt(
             'missing environment variable ''%s'' for configuration ''%s''',
             [Variable, Value.Substring(0, Equal)]
@@ -192,8 +238,9 @@ begin
         NoPager := False;
       end;
       '--attr-source': SetAttributeSource(Value);
-      // Nothing is replaced
-      '--no-replace-objects', '--no-lazy-fetch', '--no-advice': ;
+      '--no-replace-objects': SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1');
+      '--no-lazy-fetch': SetEnvironmentVariable('GIT_NO_LAZY_FETCH', '1');
+      '--no-advice': ;
       '--exec-path':
         if HasValue then
           SetEnvironmentVariable('GIT_EXEC_PATH', Value)
@@ -384,6 +431,8 @@ function RunCommand(const Arguments: TArray<string>): Integer;
 begin
   var Context := TContext.Create;
   Context.Directory := CurrentDirectory;
+  MainContext := Context;
+  KnowSubmodules(Context);
   var ExitCode: Integer;
   var At := ReadGlobalOptions(Context, Arguments, ExitCode);
   if At < 0 then
@@ -404,6 +453,13 @@ end;
 function RunSafely(const Arguments: TArray<string>): Integer;
 begin
   RegisterAll;
+  RepoOpened :=
+      procedure(const Repo: TRepo)
+      begin
+        AttachMergeDrivers(Repo);
+        AttachReferenceHook(Repo);
+        AttachIndexHook(Repo);
+      end;
   try
     try
       Result := RunCommand(Arguments);

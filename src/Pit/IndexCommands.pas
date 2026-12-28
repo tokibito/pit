@@ -29,6 +29,7 @@ uses
   Pit.Platform,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Submodules,
   Pit.WorkTree,
   System.Generics.Collections,
   System.Math,
@@ -412,6 +413,25 @@ begin
   );
 end;
 
+// The entries of an index, and in place of submodules those of theirs
+procedure CollectEntries(const Repo: TRepo; const Prefix: string; const Found: TVec<TIndexEntry>);
+begin
+  var Modules := TSubmodules.Create(Repo);
+  for var Entry in TIndex.Create(Repo.IndexPath, Repo.WorkTree).Entries do
+  begin
+    var Module: TSubmodule;
+    if (Entry.Mode = ModeSubmodule) and Modules.TryFind(Entry.Path, Module) and
+        IsActive(Repo, Module) and IsPopulated(Repo, Entry.Path) then
+      CollectEntries(OpenSubmodule(Repo, Entry.Path), Prefix + Entry.Path + '/', Found)
+    else
+    begin
+      var Item := Entry;
+      Item.Path := Prefix + Entry.Path;
+      Found.Add(Item);
+    end;
+  end;
+end;
+
 function RunLsFiles(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -419,16 +439,33 @@ begin
     's|stage c|cached o|others u|unmerged d|deleted m|modified i|ignored k|killed ' +
         'exclude-standard z t v directory no-empty-directory empty-directory error-unmatch ' +
         'full-name deduplicate eol abbrev=? exclude|x= exclude-from|X= exclude-per-directory= ' +
-        'with-tree= format= sparse debug'
+        'with-tree= format= sparse debug resolve-undo recurse-submodules no-recurse-submodules'
   );
   var Repo := Context.Repo;
+  var Recurses := Args.Has('recurse-submodules') and not Args.Has('no-recurse-submodules');
+  if Recurses then
+  begin
+    for var Text in [
+      'others',
+      'deleted',
+      'modified',
+      'unmerged',
+      'ignored',
+      'killed',
+      'with-tree'
+    ] do
+      if Args.Has(Text) then
+        raise EPit.Create('ls-files --recurse-submodules unsupported mode');
+    if Args.Has('error-unmatch') then
+      raise EPit.Create('ls-files --recurse-submodules does not support --error-unmatch');
+  end;
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   var Spec := TPathSpec.Create(Repo, Args.All);
   var Stop: string := NewLine;
   if Args.Has('z') then
     Stop := #0;
   if Args.Has('format') then
-    for var Name in ['stage', 'others', 'killed', 't', 'v', 'eol', 'deduplicate'] do
+    for var Name in ['stage', 'others', 'killed', 't', 'v', 'eol', 'deduplicate', 'resolve-undo'] do
       if Args.Has(Name) and (Name <> 'deduplicate') then
         raise EPit.CreateError(
           '--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol',
@@ -509,16 +546,32 @@ begin
       end;
   end;
 
+  // The versions of files whose conflict is resolved, which come last
+  var Undone := '';
   var ShowsAll := Args.Has('cached') or ShowsStage or
       not (Args.Has('others') or Args.Has('deleted') or Args.Has('modified') or
-      Args.Has('killed'));
+      Args.Has('killed') or Args.Has('resolve-undo'));
+  if Args.Has('resolve-undo') then
+    for var Undo in Index.UndoEntries do
+      if InScope(Undo.Path) then
+        for var I := 0 to 2 do
+          if Undo.Modes[I] <> 0 then
+            Undone := Undone + IntToOctal(Undo.Modes[I]) + ' ' + Undo.Ids[I].ToHex + ' ' +
+                (I + 1).ToString + #9 + Name(Undo.Path) + Stop;
   if not ShowsAll and not Args.Has('deleted') and not Args.Has('modified') then
   begin
+    Emit(Undone);
     if Args.Has('error-unmatch') then
       Spec.CheckAllMatched;
     Exit(0);
   end;
   var Entries := Index.Entries;
+  if Recurses then
+  begin
+    var All := TVec<TIndexEntry>.Create;
+    CollectEntries(Repo, '', All);
+    Entries := All.ToArray;
+  end;
   if Args.Has('with-tree') then
   begin
     // Also files that are only in the tree
@@ -584,7 +637,9 @@ begin
       begin
         var Letter := 'H';
         if Entry.Stage > 0 then
-          Letter := 'M';
+          Letter := 'M'
+        else if Entry.SkipWorktree then
+          Letter := 'S';
         if Args.Has('v') and Entry.AssumeValid then
           Letters := [LowerCase(Letter)]
         else
@@ -593,6 +648,10 @@ begin
       // Where a directory has taken the place the file is not deleted but modified
       if Args.Has('deleted') and (Status = 'D') and
           not IsDirectory(Repo.FullPath(Entry.Path)) then
+        Letters := Letters + ['R']
+      else if Args.Has('deleted') and Entry.AssumeValid and not Entry.SkipWorktree and
+          not StateOf(Repo.FullPath(Entry.Path)).Exists then
+        // Also when changes are not looked for
         Letters := Letters + ['R'];
       if Args.Has('modified') and (Status <> '') then
         Letters := Letters + ['C'];
@@ -676,6 +735,7 @@ begin
   finally
     Changed.Free;
   end;
+  Emit(Undone);
   if Args.Has('error-unmatch') then
     try
       Spec.CheckAllMatched;
@@ -698,7 +758,8 @@ type
     FAdd, FRemove, FForceRemove, FReplace, FInfoOnly, FQuiet, FVerbose: Boolean;
     FIgnoreMissing, FUnmerged: Boolean;
     // 0 leaves the flag alone, 1 sets it, -1 takes it away
-    FAssume: Integer;
+    FAssume, FSkip: Integer;
+    FUnresolve: Boolean;
     // +x or -x for files without that bit in the file system
     FChangeMode: Char;
     FFailed: Boolean;
@@ -757,12 +818,20 @@ begin
     Note('Ignoring path ' + Path);
     Exit;
   end;
-  if FAssume <> 0 then
+  if FUnresolve then
+  begin
+    FIndex.Unresolve(Path);
+    Exit;
+  end;
+  if FAssume + FSkip <> 0 then
   begin
     var Entry: TIndexEntry;
     if not FIndex.TryGet(Path, Entry) then
       raise EPit.CreateFmt('Unable to mark file %s', [Path]);
-    Entry.AssumeValid := FAssume > 0;
+    if FAssume <> 0 then
+      Entry.AssumeValid := FAssume > 0;
+    if FSkip <> 0 then
+      Entry.SkipWorktree := FSkip > 0;
     FIndex.Put(Entry);
     Exit;
   end;
@@ -949,7 +1018,8 @@ begin
       Arguments,
       'add remove force-remove replace refresh really-refresh q unmerged ignore-missing ' +
           'cacheinfo index-info stdin z info-only assume-unchanged no-assume-unchanged chmod= ' +
-          'g|again index-version= verbose'
+          'g|again index-version= show-index-version skip-worktree no-skip-worktree unresolve ' +
+          'clear-resolve-undo verbose'
     );
   var WithZeros := False;
   var FromInput := False;
@@ -1009,9 +1079,24 @@ begin
       '--stdin': FromInput := True;
       '--ignore-missing': FIgnoreMissing := True;
       '--unmerged': FUnmerged := True;
-      '--ignore-submodules', '--force-write-index', '--no-skip-worktree': ;
-      '--assume-unchanged': FAssume := 1;
-      '--no-assume-unchanged': FAssume := -1;
+      '--ignore-submodules', '--force-write-index': ;
+      '--assume-unchanged', '--no-assume-unchanged':
+      begin
+        FAssume := 1;
+        if Text.StartsWith('--no') then
+          FAssume := -1;
+        FSkip := 0;
+      end;
+      '--skip-worktree', '--no-skip-worktree':
+      begin
+        FSkip := 1;
+        if Text.StartsWith('--no') then
+          FSkip := -1;
+        FAssume := 0;
+      end;
+      '--unresolve': FUnresolve := True;
+      '--clear-resolve-undo': FIndex.ClearUndo;
+      '--show-index-version': EmitLine(FIndex.Version.ToString);
       '--chmod=+x': FChangeMode := '+';
       '--chmod=-x': FChangeMode := '-';
       '--refresh': Refresh(False);
@@ -1031,22 +1116,31 @@ begin
             UpdatePath(Change.Path);
       end;
     else
-      if Text.StartsWith('--index-version') then
-        raise EPit.CreateError('unknown option `index-version''', 129);
+      if (Text = '--index-version') and (I < Length(Arguments)) or
+          Text.StartsWith('--index-version=') then
+      begin
+        var Value := Text.Substring(Length('--index-version='));
+        if Text = '--index-version' then
+        begin
+          Value := Arguments[I];
+          Inc(I);
+        end;
+        var Version := StrToIntDef(Value, 0);
+        if (Version < 2) or (Version > 4) then
+          raise EPit.CreateFmt('index-version %d not in range: 2..4', [Version]);
+        if FVerbose then
+          EmitLine(
+            'index-version: was ' + FIndex.Version.ToString + ', set to ' + Version.ToString
+          );
+        FIndex.Version := Version;
+        Continue;
+      end;
       raise EPit.CreateError('unknown option `' + Text.TrimLeft(['-']) + '''', 129);
     end;
   end;
   if FromInput then
     for var Item in InputItems(WithZeros) do
-    begin
-      var Path := Item;
-      if Path.StartsWith('"') and not WithZeros then
-      begin
-        var At := 1;
-        Path := UnquoteName(Path, At);
-      end;
-      UpdatePath(RepoPath(FRepo, Path));
-    end;
+      UpdatePath(RepoPath(FRepo, Item));
   FIndex.Save;
   Result := Ord(FFailed);
 end;
@@ -1538,11 +1632,6 @@ begin
     for var Name in Names do
     begin
       var Path := Name;
-      if Path.StartsWith('"') and Args.Has('stdin') and not Args.Has('z') then
-      begin
-        var At := 1;
-        Path := UnquoteName(Path, At);
-      end;
       CheckOut(RepoPath(Repo, Path));
     end;
   end;
@@ -1579,6 +1668,9 @@ begin
         Exit(128);
       end;
   var Tree := WriteTreeOf(Index, Repo.Objects);
+  // Keeps the names of the trees
+  if Index.HasNewTrees then
+    Index.SaveRefreshed;
   if Args.Get('prefix') <> '' then
   begin
     for var Part in Args.Get('prefix').TrimRight(['/']).Split(['/']) do

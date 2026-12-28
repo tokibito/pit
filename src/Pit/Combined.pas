@@ -325,8 +325,8 @@ begin
         else
           AddPainted(Target, Options.Colors.Start(Slot) + Marks, Options.Colors.Stop, Text);
         if (Length(Text) = 0) or (Text[High(Text)] <> 10) then
-          // This format does not tell that the file has no line break at its end
-          Target.AddText(NewLine);
+          // git does not tell about it in this format
+          Target.AddByte(10);
       end;
   var I := 0;
   while I < Starts.Count do

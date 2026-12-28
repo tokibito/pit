@@ -31,8 +31,10 @@ uses
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Submodules,
   Pit.Wild,
   Pit.WorkTree,
+  Pit.Worktrees,
   Puy.Console,
   System.Classes,
   System.Generics.Collections,
@@ -40,7 +42,10 @@ uses
 
 function RunInit(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'bare q|quiet b|initial-branch= object-format=');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'bare q|quiet b|initial-branch= object-format= ref-format='
+  );
   var Directory := Context.Directory;
   if Length(Args.Free) > 0 then
     Directory := AbsolutePath(Context.FullPath(Args.Free[0]));
@@ -48,6 +53,12 @@ begin
   var GitDir := Directory;
   if not Args.Has('bare') then
     GitDir := JoinPath(Directory, '.git');
+  var Shown := GitDir;
+  if FileExists(GitDir) then
+  begin
+    Shown := ReadGitFile(GitDir);
+    GitDir := CommonDirOf(Shown);
+  end;
   var Config := TConfig.Create;
   Config.LoadAll('');
   var Branch := Args.Get('initial-branch', Config.Get('init.defaultbranch', 'master'));
@@ -56,12 +67,33 @@ begin
   var Format := Args.Get('object-format', EnvVar('GIT_DEFAULT_HASH'));
   if Format <> '' then
     UseObjectFormat(Format);
-  var IsNew := InitRepo(GitDir, Args.Has('bare'), Branch);
+  var IsNew := not FileExists(GitDir + '/HEAD', False);
+  if IsNew then
+    InitRepo(
+      GitDir,
+      Args.Has('bare'),
+      Branch,
+      ChooseRefFormat(Args.Get('ref-format'), Config)
+    )
+  else
+  begin
+    // The settings tell what is there
+    var Wanted := ObjectFormat;
+    var Known := TRepo.Create(CommonDirOf(GitDir), Directory, '', []);
+    if (Format <> '') and (Wanted <> ObjectFormat) then
+      raise EPit.Create('attempt to reinitialize repository with different hash');
+    if Args.Has('ref-format') and
+        (ChooseRefFormat(Args.Get('ref-format'), Config) <> Known.Refs.Format) then
+      raise EPit.Create(
+        'attempt to reinitialize repository with different reference storage format'
+      );
+    InitRepo(GitDir, Args.Has('bare'), Branch, Known.Refs.Format);
+  end;
   if not Args.Has('quiet') then
     if IsNew then
       EmitLine('Initialized empty Git repository in ' + GitDir + '/')
     else
-      EmitLine('Reinitialized existing Git repository in ' + GitDir + '/');
+      EmitLine('Reinitialized existing Git repository in ' + Shown + '/');
   Result := 0;
 end;
 
@@ -175,95 +207,6 @@ begin
   Result := 0;
 end;
 
-function RunSymbolicRef(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(Context.Arguments, 'short q|quiet d|delete');
-  var Repo := Context.Repo;
-  var Names := Args.All;
-  Result := 0;
-  if Length(Names) = 2 then
-  begin
-    if (Names[0] = 'HEAD') and not Names[1].StartsWith('refs/') then
-      raise EPit.Create('Refusing to point HEAD outside of refs/');
-    Repo.Refs.SetSymbolic(Names[0], Names[1]);
-    Exit;
-  end;
-  var Target := Repo.Refs.SymbolicTarget(Names[0]);
-  if Target = '' then
-  begin
-    if Args.Has('quiet') then
-      Exit(1);
-    raise EPit.CreateFmt('ref %s is not a symbolic ref', [Names[0]]);
-  end;
-  if Args.Has('delete') then
-    Repo.Refs.Delete(Names[0])
-  else if Args.Has('short') then
-    EmitLine(ShortRefName(Target))
-  else
-    EmitLine(Target);
-end;
-
-function RunShowRef(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(
-    Context.Arguments,
-    'head heads|branches tags verify q|quiet s|hash d|dereference'
-  );
-  var Repo := Context.Repo;
-  // A closure cannot set Result
-  var Shown := False;
-  var Show: TProc<string, TOid> :=
-      procedure(Name: string; Id: TOid)
-      begin
-        Shown := True;
-        if Args.Has('quiet') then
-          Exit;
-        if Args.Has('hash') then
-          EmitLine(Id.ToHex)
-        else
-          EmitLine(Id.ToHex + ' ' + Name);
-        if Args.Has('dereference') then
-        begin
-          var Kind: TObjectKind;
-          var Size: Integer;
-          if Repo.Objects.TryHead(Id, Kind, Size) and (Kind = TObjectKind.Tag) then
-            EmitLine(Repo.Objects.Peel(Id, TObjectKind.Unknown).ToHex + ' ' + Name + '^{}');
-        end;
-      end;
-  if Args.Has('verify') then
-  begin
-    for var Name in Args.All do
-    begin
-      var Id: TOid;
-      if not (Name.StartsWith('refs/') or (Name = 'HEAD')) or not Repo.Refs.TryRead(Name, Id) then
-      begin
-        if Args.Has('quiet') then
-          Exit(1);
-        raise EPit.CreateFmt('''%s'' - not a valid ref', [Name]);
-      end;
-      Show(Name, Id);
-    end;
-    Exit(0);
-  end;
-  if Args.Has('head') and not Repo.HeadCommit.IsZero then
-    Show('HEAD', Repo.HeadCommit);
-  for var Item in Repo.Refs.List do
-  begin
-    if (Args.Has('branches') or Args.Has('tags')) and
-        not (Args.Has('branches') and Item.Name.StartsWith('refs/heads/')) and
-        not (Args.Has('tags') and Item.Name.StartsWith('refs/tags/')) then
-      Continue;
-    var Wanted := Length(Args.All) = 0;
-    for var Name in Args.All do
-      Wanted := Wanted or (Item.Name = Name) or Item.Name.EndsWith('/' + Name);
-    if Wanted then
-      Show(Item.Name, Item.Id);
-  end;
-  Result := 1;
-  if Shown then
-    Result := 0;
-end;
-
 function RunForEachRef(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -368,8 +311,6 @@ begin
   RegisterCommand('init', 'Make a repository', RunInit);
   RegisterCommand('hash-object', 'Name, and store, the contents of files', RunHashObject);
   RegisterCommand('commit-tree', 'Store a commit of a tree', RunCommitTree);
-  RegisterCommand('symbolic-ref', 'Show and change symbolic references', RunSymbolicRef);
-  RegisterCommand('show-ref', 'List references', RunShowRef);
   RegisterCommand('for-each-ref', 'List references in a format', RunForEachRef);
   RegisterCommand('merge-base', 'Find common ancestors', RunMergeBase);
   RegisterCommand('check-ignore', 'Tell which paths are ignored', RunCheckIgnore);

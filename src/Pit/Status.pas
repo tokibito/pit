@@ -23,6 +23,8 @@ type
     procedure Header(ForCommit: Boolean);
     procedure TrackingLines(const Branch: string);
     procedure OperationLines;
+    function IsSplitting(const Folder: string): Boolean;
+    procedure SubmoduleLines;
     procedure TodoLines(const Folder: string);
     procedure ShowPath(const Slot, Mark, Path: string);
     // Text in the color of `color.status.SLOT`
@@ -34,6 +36,8 @@ type
     Colors: TColors;
     Index: TIndex;
     Staged: TArray<TChange>;
+    // The commit that is made is the first one, also when it takes the place of one
+    IsFirst: Boolean;
     Unstaged: TArray<TChange>;
     Unmerged: TArray<string>;
     Untracked: TArray<string>;
@@ -45,7 +49,9 @@ type
       ShowUntracked: Boolean;
       Mode: TUntrackedMode;
       ShowIgnored: Boolean;
-      const AIndex: TIndex = nil
+      const AIndex: TIndex = nil;
+      // Which changes in submodules do not count: none, untracked, dirty or all
+      const IgnoreInSubmodules: string = ''
     );
     function HasStaged: Boolean;
     // ForCommit is set when a commit fails because there is nothing to commit
@@ -53,6 +59,15 @@ type
     // Porcelain paths are from the top of the work tree
     procedure ShowShort(WithBranch, Porcelain, WithZeros: Boolean);
   end;
+
+var
+  // Shows the commits of changed submodules. Set by the unit for them, which depends on this one
+  ShowModules: procedure(
+    const Repo: TRepo;
+    const Changes: TArray<TChange>;
+    Limit: Integer;
+    const Title: string
+  );
 
 function CurrentOperation(const Repo: TRepo): TOperation;
 // The two letters of an unmerged path, such as UU
@@ -65,6 +80,7 @@ function DetachedText(const Repo: TRepo): string;
 implementation
 
 uses
+  Pit.Config,
   Pit.Files,
   Pit.History,
   Pit.Oid,
@@ -72,6 +88,7 @@ uses
   Pit.Pack,
   Pit.Refs,
   Pit.Revisions,
+  Pit.Sparse,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -83,9 +100,9 @@ begin
     Result := TOperation.ApplyingMail
   else if IsFile(Repo.GitPath('MERGE_HEAD')) then
     Result := TOperation.Merging
-  else if IsFile(Repo.GitPath('CHERRY_PICK_HEAD')) then
+  else if Repo.Refs.Exists('CHERRY_PICK_HEAD') then
     Result := TOperation.CherryPicking
-  else if IsFile(Repo.GitPath('REVERT_HEAD')) then
+  else if Repo.Refs.Exists('REVERT_HEAD') then
     Result := TOperation.Reverting
   else
     Result := TOperation.None;
@@ -116,7 +133,8 @@ constructor TStatus.Create(
   ShowUntracked: Boolean;
   Mode: TUntrackedMode;
   ShowIgnored: Boolean;
-  const AIndex: TIndex
+  const AIndex: TIndex;
+  const IgnoreInSubmodules: string
 );
 begin
   inherited Create;
@@ -137,6 +155,8 @@ begin
   end;
   Staged := DetectRenames(ARepo.Objects, Staged);
   var Tree := TWorkTree.Create(ARepo);
+  Tree.DefaultIgnore := 'none';
+  Tree.IgnoreInSubmodules := IgnoreInSubmodules;
   Unstaged := DetectRenames(
     ARepo.Objects,
     Tree.Changes(Index, Spec, True),
@@ -268,7 +288,33 @@ begin
     EmitLine(Text);
   end;
   OperationLines;
-  if FRepo.HeadCommit.IsZero then
+  if IsFile(FRepo.GitPath('BISECT_LOG')) and IsFile(FRepo.GitPath('BISECT_START')) then
+  begin
+    var Place := ReadText(FRepo.GitPath('BISECT_START')).Trim;
+    var Id: TOid;
+    if TOid.TryParse(Place, Id) then
+      Place := FRepo.Objects.Abbreviate(Id);
+    Emit(
+      'You are currently bisecting, started from branch ''' + Place + '''.'#10 +
+          '  (use "git bisect reset" to get back to the original branch)'#10#10
+    );
+  end;
+  if IsSparse(FRepo) and (Length(Index.Entries) > 0) then
+  begin
+    var Skipped := 0;
+    for var Entry in Index.Entries do
+      if Entry.SkipWorktree then
+        Inc(Skipped);
+    if Index.WasSparse then
+      EmitLine('You are in a sparse checkout.'#10)
+    else
+      EmitLine(
+        'You are in a sparse checkout with ' +
+            (100 - 100 * Skipped div Length(Index.Entries)).ToString +
+            '% of tracked files present.'#10
+      );
+  end;
+  if IsFirst or FRepo.HeadCommit.IsZero then
     if ForCommit then
       Emit(#10'Initial commit'#10#10)
     else
@@ -294,6 +340,8 @@ begin
           var Id: TOid;
           if (Length(Words) > 1) and TOid.TryParse(Words[1], Id) then
             Words[1] := FRepo.Objects.Abbreviate(Id);
+          if (Length(Words) = 2) and TOid.TryParse(Line.Split([' '])[1], Id) then
+            Words := Words + [''];
           Result := Result + ['   ' + string.Join(' ', Words)];
         end;
       end;
@@ -329,21 +377,35 @@ begin
   end;
 end;
 
+procedure MergeLines(HasConflicts: Boolean);
+begin
+  if HasConflicts then
+    Emit(
+      'You have unmerged paths.'#10'  (fix conflicts and run "git commit")'#10 +
+          '  (use "git merge --abort" to abort the merge)'#10#10
+    )
+  else
+    Emit(
+      'All conflicts fixed but you are still merging.'#10 +
+          '  (use "git commit" to conclude merge)'#10#10
+    );
+end;
+
+function TStatus.IsSplitting(const Folder: string): Boolean;
+begin
+  if not IsFile(Folder + '/amend') or (Length(Staged) = 0) and (Length(Unstaged) = 0) then
+    Exit(False);
+  // The commit that is to be changed was taken back
+  var Id: TOid;
+  Result := TOid.TryParse(ReadText(Folder + '/amend').Trim, Id) and
+      (FRepo.Objects.ReadCommit(Id).FirstParent = FRepo.HeadCommit);
+end;
+
 procedure TStatus.OperationLines;
 begin
   var HasConflicts := Length(Index.UnmergedPaths) > 0;
   case CurrentOperation(FRepo) of
-    TOperation.Merging:
-      if HasConflicts then
-        Emit(
-          'You have unmerged paths.'#10'  (fix conflicts and run "git commit")'#10 +
-              '  (use "git merge --abort" to abort the merge)'#10#10
-        )
-      else
-        Emit(
-          'All conflicts fixed but you are still merging.'#10 +
-              '  (use "git commit" to conclude merge)'#10#10
-        );
+    TOperation.Merging: MergeLines(HasConflicts);
     TOperation.CherryPicking, TOperation.Reverting:
     begin
       var Name := 'cherry-pick';
@@ -355,7 +417,7 @@ begin
         Text := 'reverting';
         Path := 'REVERT_HEAD';
       end;
-      var Id := TOid.Parse(ReadText(FRepo.GitPath(Path)).Trim);
+      var Id := Resolve(FRepo, Path);
       EmitLine('You are currently ' + Text + ' commit ' + FRepo.Objects.Abbreviate(Id) + '.');
       if HasConflicts then
         EmitLine('  (fix conflicts and run "git ' + Name + ' --continue")')
@@ -388,14 +450,38 @@ begin
       if FRepo.Refs.HeadBranch = '' then
         EmitLine('interactive rebase in progress; onto ' + FRepo.Objects.Abbreviate(Onto));
       TodoLines(Folder);
+      if IsFile(FRepo.GitPath('MERGE_HEAD')) then
+      begin
+        // A merge that is made again
+        EmitLine('');
+        MergeLines(HasConflicts);
+        Exit;
+      end;
+      // Without a conflict it has stopped for the user to change something
+      var IsEditing := not HasConflicts and not IsFile(FRepo.GitPath('MERGE_MSG'));
+      var Text := 'You are currently rebasing';
+      if IsEditing then
+        if IsSplitting(Folder) then
+          Text := 'You are currently splitting a commit while rebasing'
+        else
+          Text := 'You are currently editing a commit while rebasing';
       if Branch.StartsWith('refs/heads/') then
-        EmitLine(
-          'You are currently rebasing branch ''' + ShortRefName(Branch) + ''' on ''' +
-              FRepo.Objects.Abbreviate(Onto) + '''.'
-        )
-      else
-        EmitLine('You are currently rebasing.');
-      if HasConflicts then
+        Text := Text + ' branch ''' + ShortRefName(Branch) + ''' on ''' +
+            FRepo.Objects.Abbreviate(Onto) + '''';
+      EmitLine(Text + '.');
+      if IsEditing then
+      begin
+        if IsSplitting(Folder) then
+          EmitLine('  (Once your working directory is clean, run "git rebase --continue")')
+        else
+        begin
+          EmitLine('  (use "git commit --amend" to amend the current commit)');
+          EmitLine(
+            '  (use "git rebase --continue" once you are satisfied with your changes)'
+          );
+        end;
+      end
+      else if HasConflicts then
         EmitLine('  (fix conflicts and then run "git rebase --continue")')
       else
         EmitLine('  (all conflicts fixed: run "git rebase --continue")');
@@ -437,6 +523,20 @@ begin
   EmitLine(#9 + Paint(Slot, Mark + QuotePath(RelativeTo(FRepo.Prefix, Path))));
 end;
 
+// What is different in a submodule, in parentheses
+function DirtText(const Change: TChange): string;
+begin
+  Result := '';
+  if (Change.Dirt and DirtCommits) <> 0 then
+    Result := ', new commits';
+  if (Change.Dirt and DirtModified) <> 0 then
+    Result := Result + ', modified content';
+  if (Change.Dirt and DirtUntracked) <> 0 then
+    Result := Result + ', untracked content';
+  if Result <> '' then
+    Result := ' (' + Result.Substring(2) + ')';
+end;
+
 function LongMark(const Change: TChange): string;
 begin
   case Change.Status of
@@ -463,15 +563,45 @@ begin
             )
       )
     else
-      ShowPath(Slot, LongMark(Change), Change.Path);
+      EmitLine(
+        #9 +
+            Paint(
+              Slot,
+              LongMark(Change) + QuotePath(RelativeTo(FRepo.Prefix, Change.Path))
+            ) + DirtText(Change)
+      );
+end;
+
+// status.submoduleSummary: yes, no or how many commits
+procedure TStatus.SubmoduleLines;
+begin
+  var Setting := FRepo.Config.Get('status.submodulesummary', 'false');
+  var Limit := -1;
+  var IsOn: Boolean;
+  if not TryStrToInt(Setting, Limit) then
+  begin
+    Limit := -1;
+    if not ParseConfigBool(Setting, IsOn) then
+      raise EPit.CreateFmt(
+        'bad boolean config value ''%s'' for ''status.submodulesummary''',
+        [Setting]
+      );
+    if not IsOn then
+      Exit;
+  end;
+  if (Limit = 0) or not Assigned(ShowModules) then
+    Exit;
+  ShowModules(FRepo, Staged, Limit, 'Submodule changes to be committed:');
+  ShowModules(FRepo, Unstaged, Limit, 'Submodules changed but not updated:');
 end;
 
 procedure TStatus.ShowLong(ForCommit: Boolean);
 begin
   Header(ForCommit);
   var IsInitial := FRepo.HeadCommit.IsZero;
-  var IsPlain := CurrentOperation(FRepo) in
-      [TOperation.None, TOperation.Rebasing, TOperation.ApplyingMail];
+  var IsPlain := (CurrentOperation(FRepo) in
+      [TOperation.None, TOperation.Rebasing, TOperation.ApplyingMail]) and
+      not IsFile(FRepo.GitPath('MERGE_HEAD'));
   var UnstageHint := '  (use "git restore --staged <file>..." to unstage)';
   if IsInitial then
     UnstageHint := '  (use "git rm --cached <file>..." to unstage)';
@@ -533,9 +663,15 @@ begin
     else
       EmitLine('  (use "git add <file>..." to update what will be committed)');
     EmitLine('  (use "git restore <file>..." to discard changes in working directory)');
+    var HasDirt := False;
+    for var Change in Unstaged do
+      HasDirt := HasDirt or ((Change.Dirt and not DirtCommits) <> 0);
+    if HasDirt then
+      EmitLine('  (commit or discard the untracked or modified content in submodules)');
     ShowChanges('changed', Unstaged);
     EmitLine('');
   end;
+  SubmoduleLines;
   if Length(Untracked) > 0 then
   begin
     EmitLine('Untracked files:');
@@ -562,7 +698,7 @@ begin
     )
   else if IsInitial then
     EmitLine('nothing to commit (create/copy files and use "git add" to track)')
-  else if CurrentOperation(FRepo) <> TOperation.Merging then
+  else if not IsFile(FRepo.GitPath('MERGE_HEAD')) then
     EmitLine('nothing to commit, working tree clean');
 end;
 
@@ -623,11 +759,18 @@ begin
     end;
     for var Change in Unstaged do
     begin
+      var Letter := Change.Status;
+      // Only for people: a submodule without new commits
+      if not Porcelain and (Change.Dirt <> 0) and ((Change.Dirt and DirtCommits) = 0) then
+        if (Change.Dirt and DirtModified) <> 0 then
+          Letter := 'm'
+        else
+          Letter := '?';
       var Old: string;
       if Codes.TryGetValue(Change.Path, Old) then
-        Codes[Change.Path] := Old[1] + Change.Status
+        Codes[Change.Path] := Old[1] + Letter
       else
-        Codes.Add(Change.Path, ' ' + Change.Status);
+        Codes.Add(Change.Path, ' ' + Letter);
       if Change.Status = 'R' then
         OldNames.AddOrSetValue(Change.Path, Change.OldPath);
     end;

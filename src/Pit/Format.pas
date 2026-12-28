@@ -13,6 +13,7 @@ uses
   Pit.Objects,
   Pit.Oid,
   Pit.Repo,
+  Pit.Signing,
   System.Generics.Collections;
 
 type
@@ -45,7 +46,7 @@ type
     NotesRefs: TArray<string>;
     // Else `%N` stays as it is
     KnowsNotes: Boolean;
-    // For SignatureText
+    // Show what gpg says about the signature before the commit
     ShowSignature: Boolean;
     class function Default: TFormatOptions; static;
   end;
@@ -70,6 +71,9 @@ type
 
   TCommitFormat = class(TRefObject)
   private
+    // The last signature that was looked at
+    FCheckedId: TOid;
+    FCheck: TSignatureCheck;
     FRepo: TRepo;
     FOptions: TFormatOptions;
     FColors: TColors;
@@ -103,6 +107,9 @@ type
     function IdText(const Id: TOid): string;
     function ShortId(const Id: TOid): string;
     function ExpandTabs(const Text: string): string;
+    function CheckOf(const Commit: TCommit): TSignatureCheck;
+    // For --show-signature, or an empty string
+    function SignatureOf(const Commit: TCommit): string;
   public
     // Name is as in TFormatOptions
     constructor Create(
@@ -128,19 +135,6 @@ type
     property Colors: TColors read FColors;
     property Dates: TDateMode read GetDates;
   end;
-
-  // Parts of commits other units know about
-  TCommitField = reference to function(
-    const Repo: TRepo;
-    const Commit: TCommit;
-    Field: Char
-  ): string;
-
-var
-  // `%G?` and the like: Field is the character after `%G`. nil when there is no support
-  SignatureField: TCommitField = nil;
-  // What is shown before the headers for `--show-signature`, with line breaks. Field is not used
-  SignatureText: TCommitField = nil;
 
 // The message with trailing spaces and extra empty lines removed (git-stripspace)
 function CleanMessage(const Text: string; StripComments: Boolean = False): string;
@@ -341,6 +335,9 @@ begin
           Old := [];
         FNames.AddOrSetValue(Id, Old + [Item]);
       end;
+  // The boundary of a shallow history
+  for var Id in FRepo.Objects.ShallowIds do
+    Add(Id, 'grafted', 'grafted');
   var ShownName: TFunc<string, string> :=
       function(Name: string): string
       begin
@@ -794,12 +791,16 @@ begin
       Inc(At);
       if CharInSet(Part, ['G', '?', 'S', 'K', 'F', 'P', 'T']) then
       begin
-        if Assigned(SignatureField) then
-          Text := SignatureField(FRepo, Commit, Part)
-        else if Part = '?' then
-          Text := 'N'
-        else if Part = 'T' then
-          Text := 'undefined';
+        var Check := CheckOf(Commit);
+        case Part of
+          'G': Text := Check.Output;
+          '?': Text := Check.Status;
+          'S': Text := Check.Signer;
+          'K': Text := Check.Key;
+          'F': Text := Check.Fingerprint;
+          'P': Text := Check.PrimaryFingerprint;
+          'T': Text := TrustName(Check.Trust);
+        end;
       end
       else
         Result := False;
@@ -1112,6 +1113,24 @@ begin
   Result := Result.Substring(0, Length(Result) - 1);
 end;
 
+function TCommitFormat.CheckOf(const Commit: TCommit): TSignatureCheck;
+begin
+  // Several fields can show parts of one check
+  if FCheckedId <> Commit.Id then
+  begin
+    FCheck := CheckCommit(FRepo, Commit.Id);
+    FCheckedId := Commit.Id;
+  end;
+  Result := FCheck;
+end;
+
+function TCommitFormat.SignatureOf(const Commit: TCommit): string;
+begin
+  Result := '';
+  if FOptions.ShowSignature then
+    Result := CheckOf(Commit).Shown;
+end;
+
 function TCommitFormat.Show(const Commit: TCommit; const Prefix: string): string;
 begin
   var Details := TCommitContext.None;
@@ -1127,7 +1146,7 @@ function TCommitFormat.Show(const Commit: TCommit; const Details: TCommitContext
 begin
   if FName = 'user' then
   begin
-    Result := Expand(Commit, Details);
+    Result := SignatureOf(Commit) + Expand(Commit, Details);
     if not FSeparated then
       Result := Result + NewLine;
     Exit;
@@ -1152,7 +1171,7 @@ begin
     Result := FColors.Paint('diff.commit', Title) + Names + ' ';
     if Details.LogName <> '' then
       Exit(Result + Details.ShortLogName + ': ' + Details.LogMessage + NewLine);
-    Result := Result + Commit.Subject + NewLine;
+    Result := Result + SignatureOf(Commit) + Commit.Subject + NewLine;
     if Length(FOptions.NotesRefs) > 0 then
     begin
       // The heading comes at once
@@ -1166,8 +1185,7 @@ begin
   if Details.LogName <> '' then
     Result := Result + 'Reflog: ' + Details.ShortLogName + ' (' + WhoText(Details.LogWho) + ')' +
         NewLine + 'Reflog message: ' + Details.LogMessage + NewLine;
-  if FOptions.ShowSignature and Assigned(SignatureText) then
-    Result := Result + SignatureText(FRepo, Commit, #0);
+  Result := Result + SignatureOf(Commit);
   if FName = 'raw' then
   begin
     Result := Result + 'tree ' + Commit.Tree.ToHex + NewLine;

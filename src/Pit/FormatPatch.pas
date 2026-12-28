@@ -29,7 +29,7 @@ uses
   Pit.RevArgs,
   Pit.Revisions,
   Pit.ShortLog,
-  Pit.TrailerText,
+  Pit.Trailers,
   Puy.OS,
   Puy.Time,
   System.Generics.Collections,
@@ -62,6 +62,7 @@ type
     Version: string;
     NumberedFiles: Boolean;
     Signature: string;
+    // `Name <email>`, or empty
     SignOff: string;
     ZeroCommit: Boolean;
     // `Name <email>` of the sender instead of the author, or empty
@@ -251,7 +252,12 @@ begin
   var Body := BodyOf(Commit.Message);
   if Settings.SignOff <> '' then
     // The subject keeps the first part from being taken for trailers
-    Body := AddTrailer(Commit.Subject + NewLine + NewLine + Body, Settings.SignOff).Substring(
+    Body := AddSignoff(
+      Commit.Subject + NewLine + NewLine + Body,
+      Settings.SignOff,
+      '',
+      Repo.Config
+    ).Substring(
       Length(Commit.Subject) + 2
     );
   if Settings.EscapeFrom then
@@ -696,7 +702,7 @@ begin
   end;
   if Args.Has('signoff') or
       Config.GetBool('format.signoff', False) and not Args.Has('no-signoff') then
-    Settings.SignOff := 'Signed-off-by: ' + Me;
+    Settings.SignOff := Me;
   var FromSetting := Config.Get('format.from', 'false');
   case FromSetting.ToLower of
     'true', 'yes', 'on', '1': FromSetting := Me;

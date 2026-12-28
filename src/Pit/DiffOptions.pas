@@ -27,7 +27,7 @@ const
       'no-ext-diff textconv no-textconv src-prefix= dst-prefix= no-prefix default-prefix ' +
       'minimal patience histogram diff-algorithm= indent-heuristic no-indent-heuristic color=? no-color ' +
       'color-moved=? no-color-moved color-moved-ws= no-color-moved-ws ws-error-highlight= ' +
-      'word-diff=? word-diff-regex= color-words=? check c cc ';
+      'word-diff=? word-diff-regex= color-words=? check c cc submodule=? ignore-submodules=? ';
 
 type
   TChangeFilter = class(TRefObject)
@@ -43,6 +43,8 @@ type
     // The pattern is for the lines that changed (`-G`)
     FInLines: Boolean;
     FShowsAll: Boolean;
+    // Submodules do not count at all
+    FSkipsModules: Boolean;
     FOrder: TArray<string>;
     function HasText(const Change: TChange; const ReadNew: TContentReader): Boolean;
     function Search(const Changes: TArray<TChange>; const ReadNew: TContentReader): TArray<
@@ -66,6 +68,8 @@ type
     property Reversed: Boolean read FReversed;
   end;
 
+// What --ignore-submodules says: none, untracked, dirty or all, or nothing
+function IgnoreInSubmodules(const Args: TArgs): string;
 // Command is the name in `color.COMMAND`
 function ParseShowOptions(
   const Repo: TRepo;
@@ -89,6 +93,8 @@ uses
   Pit.Diff,
   Pit.Files,
   Pit.MovedLines,
+  Pit.Objects,
+  Pit.Pack,
   Pit.Platform,
   Pit.Revisions,
   Pit.Rewrites,
@@ -141,20 +147,25 @@ begin
   end;
 end;
 
+function IgnoreInSubmodules(const Args: TArgs): string;
+begin
+  Result := Args.Get('ignore-submodules');
+  if (Result = '') and Args.Has('ignore-submodules') then
+    Result := 'all';
+  case Result of
+    '', 'none', 'untracked', 'dirty', 'all': ;
+  else
+    raise EPit.CreateFmt('bad --ignore-submodules argument: %s', [Result]);
+  end;
+end;
+
 // `50%`, `5` and `05`, which are the digits of a fraction
 function ParseScore(const Text: string; DefaultValue: Integer): Integer;
 begin
   if Text = '' then
     Exit(DefaultValue);
-  if Text.EndsWith('%') then
-  begin
-    if not TryStrToInt(Text.Substring(0, Length(Text) - 1), Result) then
-      raise EPit.CreateError('invalid argument to find-renames', 129);
-    Exit;
-  end;
-  if not IsDigits(Text) then
+  if not TryParseScore(Text, Result) then
     raise EPit.CreateError('invalid argument to find-renames', 129);
-  Result := Round(100 * Double.Parse('0.' + Text));
   if Result = 0 then
     Result := DefaultValue;
 end;
@@ -212,6 +223,17 @@ begin
   Result.Between := Args.GetInt('inter-hunk-context', Config.GetInt('diff.interhunkcontext', 0));
   Result.WholeFunctions := Args.Has('function-context');
   Result.NoTextConv := Args.LastOf('textconv no-textconv') = 'no-textconv';
+  Result.Submodule := Config.Get('diff.submodule', 'short');
+  if Args.Has('submodule') then
+    Result.Submodule := Args.Get('submodule');
+  if Result.Submodule = '' then
+    Result.Submodule := 'log';
+  if (Result.Submodule <> 'short') and (Result.Submodule <> 'log') and
+      (Result.Submodule <> 'diff') then
+    raise EPit.CreateError(
+      'failed to parse --submodule option parameter: ''' + Result.Submodule + '''',
+      129
+    );
   Result.ExternalDiff := Args.LastOf('ext-diff no-ext-diff') = 'ext-diff';
 
   Result.StatNameWidth := Config.GetInt('diff.statnamewidth', 0);
@@ -491,6 +513,7 @@ begin
       FPattern := TPattern.Create(FText, TPatternKind.Fixed, IgnoreCase);
   end;
   FShowsAll := Args.Has('pickaxe-all');
+  FSkipsModules := IgnoreInSubmodules(Args) = 'all';
   var OrderFile := Args.Get('O', ARepo.Config.Get('diff.orderfile'));
   if OrderFile <> '' then
   begin
@@ -636,6 +659,13 @@ function TChangeFilter.Apply(
 ): TArray<TChange>;
 begin
   Result := Changes;
+  if FSkipsModules then
+  begin
+    Result := [];
+    for var Change in Changes do
+      if (Change.OldMode <> ModeSubmodule) and (Change.NewMode <> ModeSubmodule) then
+        Result := Result + [Change];
+  end;
   if FOptions.Relative <> '' then
   begin
     Result := [];

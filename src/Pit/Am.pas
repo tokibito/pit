@@ -16,9 +16,11 @@ uses
   Pit.Checkout,
   Pit.Command,
   Pit.CommitPatch,
+  Pit.Committing,
   Pit.Dates,
   Pit.Files,
   Pit.Format,
+  Pit.Hooks,
   Pit.Index,
   Pit.Input,
   Pit.Mail,
@@ -30,7 +32,8 @@ uses
   Pit.PatchText,
   Pit.Platform,
   Pit.Repo,
-  Pit.TrailerText,
+  Pit.Rerere,
+  Pit.Trailers,
   Pit.WorkTree,
   System.Generics.Collections,
   System.SysUtils;
@@ -64,6 +67,7 @@ type
     procedure StopHere;
     procedure ReadPatch;
     procedure Advance;
+    procedure EditMessage;
     procedure MakeCommit;
     procedure Finish;
     function ApplyTo(const IndexPath: string; Quiet: Boolean): Integer;
@@ -315,12 +319,13 @@ begin
   );
   if FSignOff then
   begin
-    var Name: string;
-    var Email: string;
-    var Time: Int64;
-    var Zone: string;
-    SplitIdent(FRepo.CommitterIdent, Name, Email, Time, Zone);
-    FMessage := AddTrailer(FMessage, 'Signed-off-by: ' + Name + ' <' + Email + '>');
+    var Who := FRepo.CommitterIdent;
+    FMessage := AddSignoff(
+      FMessage,
+      Who.Substring(0, Who.LastIndexOf('>') + 1),
+      '',
+      FRepo.Config
+    );
   end;
   WriteText(StatePath('final-commit'), FMessage);
 end;
@@ -338,9 +343,20 @@ begin
   RemoveTree(FRepo.GitPath(StateFolder));
 end;
 
+// The hook applypatch-msg can change the message, or end the command
+procedure TMailRun.EditMessage;
+begin
+  if FArgs.Has('no-verify') then
+    Exit;
+  if RunHook(FRepo, 'applypatch-msg', [StatePath('final-commit')]) <> 0 then
+    raise EPit.CreateSilent(1);
+  FMessage := ReadText(StatePath('final-commit'));
+end;
+
 procedure TMailRun.MakeCommit;
 begin
-  // The hooks applypatch-msg, pre-applypatch and post-applypatch belong before and after this
+  if not FArgs.Has('no-verify') and (RunHook(FRepo, 'pre-applypatch', []) <> 0) then
+    raise EPit.CreateSilent(1);
   var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree);
   var Head := FRepo.HeadCommit;
   var Parents: TArray<TOid> := [];
@@ -361,16 +377,19 @@ begin
   if FArgs.Has('committer-date-is-author-date') then
     Committer := Committer.Substring(0, Committer.LastIndexOf('>') + 1) +
         Author.Substring(Author.LastIndexOf('>') + 1);
-  var Data := BuildCommit(
-    WriteTreeOf(Index, FRepo.Objects),
-    Parents,
-    Author,
-    Committer,
-    FMessage
-  );
-  var Id := FRepo.Objects.Write(TObjectKind.Commit, Data);
-  FRepo.Refs.UpdateFrom('HEAD', Head, Id, 'am: ' + FirstLine(FMessage));
+  var Details := Default(TCommitDetails);
+  Details.Tree := WriteTreeOf(Index, FRepo.Objects);
+  Details.Parents := Parents;
+  Details.Head := Head;
+  Details.Author := Author;
+  Details.Committer := Committer;
+  Details.Message := FMessage;
+  Details.Action := 'am';
+  Details.Signing := SigningOf(FArgs);
+  Details.SignKey := FArgs.Get('gpg-sign');
+  var Id := Pit.Committing.MakeCommit(FRepo, Details);
   WriteState('abort-safety', Id.ToHex);
+  RunHook(FRepo, 'post-applypatch', []);
 end;
 
 function ApplySettings(
@@ -570,8 +589,10 @@ begin
     for var Text in Merged.Messages do
       Emit(Text);
   Result := Merged.IsClean;
-  if not Result then
-    Note('error: Failed to merge in the changes.');
+  if Result then
+    Exit;
+  RememberConflicts(FRepo, WantsAutoUpdate(FRepo, FArgs));
+  Note('error: Failed to merge in the changes.');
 end;
 
 procedure TMailRun.Run(IsResumed: Boolean);
@@ -589,6 +610,7 @@ begin
     if not IsResumed then
       ReadPatch;
     IsResumed := False;
+    EditMessage;
     var Applied := False;
     if Length(ReadFile(StatePath('patch'))) = 0 then
     begin
@@ -668,6 +690,7 @@ begin
     );
     StopHere;
   end;
+  RememberConflicts(FRepo, False);
   MakeCommit;
   Advance;
   Run(False);
@@ -676,6 +699,7 @@ end;
 procedure TMailRun.Skip;
 begin
   LoadState;
+  ForgetConflicts(FRepo);
   ResetPaths(FRepo, FRepo.HeadTree);
   Advance;
   Run(False);
@@ -689,6 +713,7 @@ begin
     Finish;
     Exit;
   end;
+  ForgetConflicts(FRepo);
   var Head := FRepo.HeadCommit;
   var Safe := ReadState('abort-safety');
   var IsMoved := False;
@@ -809,7 +834,7 @@ begin
         'whitespace= ignore-space-change|ignore-whitespace C= p= directory= exclude= include= ' +
         'reject patch-format= r|resolved|continue skip abort quit show-current-patch=? ' +
         'allow-empty empty= committer-date-is-author-date ignore-date resolvemsg= ' +
-        'no-gpg-sign no-verify rerere-autoupdate no-rerere-autoupdate'
+        'S|gpg-sign=? no-gpg-sign n|no-verify rerere-autoupdate no-rerere-autoupdate'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;

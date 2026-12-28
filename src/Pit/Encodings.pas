@@ -21,7 +21,11 @@ type
     Utf32LE,
     Utf32BE,
     Latin1,
-    Ascii
+    Ascii,
+    ShiftJis,
+    // Shift_JIS as Windows has it (code page 932)
+    Windows31J,
+    EucJp
   );
 
 function CharsetOf(const Name: string): TCharset;
@@ -35,7 +39,9 @@ function BomOf(const Data: TBytes; Wide: Boolean): TCharset;
 implementation
 
 uses
-  Pit.Base;
+  Pit.Base,
+  Pit.JapaneseTable,
+  System.Generics.Collections;
 
 function CharsetOf(const Name: string): TCharset;
 begin
@@ -51,6 +57,10 @@ begin
     'UTF-32BE', 'UTF32BE': Result := TCharset.Utf32BE;
     'ISO-8859-1', 'ISO8859-1', 'ISO_8859-1', 'LATIN1', 'LATIN-1', 'L1': Result := TCharset.Latin1;
     'ASCII', 'US-ASCII': Result := TCharset.Ascii;
+    'SHIFT-JIS', 'SHIFT_JIS', 'SJIS', 'MS_KANJI', 'CSSHIFTJIS': Result := TCharset.ShiftJis;
+    'CP932', 'MS932', 'IBM932', 'IBM-932', 'WINDOWS-31J', 'CSWINDOWS31J', 'SJIS-WIN', 'SJIS-OPEN':
+      Result := TCharset.Windows31J;
+    'EUC-JP', 'EUCJP': Result := TCharset.EucJp;
   else
     Result := TCharset.Unknown;
   end;
@@ -95,6 +105,175 @@ begin
     Target.AddByte($80 or Code shr 12 and $3F);
     Target.AddByte($80 or Code shr 6 and $3F);
     Target.AddByte($80 or Code and $3F);
+  end;
+end;
+
+{ Japanese }
+
+const
+  // Where Shift_JIS and EUC-JP are not as in the table of Windows: the place and the character
+  StandardPlaces: array[0..5] of Integer = (32, 33, 60, 80, 81, 137);
+  StandardCodes: array[0..5] of Integer = ($301C, $2016, $2212, $A2, $A3, $AC);
+  // The rows of Windows for characters of the user
+  FirstUserRow = 94;
+  LastUserRow = 113;
+  UserCodes = $E000;
+
+var
+  // The places of the characters, for each of the two tables. Made when they are needed
+  Places: array[Boolean] of TDictionary<Integer, Integer>;
+
+// The character at a place, or -1
+function CodeAt(Place: Integer; IsWindows: Boolean): Integer;
+begin
+  Result := -1;
+  var Row := Place div RowSize;
+  if (Row > High(JapaneseRows)) or not IsWindows and VendorRow(Row) then
+    Exit;
+  if (Row >= FirstUserRow) and (Row <= LastUserRow) then
+    Exit(UserCodes + Place - FirstUserRow * RowSize);
+  if not IsWindows then
+    for var I := 0 to High(StandardPlaces) do
+      if StandardPlaces[I] = Place then
+        Exit(StandardCodes[I]);
+  var Column := Place mod RowSize;
+  if Column >= Length(JapaneseRows[Row]) then
+    Exit;
+  var C := JapaneseRows[Row][Column + 1];
+  if C <> Missing then
+    Result := Ord(C);
+end;
+
+function PlacesOf(IsWindows: Boolean): TDictionary<Integer, Integer>;
+begin
+  Result := Places[IsWindows];
+  if Result <> nil then
+    Exit;
+  Result := TDictionary<Integer, Integer>.Create;
+  Places[IsWindows] := Result;
+  // Characters that are there more than once: the standard rows and then the ones of IBM count
+  var Add: TProc<Integer, Integer> :=
+      procedure(First, Last: Integer)
+      begin
+        for var Place := First * RowSize to (Last + 1) * RowSize - 1 do
+        begin
+          var Code := CodeAt(Place, IsWindows);
+          if (Code >= 0) and not PlacesOf(IsWindows).ContainsKey(Code) then
+            PlacesOf(IsWindows).Add(Code, Place);
+        end;
+      end;
+  Add(0, 83);
+  Add(94, 118);
+  Add(88, 91);
+end;
+
+function DecodeJapanese(
+  const Data: TBytes;
+  Charset: TCharset;
+  const Target: TByteBuilder
+): Boolean;
+begin
+  var IsWindows := Charset = TCharset.Windows31J;
+  var I := 0;
+  while I < Length(Data) do
+  begin
+    var B := Integer(Data[I]);
+    Inc(I);
+    if B < 128 then
+    begin
+      if (Charset = TCharset.ShiftJis) and (B = $5C) then
+        AddUtf8(Target, $A5)
+      else if (Charset = TCharset.ShiftJis) and (B = $7E) then
+        AddUtf8(Target, $203E)
+      else
+        AddUtf8(Target, B);
+      Continue;
+    end;
+    var Kana := B;
+    var Second := -1;
+    if I < Length(Data) then
+      Second := Data[I];
+    if Charset = TCharset.EucJp then
+    begin
+      // One of half the width after a shift
+      Kana := -1;
+      if B = $8E then
+        Kana := Second;
+      if Kana >= 0 then
+        Inc(I);
+    end;
+    if (Kana >= $A1) and (Kana <= $DF) then
+    begin
+      AddUtf8(Target, $FF61 + Kana - $A1);
+      Continue;
+    end;
+    if Second < 0 then
+      Exit(False);
+    Inc(I);
+    var Place := -1;
+    if Charset = TCharset.EucJp then
+    begin
+      if (B >= $A1) and (Second >= $A1) and (Second < $FF) then
+        Place := (B - $A1) * RowSize + Second - $A1;
+    end
+    else if ((B >= $81) and (B < $A0) or (B >= $E0) and (B <= $FC)) and (Second >= $40) and
+        (Second <> $7F) and (Second <= $FC) then
+    begin
+      Place := B - $81;
+      if B >= $E0 then
+        Place := B - $C1;
+      Place := Place * 2 * RowSize + Second - $40;
+      if Second > $7F then
+        Dec(Place);
+    end;
+    var Code := -1;
+    if Place >= 0 then
+      Code := CodeAt(Place, IsWindows);
+    if Code < 0 then
+      Exit(False);
+    AddUtf8(Target, Code);
+  end;
+  Result := True;
+end;
+
+function EncodeJapanese(Code: Integer; Charset: TCharset; const Target: TByteBuilder): Boolean;
+begin
+  Result := True;
+  // The backslash and the tilde have the places of other characters in Shift_JIS, which most
+  // programs do not care about
+  if Code < 128 then
+    Target.AddByte(Code)
+  else if (Charset = TCharset.ShiftJis) and (Code = $A5) then
+    Target.AddByte($5C)
+  else if (Charset = TCharset.ShiftJis) and (Code = $203E) then
+    Target.AddByte($7E)
+  else if (Code >= $FF61) and (Code <= $FF9F) then
+  begin
+    if Charset = TCharset.EucJp then
+      Target.AddByte($8E);
+    Target.AddByte(Code - $FF61 + $A1);
+  end
+  else
+  begin
+    var Place: Integer;
+    if not PlacesOf(Charset = TCharset.Windows31J).TryGetValue(Code, Place) then
+      Exit(False);
+    var Row := Place div RowSize;
+    var Column := Place mod RowSize;
+    if Charset = TCharset.EucJp then
+    begin
+      Target.AddByte(Row + $A1);
+      Target.AddByte(Column + $A1);
+      Exit;
+    end;
+    var Lead := Row div 2 + $81;
+    if Lead >= $A0 then
+      Inc(Lead, $40);
+    var Trail := Column + Row mod 2 * RowSize + $40;
+    if Trail >= $7F then
+      Inc(Trail);
+    Target.AddByte(Lead);
+    Target.AddByte(Trail);
   end;
 end;
 
@@ -206,6 +385,8 @@ begin
       Text := Data;
       Exit(True);
     end;
+    TCharset.ShiftJis, TCharset.Windows31J, TCharset.EucJp:
+      Result := DecodeJapanese(Data, Charset, Target);
   end;
   if Result then
     Text := Target.ToBytes;
@@ -284,7 +465,12 @@ begin
       Code := Code shl 6 or Text[I] and $3F;
       Inc(I);
     end;
-    if Charset in [TCharset.Latin1, TCharset.Ascii] then
+    if Charset in [TCharset.ShiftJis, TCharset.Windows31J, TCharset.EucJp] then
+    begin
+      if not EncodeJapanese(Code, Charset, Target) then
+        Exit(False);
+    end
+    else if Charset in [TCharset.Latin1, TCharset.Ascii] then
     begin
       if (Code > 255) or (Charset = TCharset.Ascii) and (Code > 127) then
         Exit(False);
@@ -297,4 +483,7 @@ begin
   Result := True;
 end;
 
+finalization
+  Places[False].Free;
+  Places[True].Free;
 end.

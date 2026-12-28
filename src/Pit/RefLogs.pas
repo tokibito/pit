@@ -6,6 +6,7 @@ interface
 
 uses
   Pit.Command,
+  Pit.Refs,
   Pit.Repo,
   System.SysUtils;
 
@@ -24,7 +25,13 @@ type
 function TryParseAge(const Text: string; out Seconds: Int64): Boolean;
 // The limits of the settings for a reference, or 90 and 30 days
 function DefaultExpiry(const Repo: TRepo; const RefName: string): TExpiry;
-procedure ExpireLog(const Repo: TRepo; const RefName: string; const Limits: TExpiry);
+// Refs are the ones of a work tree
+procedure ExpireLog(
+  const Repo: TRepo;
+  const Refs: TRefStore;
+  const RefName: string;
+  const Limits: TExpiry
+);
 // `reflog expire`, `reflog delete` and `reflog exists`
 function RunLogVerb(
   const Context: TContext;
@@ -42,7 +49,6 @@ uses
   Pit.Oid,
   Pit.Output,
   Pit.Pack,
-  Pit.Refs,
   Pit.Revisions,
   Pit.Wild,
   Puy.Time,
@@ -137,7 +143,7 @@ end;
 
 // Writes the entries that are left. Kept are their positions
 procedure SaveKept(
-  const Repo: TRepo;
+  const Refs: TRefStore;
   const RefName: string;
   const Entries, Kept: TArray<TReflogEntry>;
   const Limits: TExpiry
@@ -152,15 +158,20 @@ begin
         New[I].OldId := TOid.Zero
       else
         New[I].OldId := New[I - 1].NewId;
-  Repo.Refs.RewriteLog(RefName, Entries, New);
+  Refs.RewriteLog(RefName, Entries, New);
   if Limits.UpdateRef and (Length(New) > 0) and not New[High(New)].NewId.IsZero and
-      (Repo.Refs.SymbolicTarget(RefName) = '') then
-    Repo.Refs.SetDirect(RefName, New[High(New)].NewId);
+      (Refs.SymbolicTarget(RefName) = '') then
+    Refs.SetDirect(RefName, New[High(New)].NewId);
 end;
 
-procedure ExpireLog(const Repo: TRepo; const RefName: string; const Limits: TExpiry);
+procedure ExpireLog(
+  const Repo: TRepo;
+  const Refs: TRefStore;
+  const RefName: string;
+  const Limits: TExpiry
+);
 begin
-  var Entries := Repo.Refs.ReadLog(RefName);
+  var Entries := Refs.ReadLog(RefName);
   var Kept := TVec<TReflogEntry>.Create;
   var Reached: THashSet<TOid> := nil;
   var IsReached: TFunc<TOid, Boolean> :=
@@ -188,13 +199,13 @@ begin
           var Tip: TOid;
           if RefName = 'HEAD' then
           begin
-            for var Item in Repo.Refs.List do
+            for var Item in Refs.List do
               if Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Tip) then
                 Tips := Tips + [Tip];
-            if not Repo.HeadCommit.IsZero then
-              Tips := Tips + [Repo.HeadCommit];
+            if Refs.TryRead('HEAD', Tip) then
+              Tips := Tips + [Tip];
           end
-          else if Repo.Refs.TryRead(RefName, Tip) and
+          else if Refs.TryRead(RefName, Tip) and
               Repo.Objects.TryPeel(Tip, TObjectKind.Commit, Tip) then
             Tips := [Tip];
           Reached := Reachable(Repo.Objects, Tips);
@@ -214,7 +225,7 @@ begin
   finally
     Reached.Free;
   end;
-  SaveKept(Repo, RefName, Entries, Kept.ToArray, Limits);
+  SaveKept(Refs, RefName, Entries, Kept.ToArray, Limits);
 end;
 
 function RunLogVerb(
@@ -274,7 +285,7 @@ begin
           'invalid timestamp ''%s'' given to ''--expire-unreachable''',
           [Args.Get('expire-unreachable')]
         );
-      ExpireLog(Repo, Full, Limits);
+      ExpireLog(Repo, Repo.Refs, Full, Limits);
     end;
     Exit;
   end;
@@ -334,7 +345,7 @@ begin
       if not IsGone then
         Kept := Kept + [Entries[I]];
     end;
-    SaveKept(Repo, Full, Entries, Kept, Limits);
+    SaveKept(Repo.Refs, Full, Entries, Kept, Limits);
   end;
 end;
 

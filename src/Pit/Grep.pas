@@ -27,6 +27,7 @@ uses
   Pit.Regex,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Submodules,
   Pit.WorkTree,
   System.Generics.Collections,
   System.Math,
@@ -64,6 +65,8 @@ type
     // -1 for no limit
     MaxDepth: Integer;
     Cached, Untracked, NoIndex: Boolean;
+    // Into submodules
+    Recurses: Boolean;
     // --exclude-standard: 0 when not given, else 1 for yes and 2 for no
     Exclude: Integer;
     Color: string;
@@ -787,6 +790,8 @@ begin
         'r', 'recursive': Options.MaxDepth := -1;
         'no-recursive': Options.MaxDepth := 0;
         'cached': Options.Cached := True;
+        'recurse-submodules': Options.Recurses := True;
+        'no-recurse-submodules': Options.Recurses := False;
         'untracked': Options.Untracked := True;
         'no-untracked': Options.Untracked := False;
         'no-index': Options.NoIndex := True;
@@ -826,6 +831,139 @@ begin
   end;
 end;
 
+type
+  // Which files are searched. All paths are those of the outer repository
+  TGrepScope = record
+    IsWanted: TFunc<string, Boolean>;
+    CanBeIn: TFunc<string, Boolean>;
+    NameOf: TFunc<string, string>;
+  end;
+
+// The repository of a submodule to search in, or nil
+function ModuleAt(
+  const Grep: TGrep;
+  const Repo: TRepo;
+  const Path, Prefix: string;
+  const Scope: TGrepScope
+): TRepo;
+begin
+  Result := nil;
+  if not Grep.FOptions.Recurses or not Scope.CanBeIn(Prefix + Path) then
+    Exit;
+  var Module: TSubmodule;
+  if TSubmodules.Create(Repo).TryFind(Path, Module) and IsActive(Repo, Module) and
+      IsPopulated(Repo, Path) then
+    Result := OpenSubmodule(Repo, Path);
+end;
+
+procedure SearchTree(
+  const Grep: TGrep;
+  const Repo: TRepo;
+  const Tree: TOid;
+  const Name, Prefix: string;
+  const Scope: TGrepScope
+);
+begin
+  var Files := FlattenTree(Repo.Objects, Tree);
+  var Ids := TVec<TOid>.Create;
+  if Repo.Objects.Promisor <> nil then
+    for var Item in Files do
+      if (Item.Mode <> ModeSubmodule) and (Item.Mode <> ModeLink) and
+          Scope.IsWanted(Prefix + Item.Path) then
+        Ids.Add(Item.Id);
+  // All at once from the other side
+  Repo.Objects.Prefetch(Ids.ToArray);
+  for var Item in Files do
+  begin
+    var Path := Prefix + Item.Path;
+    Grep.FRepo := Repo;
+    if Item.Mode = ModeSubmodule then
+    begin
+      var Inner := ModuleAt(Grep, Repo, Item.Path, Prefix, Scope);
+      if (Inner <> nil) and Inner.Objects.Exists(Item.Id) then
+        SearchTree(
+          Grep,
+          Inner,
+          Inner.Objects.Peel(Item.Id, TObjectKind.Tree),
+          Name,
+          Path + '/',
+          Scope
+        );
+    end
+    else if (Item.Mode <> ModeLink) and Scope.IsWanted(Path) then
+      Grep.Search(Name, Scope.NameOf(Path), Item.Path, Repo.Objects.ReadBlob(Item.Id));
+  end;
+end;
+
+procedure SearchIndex(
+  const Grep: TGrep;
+  const Repo: TRepo;
+  const Prefix: string;
+  // nil in submodules
+  const Spec: TPathSpec;
+  const Scope: TGrepScope
+);
+begin
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Names := TVec<string>.Create;
+  var Blobs := TDictionary<string, TIndexEntry>.Create;
+  try
+    for var Entry in Index.Entries do
+      if (Entry.Mode <> ModeLink) and
+          ((Entry.Mode = ModeSubmodule) or Scope.IsWanted(Prefix + Entry.Path)) and
+          not Blobs.ContainsKey(Entry.Path) then
+      begin
+        Blobs.Add(Entry.Path, Entry);
+        Names.Add(Entry.Path);
+      end;
+    var List := Names.ToArray;
+    if Grep.FOptions.Untracked then
+    begin
+      var Ignored: TVec<string> := nil;
+      if Grep.FOptions.Exclude = 2 then
+        Ignored := TVec<string>.Create;
+      var Others := TWorkTree.Create(Repo).Untracked(Index, Spec, TUntrackedMode.All, Ignored);
+      if Ignored <> nil then
+        Others := Others + Ignored.ToArray;
+      for var Path in Others do
+        if Scope.IsWanted(Path) then
+          List := List + [Path];
+      TArray.Sort<string>(List);
+    end;
+    if (Repo.Objects.Promisor <> nil) and Grep.FOptions.Cached then
+    begin
+      var Ids := TVec<TOid>.Create;
+      for var Entry in Blobs.Values do
+        if Entry.Mode <> ModeSubmodule then
+          Ids.Add(Entry.Id);
+      Repo.Objects.Prefetch(Ids.ToArray);
+    end;
+    for var Path in List do
+    begin
+      Grep.FRepo := Repo;
+      var Entry: TIndexEntry;
+      if Blobs.TryGetValue(Path, Entry) and (Entry.Mode = ModeSubmodule) then
+      begin
+        var Inner := ModuleAt(Grep, Repo, Path, Prefix, Scope);
+        if Inner <> nil then
+          SearchIndex(Grep, Inner, Prefix + Path + '/', nil, Scope);
+        Continue;
+      end;
+      if Grep.FOptions.Cached then
+      begin
+        Grep.Search('', Scope.NameOf(Prefix + Path), Path, Repo.Objects.ReadBlob(Entry.Id));
+        Continue;
+      end;
+      var Full := Repo.FullPath(Path);
+      var State := StateOf(Full);
+      if State.Exists and (State.Kind = TFileKind.fkFile) then
+        Grep.Search('', Scope.NameOf(Prefix + Path), Path, ReadFile(Full));
+    end;
+  finally
+    Blobs.Free;
+  end;
+end;
+
 function RunGrep(const Context: TContext): Integer;
 begin
   var Options := Default(TGrepOptions);
@@ -849,6 +987,7 @@ begin
   Options.LineNumbers := Config.GetBool('grep.linenumber', False);
   Options.Columns := Config.GetBool('grep.column', False);
   Options.FullNames := Config.GetBool('grep.fullname', False);
+  Options.Recurses := Config.GetBool('submodule.recurse', False);
   var Tokens: TArray<TToken>;
   var Rest: TArray<string>;
   var Paths: TArray<string>;
@@ -926,6 +1065,8 @@ begin
   Paths := Given + Paths;
   if Options.Cached and (Length(Revisions) > 0) then
     raise EPit.Create('--cached cannot be used with revisions');
+  if Options.Recurses and Options.Untracked then
+    raise EPit.Create('--untracked not supported with --recurse-submodules');
   if Options.Cached and (Options.NoIndex or Options.Untracked) then
     raise EPit.Create('--no-index or --untracked cannot be used with --cached');
 
@@ -996,6 +1137,14 @@ begin
         end;
         Result := False;
       end;
+  var Scope := Default(TGrepScope);
+  Scope.IsWanted := IsWanted;
+  Scope.NameOf := ShownName;
+  Scope.CanBeIn :=
+      function(Path: string): Boolean
+      begin
+        Result := Spec.IsEmpty or Spec.Matches(Path) or Spec.CanMatchBelow(Path);
+      end;
 
   if Length(Revisions) > 0 then
   begin
@@ -1010,59 +1159,13 @@ begin
       var Prefix := Name + ':';
       if Name.EndsWith(':') then
         Prefix := Name;
-      for var Item in FlattenTree(Repo.Objects, Repo.Objects.Peel(Id, TObjectKind.Tree)) do
-        if (Item.Mode <> ModeSubmodule) and (Item.Mode <> ModeLink) and IsWanted(Item.Path) then
-          Grep.Search(Prefix, ShownName(Item.Path), Item.Path, Repo.Objects.ReadBlob(Item.Id));
+      SearchTree(Grep, Repo, Repo.Objects.Peel(Id, TObjectKind.Tree), Prefix, '', Scope);
     end;
     Exit(Ord(not Grep.FFound));
   end;
-
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
-  var Tree: TWorkTree := nil;
   if not Options.Cached then
-  begin
     Repo.NeedWorkTree;
-    Tree := TWorkTree.Create(Repo);
-  end;
-  var Names := TVec<string>.Create;
-  var Blobs := TDictionary<string, TOid>.Create;
-  try
-    for var Entry in Index.Entries do
-      if (Entry.Mode <> ModeSubmodule) and (Entry.Mode <> ModeLink) and IsWanted(Entry.Path) then
-        if not Blobs.ContainsKey(Entry.Path) then
-        begin
-          Blobs.Add(Entry.Path, Entry.Id);
-          Names.Add(Entry.Path);
-        end;
-    var List := Names.ToArray;
-    if Options.Untracked then
-    begin
-      var Ignored: TVec<string> := nil;
-      if Options.Exclude = 2 then
-        Ignored := TVec<string>.Create;
-      var Others := Tree.Untracked(Index, Spec, TUntrackedMode.All, Ignored);
-      if Ignored <> nil then
-        Others := Others + Ignored.ToArray;
-      for var Path in Others do
-        if IsWanted(Path) then
-          List := List + [Path];
-      TArray.Sort<string>(List);
-    end;
-    for var Path in List do
-    begin
-      if Options.Cached then
-      begin
-        Grep.Search('', ShownName(Path), Path, Repo.Objects.ReadBlob(Blobs[Path]));
-        Continue;
-      end;
-      var Full := Repo.FullPath(Path);
-      if StateOf(Full).Kind = TFileKind.fkFile then
-        if StateOf(Full).Exists then
-          Grep.Search('', ShownName(Path), Path, ReadFile(Full));
-    end;
-  finally
-    Blobs.Free;
-  end;
+  SearchIndex(Grep, Repo, '', Spec, Scope);
   Result := Ord(not Grep.FFound);
 end;
 

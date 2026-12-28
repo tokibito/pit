@@ -7,6 +7,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.Delta,
   System.SysUtils;
 
 type

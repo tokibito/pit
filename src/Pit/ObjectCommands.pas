@@ -360,7 +360,12 @@ begin
     Exit;
   end;
   if Args.Has('e') then
-    Exit(Ord(not Repo.Objects.Exists(Id)));
+  begin
+    // In a partial clone this gets it
+    var Kind: TObjectKind;
+    var Size: Integer;
+    Exit(Ord(not Repo.Objects.TryHead(Id, Kind, Size)));
+  end;
   var Item: TRawObject;
   if not Repo.Objects.TryRead(Id, Item) then
     if Args.Has('p') then
@@ -394,9 +399,15 @@ type
   private
     FRepo: TRepo;
     FMessage: string;
+    // The hook has seen the changes
+    FIsPrepared: Boolean;
     FChanges: TArray<TRefChange>;
     procedure Read(const Verb: string; const Parts: TArray<string>; NoDeref, WithZeros: Boolean);
     procedure Check;
+    function Lines: string;
+    procedure Prepare;
+    procedure Drop;
+    procedure ApplyChanges;
     procedure Apply;
   public
     constructor Create(const ARepo: TRepo; const Message: string);
@@ -534,9 +545,56 @@ begin
   end;
 end;
 
-procedure TRefTransaction.Apply;
+// What the hook reference-transaction gets
+function TRefTransaction.Lines: string;
+begin
+  Result := '';
+  var Branch := FRepo.Refs.SymbolicTarget('HEAD');
+  var Extra := '';
+  for var Change in FChanges do
+  begin
+    var Values := Change.OldId.ToHex + ' ' + Change.NewId.ToHex + ' ';
+    Result := Result + Values + Change.Name + NewLine;
+    if (Change.Name = Branch) and not Change.NoDeref then
+      Extra := Values + 'HEAD' + NewLine;
+  end;
+  Result := Result + Extra;
+end;
+
+procedure TRefTransaction.Prepare;
 begin
   Check;
+  FRepo.Refs.Prepare(Lines);
+  FIsPrepared := True;
+end;
+
+procedure TRefTransaction.Drop;
+begin
+  if FIsPrepared or (Length(FChanges) > 0) then
+    FRepo.Refs.Finish(Lines, False);
+  FIsPrepared := False;
+  FChanges := [];
+end;
+
+procedure TRefTransaction.Apply;
+begin
+  if not FIsPrepared then
+    Prepare;
+  var IsDone := False;
+  FRepo.Refs.BeginBatch;
+  try
+    ApplyChanges;
+    IsDone := True;
+  finally
+    FRepo.Refs.EndBatch;
+    FRepo.Refs.Finish(Lines, IsDone);
+    FIsPrepared := False;
+    FChanges := [];
+  end;
+end;
+
+procedure TRefTransaction.ApplyChanges;
+begin
   // The value of each one is checked again once it is locked. Deletions make room for others.
   for var Pass := 1 to 2 do
     for var Change in FChanges do
@@ -565,7 +623,6 @@ begin
       else
         FRepo.Refs.Update(Change.Name, Change.NewId, FMessage);
     end;
-  FChanges := [];
 end;
 
 procedure TRefTransaction.Run(WithZeros, NoDeref: Boolean);
@@ -601,7 +658,7 @@ begin
           begin
             if State = 'closed' then
               raise EPit.Create('transaction is closed');
-            Check;
+            Prepare;
             State := 'prepared';
           end;
           'commit':
@@ -614,7 +671,7 @@ begin
         else
           if State = 'closed' then
             raise EPit.Create('transaction is closed');
-          FChanges := [];
+          Drop;
           State := 'closed';
         end;
         EmitLine(Verb + ': ok');
@@ -732,10 +789,7 @@ begin
   end;
   // An empty log is enough for it to be kept
   if Args.Has('create-reflog') and not Repo.Refs.HasLog(Target) then
-  begin
-    MakeDirectories(ParentOf(Repo.GitPath('logs/' + Target)));
-    WriteText(Repo.GitPath('logs/' + Target), '');
-  end;
+    Repo.Refs.LoggedToo := Target;
   if Args.Has('no-deref') then
     if HasExpected then
       Repo.Refs.UpdateDirectFrom(Name, Expected, NewId, Args.Get('m'))

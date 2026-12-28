@@ -27,6 +27,8 @@ function RunShown(const Command: TCommand): Integer;
 procedure RedirectOutput(const Target: TStream; WithErrors: Boolean);
 // To the error output, after what was written to the standard output
 procedure Note(const Text: string);
+// What another program has written for the error output
+procedure ErrorBytes(const Bytes: TBytes);
 
 type
   // An option with its value, or an argument without a name
@@ -109,23 +111,28 @@ end;
 
 procedure FlushOutput;
 begin
-  if (Pending = nil) or (Pending.Size = 0) or (Length(Outer) > 0) then
+  if Length(Outer) > 0 then
     Exit;
-  var Bytes := Pending.ToBytes;
-  Pending.Clear;
-  if Redirected <> nil then
-    try
-      Redirected.WriteBuffer(Bytes, 0, Length(Bytes))
-    except
-      // The user has left the pager
-      on Exception do
-      begin
-        Redirected := nil;
-        raise EPit.CreateSilent(0);
+  if (Pending <> nil) and (Pending.Size > 0) then
+  begin
+    var Bytes := Pending.ToBytes;
+    Pending.Clear;
+    if Redirected = nil then
+      TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes))
+    else
+      try
+        Redirected.WriteBuffer(Bytes, 0, Length(Bytes))
+      except
+        // The user has left the pager
+        on Exception do
+        begin
+          Redirected := nil;
+          raise EPit.CreateSilent(0);
+        end;
       end;
-    end
-  else
-    TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes));
+  end;
+  // Another program may write to it next
+  Flush(Output);
 end;
 
 function Capture(const Proc: TProc): TBytes;
@@ -190,6 +197,18 @@ begin
   end
   else
     WriteLn(ErrOutput, Text);
+end;
+
+procedure ErrorBytes(const Bytes: TBytes);
+begin
+  FlushOutput;
+  if (Redirected <> nil) and RedirectsErrors then
+  begin
+    Redirected.WriteBuffer(Bytes, 0, Length(Bytes));
+    Exit;
+  end;
+  TConsole.Error.WriteBuffer(Bytes, 0, Length(Bytes));
+  Flush(ErrOutput);
 end;
 
 { TArgs }

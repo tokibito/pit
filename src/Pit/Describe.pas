@@ -34,6 +34,10 @@ type
 // The name git describe gives to the commit. Raises when there is none.
 function DescribeOf(const Repo: TRepo; const Id: TOid; const Options: TDescribeOptions): string;
 
+// The nearest name of any kind, also of a tag that comes later, as `submodule status` shows it.
+// Empty when the commit is missing.
+function NameOfCommit(const Repo: TRepo; const Id: TOid): string;
+
 procedure RegisterDescribe;
 
 implementation
@@ -818,6 +822,34 @@ begin
       EmitLine('');
   end;
   Result := 0;
+end;
+
+function NameOfCommit(const Repo: TRepo; const Id: TOid): string;
+begin
+  if not Repo.Objects.Exists(Id) then
+    Exit('');
+  var Options := TDescribeOptions.Default;
+  for var Round := 1 to 3 do
+  begin
+    if Round = 3 then
+    begin
+      // After the tags that come later, any reference will do
+      var Namer := TNamer.Create(Repo, Repo.Objects.ReadCommit(Id).Time - DaySeconds);
+      Namer.AddRefs(True, [], [], True);
+      Result := Namer.NameOf(Id);
+      if Result <> '' then
+        Exit;
+      Options.AllRefs := True;
+      Options.Always := True;
+    end;
+    try
+      Exit(DescribeOf(Repo, Id, Options));
+    except
+      on EPit do
+        Options.AllTags := True;
+    end;
+  end;
+  Result := Repo.Objects.Abbreviate(Id);
 end;
 
 procedure RegisterDescribe;

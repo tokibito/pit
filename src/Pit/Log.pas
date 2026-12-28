@@ -243,12 +243,7 @@ begin
   Settings.KnowsNotes := (Notes <> nil) or not Args.Has('no-notes');
   Settings.ShowSignature := Config.GetBool('log.showsignature', False);
   case Args.LastOf('show-signature no-show-signature') of
-    'show-signature':
-    begin
-      if not Assigned(SignatureText) then
-        raise EPit.CreateError('unknown option `show-signature''', 129);
-      Settings.ShowSignature := True;
-    end;
+    'show-signature': Settings.ShowSignature := True;
     'no-show-signature': Settings.ShowSignature := False;
   end;
   Result := TCommitFormat.Create(Repo, Settings);

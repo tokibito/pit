@@ -23,6 +23,7 @@ uses
   Pit.Repo,
   Pit.Revisions,
   Pit.Wild,
+  Pit.Worktrees,
   System.Generics.Collections,
   System.Generics.Defaults,
   System.RegularExpressions,
@@ -245,6 +246,17 @@ begin
       raise EPit.Create('--local can only be used inside a git repository')
     else
       raise EPit.Create('not in a git directory');
+  if FArgs.Has('worktree') then
+  begin
+    if FRepo.Config.GetBool('extensions.worktreeconfig', False) then
+      Exit(FRepo.GitPath('config.worktree'));
+    if Length(ListWorktrees(FRepo)) > 1 then
+      raise EPit.Create(
+        '--worktree cannot be used with multiple working trees unless the config'#10 +
+            'extension worktreeConfig is enabled. Please read "CONFIGURATION FILE"'#10 +
+            'section in "git help worktree" for details'
+      );
+  end;
   Result := FRepo.GitPath('config');
 end;
 
@@ -260,7 +272,7 @@ begin
     if FRepo = nil then
       Result.LoadAll('')
     else
-      Result.LoadAll(FRepo.GitPath('config'));
+      Result.LoadAll(FRepo.GitPath('config'), FRepo.GitDir);
     Exit;
   end;
   Result.FollowsIncludes := FArgs.Has('includes');

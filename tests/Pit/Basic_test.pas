@@ -6,6 +6,7 @@ implementation
 
 uses
   Pit.Harness,
+  Pit.Platform,
   Puy.Testing,
   System.IOUtils,
   System.SysUtils;
@@ -526,7 +527,9 @@ begin
   Sleep(1100);
   Pair.Script('git status -s');
   Pair.Ok('add b');
-  Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
+  // Windows keeps no time that would tell, and git misses the change there too
+  if not IsWindows then
+    Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
 end;
 
 [Test]
@@ -565,7 +568,9 @@ begin
     git diff
     '''
   );
-  Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
+  // Windows keeps no time that would tell, and git misses the change there too
+  if not IsWindows then
+    Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
 end;
 
 [Test]
@@ -602,6 +607,9 @@ end;
 [Test]
 procedure NeedsNoOtherPrograms;
 begin
+  // There are no executable bits, and links need a privilege
+  if IsWindows then
+    Exit;
   var Box := TSandbox.Create;
   var Run: TProc<TArray<string>> :=
       procedure(Args: TArray<string>)

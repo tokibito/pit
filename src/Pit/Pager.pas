@@ -54,12 +54,12 @@ begin
   if not IsWanted and not ForcePager then
     Exit;
   // This one goes before the program of the setting
-  if HasEnvVar('GIT_PAGER') then
+  if IsEnvSet('GIT_PAGER') then
     Text := EnvVar('GIT_PAGER')
   else if (Text = '') and not Config.TryGet('core.pager', Text) then
   begin
     Text := EnvVar('PAGER');
-    if (Text = '') and not HasEnvVar('PAGER') then
+    if (Text = '') and not IsEnvSet('PAGER') then
     begin
       if FindProgram('less') = '' then
         Exit;
@@ -69,9 +69,9 @@ begin
   if (Text = '') or (Text = 'cat') then
     Exit;
   var Pager := ShellCommand(Text, []);
-  if not HasEnvVar('LESS') then
+  if not IsEnvSet('LESS') then
     Pager.Env('LESS', 'FRX');
-  if not HasEnvVar('LV') then
+  if not IsEnvSet('LV') then
     Pager.Env('LV', '-c');
   Pager.Env('GIT_PAGER_IN_USE', 'true');
   Pager.Stdin(TStdio.Pipe);

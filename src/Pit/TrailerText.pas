@@ -17,8 +17,6 @@ type
 
 // The trailers of a message, or none when its last part has other text
 function TrailersOf(const Message: string): TArray<TTrailer>;
-// The message with the trailer at its end, unless it is the last one already
-function AddTrailer(const Message, Line: string): string;
 
 // What `%(trailers:OPTIONS)` stands for. False when an option is not known, which is in Unknown
 function ExpandTrailers(
@@ -109,20 +107,6 @@ begin
   for var Item in LinesOf(Message) do
     if Item.Name <> '' then
       Result := Result + [Item];
-end;
-
-function AddTrailer(const Message, Line: string): string;
-begin
-  var Lines := LinesOf(Message);
-  if (Length(Lines) > 0) and (Lines[High(Lines)].Text = Line) then
-    Exit(Message);
-  Result := Message.TrimRight([#10]);
-  if Result = '' then
-    Exit(NewLine + Line + NewLine);
-  Result := Result + NewLine;
-  if Length(Lines) = 0 then
-    Result := Result + NewLine;
-  Result := Result + Line + NewLine;
 end;
 
 // `%x2C` and `%n` in the texts of the options

@@ -23,7 +23,9 @@ uses
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Submodules,
   Pit.Wild,
+  Pit.Worktrees,
   System.SysUtils;
 
 { --sq-quote and --parseopt }
@@ -603,7 +605,9 @@ begin
     '--is-inside-git-dir': Show(LowerCase(InGitDir.ToString));
     '--is-bare-repository': Show(LowerCase(Repo.Bare.ToString));
     '--git-dir', '--git-common-dir':
-      if (EnvVar('GIT_DIR') <> '') and not FAbsolute and not FRelative then
+      if (Option = '--git-common-dir') and Repo.IsLinked then
+        Show(PathText(Repo.CommonDir, False))
+      else if (EnvVar('GIT_DIR') <> '') and not FAbsolute and not FRelative then
         if Repo.Prefix = '' then
           Show(SlashPath(EnvVar('GIT_DIR')))
         else
@@ -641,9 +645,17 @@ begin
             Up := Up + '../';
       Show(Up);
     end;
-    '--is-shallow-repository': Show(LowerCase(IsFile(Repo.GitPath('shallow')).ToString));
+    '--is-shallow-repository': Show(
+      LowerCase((Length(Repo.Objects.ShallowIds) > 0).ToString)
+    );
     '--show-object-format': Show(ObjectFormat);
-    '--show-ref-format': Show('files');
+    '--show-ref-format': Show(Repo.Refs.Format);
+    '--show-superproject-working-tree':
+    begin
+      var Outer := SuperprojectOf(Repo);
+      if Outer <> '' then
+        Show(Outer);
+    end;
   end;
 end;
 
@@ -803,7 +815,7 @@ begin
         '--git-path':
         begin
           var Old := FRelative;
-          FRelative := not FAbsolute;
+          FRelative := FRelative or not FAbsolute and not FContext.Repo.IsLinked;
           Show(PathText(FContext.Repo.GitPath(TakeNext()), True));
           FRelative := Old;
           Continue;

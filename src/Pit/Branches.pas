@@ -12,9 +12,26 @@ procedure RegisterBranches;
 
 // Moves HEAD, the index and the files to a commit. Branch is a full name, or empty to detach
 // HEAD. Given is what the log says the target was.
+type
+  TCheckoutKind = (Nothing, Files, Branch);
+
+var
+  // What the command has done, for post-checkout
+  CheckedOut: TCheckoutKind;
+
 procedure SwitchTo(const Repo: TRepo; const Id: TOid; const Branch, Given: string; Force: Boolean);
 // `branch 'x' set up to track 'origin/x'.`
 procedure SetUpstream(const Repo: TRepo; const Branch, Upstream: string; Quiet: Boolean);
+// Makes or, with Force, moves a branch and says so in its log. Track is yes, no or empty for what
+// the settings say
+procedure CreateBranch(
+  const Repo: TRepo;
+  const Name, Start: string;
+  Force, Quiet: Boolean;
+  const Track: string
+);
+// The one remote-tracking reference with the name of a branch, or an empty string
+function GuessRemote(const Repo: TRepo; const Name: string): string;
 // The remote and the branch there that a remote-tracking reference stands for
 function FindRemoteOf(
   const Repo: TRepo;
@@ -37,7 +54,9 @@ uses
   Pit.Files,
   Pit.Format,
   Pit.History,
+  Pit.Hooks,
   Pit.Index,
+  Pit.Interactive,
   Pit.Log,
   Pit.Objects,
   Pit.Output,
@@ -48,16 +67,28 @@ uses
   Pit.RefLogs,
   Pit.Refs,
   Pit.Revisions,
+  Pit.Signing,
   Pit.Status,
+  Pit.SubmoduleCommands,
+  Pit.Trailers,
   Pit.Wild,
   Pit.WorkTree,
+  Pit.Worktrees,
   System.Generics.Collections,
+  System.Math,
   System.SysUtils;
 
 { Switching }
 
+var
+  // Whether the submodules go to the commits of the new tree too
+  Recursing: Boolean;
+
 procedure ShowLocalChanges(const Repo: TRepo; const Index: TIndex; const Tree: TWorkTree);
 begin
+  // The submodules are only moved after this
+  if Recursing then
+    Tree.IgnoreInSubmodules := 'all';
   // One line for each path that differs from the new commit
   var Lines := TDictionary<string, Char>.Create;
   // The modes in the commit
@@ -115,7 +146,10 @@ begin
   var OldName := HeadName(Repo);
   var OldId := Repo.HeadCommit;
   var NewTree := Repo.Objects.ReadCommit(Id).Tree;
+  if Recursing then
+    PrepareSubmodules(Repo, NewTree, Force);
   var Checkout := TCheckout.Create(Repo, Index);
+  Checkout.Describe(Branch, Id);
   if Force then
     Checkout.Force(NewTree)
   else
@@ -130,6 +164,7 @@ begin
     Repo.Refs.UpdateDirect('HEAD', Id, 'checkout: moving from ' + OldName + ' to ' + Given);
   if Force or (CurrentOperation(Repo) <> TOperation.Rebasing) then
     ClearOperation(Repo);
+  CheckedOut := TCheckoutKind.Branch;
 end;
 
 function FindRemoteOf(
@@ -177,7 +212,6 @@ begin
     EmitLine('branch ''' + Branch + ''' set up to track ''' + ShortRefName(Upstream) + '''.');
 end;
 
-// Makes or, with Force, moves a branch and says so in its log
 procedure CreateBranch(
   const Repo: TRepo;
   const Name, Start: string;
@@ -222,10 +256,13 @@ procedure SwitchToNew(
   const Repo: TRepo;
   const Name, Given: string;
   ForceCreate, Force, Quiet: Boolean;
-  const Track: string
+  const Track: string;
+  IgnoreOthers: Boolean = False
 );
 begin
   var Full := 'refs/heads/' + Name;
+  if ForceCreate and not IgnoreOthers and IsValidRefName(Full) then
+    CheckUnused(Repo, Full);
   // Empty for the current commit
   var Start := Given;
   if Start = '' then
@@ -256,7 +293,10 @@ begin
     if Moves then
       CheckNoConflicts(Index);
     var Checkout := TCheckout.Create(Repo, Index);
+    Checkout.Describe(Full, Id);
     var NewTree := Repo.Objects.ReadCommit(Id).Tree;
+    if Recursing and Moves then
+      PrepareSubmodules(Repo, NewTree, Force);
     if Force then
       Checkout.Force(NewTree)
     else if Moves then
@@ -273,6 +313,7 @@ begin
     if not Quiet and not Force and (Given <> '') then
       ShowLocalChanges(Repo, Index, Checkout.Tree);
   end;
+  CheckedOut := TCheckoutKind.Branch;
   if not Quiet then
     Note('Switched to a new branch ''' + Name + '''');
 end;
@@ -280,7 +321,8 @@ end;
 procedure SwitchToExisting(
   const Repo: TRepo;
   const Given: string;
-  Detach, Force, Quiet: Boolean
+  Detach, Force, Quiet: Boolean;
+  IgnoreOthers: Boolean = False
 );
 begin
   // Without a name the files stay as they are, and nothing is said about them
@@ -305,7 +347,11 @@ begin
   if not TryResolveCommit(Repo, Name, Id) then
     raise EPit.CreateFmt('invalid reference: %s', [Given]);
   if Full <> '' then
+  begin
     Repo.Refs.TryRead(Full, Id);
+    if (Full <> OldBranch) and not IgnoreOthers then
+      CheckUnused(Repo, Full);
+  end;
   SwitchTo(Repo, Id, Full, Name, Force);
   if Quiet then
     Exit;
@@ -318,6 +364,20 @@ begin
     Note(
       'Previous HEAD position was ' + Repo.Objects.Abbreviate(OldId) + ' ' +
           Repo.Objects.ReadCommit(OldId).Subject
+    );
+  if (Full = '') and (OldBranch <> '') and not Detach and
+      Repo.Config.GetBool('advice.detachedhead', True) then
+    Note(
+      'Note: switching to ''' + Name + '''.'#10#10 +
+          'You are in ''detached HEAD'' state. You can look around, make experimental'#10 +
+          'changes and commit them, and you can discard any commits you make in this'#10 +
+          'state without impacting any branches by switching back to a branch.'#10#10 +
+          'If you want to create a new branch to retain commits you create, you may'#10 +
+          'do so (now or later) by using -c with the switch command. Example:'#10#10 +
+          '  git switch -c <new-branch-name>'#10#10 +
+          'Or undo this operation with:'#10#10 +
+          '  git switch -'#10#10 +
+          'Turn off this advice by setting config variable advice.detachedHead to false'#10
     );
   if Full = '' then
     Note(
@@ -333,7 +393,6 @@ begin
   end;
 end;
 
-// The one remote-tracking reference with the name of a branch, or an empty string
 function GuessRemote(const Repo: TRepo; const Name: string): string;
 begin
   Result := '';
@@ -393,17 +452,19 @@ begin
   );
 end;
 
-function RunSwitch(const Context: TContext): Integer;
+function DoSwitch(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
     'c|create= C|force-create= d|detach f|force|discard-changes q|quiet t|track no-track ' +
-        'orphan= guess no-guess'
+        'orphan= guess no-guess ignore-other-worktrees ' +
+        'recurse-submodules=? no-recurse-submodules'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
   var Force := Args.Has('discard-changes');
+  Recursing := WantsRecursion(Repo, RecursionOption(Args));
   var Command := '';
   case CurrentOperation(Repo) of
     TOperation.Merging: Command := 'merge';
@@ -434,7 +495,8 @@ begin
       Args.Has('force-create'),
       Force,
       Quiet,
-      TrackOption(Args)
+      TrackOption(Args),
+      Args.Has('ignore-other-worktrees')
     );
     Exit(0);
   end;
@@ -472,7 +534,14 @@ begin
       raise NoBranch(Repo, Names[0]);
     raise EPit.CreateFmt('invalid reference: %s', [Names[0]]);
   end;
-  SwitchToExisting(Repo, Names[0], Args.Has('detach'), Force, Quiet);
+  SwitchToExisting(
+    Repo,
+    Names[0],
+    Args.Has('detach'),
+    Force,
+    Quiet,
+    Args.Has('ignore-other-worktrees')
+  );
   Result := 0;
 end;
 
@@ -489,6 +558,8 @@ type
     // 2 for ours and 3 for theirs of a conflict
     Stage: Integer;
     IgnoreUnmerged: Boolean;
+    // --recurse-submodules
+    MovesModules: Boolean;
   end;
 
 // Returns the number of files
@@ -511,7 +582,8 @@ begin
     begin
       for var Entry in Index.Entries do
       begin
-        if not Spec.Matches(Entry.Path) then
+        // One that is not in the work tree on purpose is not looked at
+        if Entry.SkipWorktree or not Spec.Matches(Entry.Path) then
           Continue;
         if Entry.Stage = 0 then
         begin
@@ -541,11 +613,17 @@ begin
     else
     begin
       for var Item in FlattenTree(Repo.Objects, Options.Tree) do
+      begin
+        var Old: TIndexEntry;
+        if Index.TryGet(Item.Path, Old) and Old.SkipWorktree and (Old.Id = Item.Id) and
+            (Old.Mode = Item.Mode) then
+          Continue;
         if Spec.Matches(Item.Path) then
         begin
           Wanted.Add(MakeEntry(Item.Path, Item.Mode, Item.Id));
           Names.Add(Item.Path);
         end;
+      end;
       // A path that is only in the index is known too
       if Options.Exact then
         for var Entry in Index.Entries do
@@ -581,6 +659,8 @@ begin
     CheckoutAttributes(Repo).UseTree(Options.Tree);
   for var Entry in Wanted.ToArray do
   begin
+    if Options.MovesModules and Options.Files and (Entry.Mode = ModeSubmodule) then
+      ForceSubmodule(Repo, Entry.Path, Entry.Id);
     var Known: TIndexEntry;
     var IsKnown := Index.TryGet(Entry.Path, Known) and (Known.Id = Entry.Id) and
         (Known.Mode = Entry.Mode);
@@ -619,10 +699,24 @@ function RunRestore(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'S|staged W|worktree s|source= ours theirs q|quiet ignore-unmerged overlay no-overlay'
+    'S|staged W|worktree s|source= ours theirs q|quiet ignore-unmerged overlay no-overlay ' +
+        'p|patch recurse-submodules=? no-recurse-submodules'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
+  var SourceId: TOid;
+  if Args.Has('source') and not TryResolve(Repo, Args.Get('source'), SourceId) then
+    raise EPit.CreateFmt('could not resolve %s', [Args.Get('source')]);
+  if Args.Has('patch') then
+    Exit(
+      RunRestorePatch(
+        Repo,
+        Args.Get('source'),
+        Args.Has('staged'),
+        Args.Has('worktree') or not Args.Has('staged'),
+        Args.All
+      )
+    );
   if Length(Args.All) = 0 then
     raise EPit.Create('you must specify path(s) to restore');
   var Options := Default(TRestoreOptions);
@@ -630,17 +724,13 @@ begin
   Options.Files := Args.Has('worktree') or not Options.Staged;
   Options.Exact := not Args.Has('overlay');
   Options.IgnoreUnmerged := Args.Has('ignore-unmerged');
+  Options.MovesModules := WantsRecursion(Repo, RecursionOption(Args));
   if Args.Has('ours') then
     Options.Stage := 2
   else if Args.Has('theirs') then
     Options.Stage := 3;
   if Args.Has('source') then
-  begin
-    var Id: TOid;
-    if not TryResolve(Repo, Args.Get('source'), Id) then
-      raise EPit.CreateFmt('could not resolve %s', [Args.Get('source')]);
-    Options.Tree := Repo.Objects.Peel(Id, TObjectKind.Tree);
-  end
+    Options.Tree := Repo.Objects.Peel(SourceId, TObjectKind.Tree)
   else if Options.Staged then
   begin
     if Repo.HeadCommit.IsZero then
@@ -648,20 +738,23 @@ begin
     Options.Tree := Repo.HeadTree;
   end;
   RestorePaths(Repo, Args.All, Options);
+  CheckedOut := TCheckoutKind.Files;
   Result := 0;
 end;
 
-function RunCheckout(const Context: TContext): Integer;
+function DoCheckout(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
     'b= B= d|detach f|force q|quiet t|track no-track orphan= ours theirs guess no-guess ' +
-        'overlay no-overlay'
+        'overlay no-overlay p|patch ignore-other-worktrees recurse-submodules=? ' +
+        'no-recurse-submodules'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.Free;
   var Quiet := Args.Has('quiet');
+  Recursing := WantsRecursion(Repo, RecursionOption(Args));
   Result := 0;
   if Args.Has('orphan') then
   begin
@@ -683,7 +776,8 @@ begin
       Args.Has('B'),
       Args.Has('force'),
       Quiet,
-      TrackOption(Args)
+      TrackOption(Args),
+      Args.Has('ignore-other-worktrees')
     );
     Exit;
   end;
@@ -735,7 +829,9 @@ begin
       raise EPit.CreateFmt('invalid reference: %s', [Names[0]]);
     Paths := Names + Paths;
   end;
-  if (Length(Paths) = 0) and not Args.HasDashes then
+  if Args.Has('patch') then
+    Exit(RunCheckoutPatch(Repo, Source, Paths));
+  if (Length(Paths) = 0) and (not Args.HasDashes or (Source <> '')) then
   begin
     if Source = '' then
       if Args.Has('force') or Args.Has('detach') then
@@ -743,6 +839,7 @@ begin
       else
       begin
         // Only tells what has changed
+        CheckedOut := TCheckoutKind.Branch;
         ShowLocalChanges(
           Repo,
           TIndex.Create(Repo.IndexPath, Repo.WorkTree),
@@ -763,7 +860,14 @@ begin
         ShowLocalChanges(Repo, Index, TWorkTree.Create(Repo));
       Exit;
     end;
-    SwitchToExisting(Repo, Source, Args.Has('detach'), Args.Has('force'), Quiet);
+    SwitchToExisting(
+      Repo,
+      Source,
+      Args.Has('detach'),
+      Args.Has('force'),
+      Quiet,
+      Args.Has('ignore-other-worktrees')
+    );
     Exit;
   end;
   if Length(Paths) = 0 then
@@ -773,8 +877,11 @@ begin
     Options.Tree := ResolveKind(Repo, Source, TObjectKind.Tree);
     Options.Staged := True;
   end;
+  Options.MovesModules := Recursing;
   var Count := RestorePaths(Repo, Paths, Options);
-  if not Quiet then
+  CheckedOut := TCheckoutKind.Files;
+  // git is silent when the paths are after dashes
+  if not Quiet and not Args.HasDashes then
   begin
     var Noun := ' paths';
     if Count = 1 then
@@ -784,6 +891,27 @@ begin
       From := Repo.Objects.Abbreviate(Options.Tree);
     Note('Updated ' + Count.ToString + Noun + ' from ' + From);
   end;
+end;
+
+// Runs one of the two and then goes on in the submodules
+function WithSubmodules(const Context: TContext; const Proc: TCommandProc): Integer;
+begin
+  var Force := False;
+  for var Text in Context.Arguments do
+    Force := Force or (Text = '-f') or (Text = '--force') or (Text = '--discard-changes');
+  Result := Proc(Context);
+  if (Result = 0) and Recursing then
+    MoveSubmodules(Context.Repo, Force);
+end;
+
+function RunSwitch(const Context: TContext): Integer;
+begin
+  Result := WithSubmodules(Context, DoSwitch);
+end;
+
+function RunCheckout(const Context: TContext): Integer;
+begin
+  Result := WithSubmodules(Context, DoCheckout);
 end;
 
 { branch }
@@ -803,6 +931,11 @@ begin
   var Upstreams := TVec<string>.Create;
   // The names of their colors
   var Slots := TVec<string>.Create;
+  // Where other work trees have a branch
+  var Places := TVec<string>.Create;
+  var Others: TArray<TWorktreeInfo> := [];
+  if IsDirectory(Repo.CommonDir + '/worktrees') then
+    Others := ListWorktrees(Repo);
   var Detached: TArray<TRef> := [];
   if (Head = '') and not Args.Has('remotes') and not Repo.HeadCommit.IsZero and
       (Length(Args.All) = 0) then
@@ -849,6 +982,7 @@ begin
     Marks.Add('* ');
     Upstreams.Add('');
     Slots.Add('branch.current');
+    Places.Add('');
   end;
   for var Group in Groups do
     for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group), 'branch.sort') do
@@ -865,8 +999,18 @@ begin
           Continue;
       end;
       var Mark := '  ';
+      var Place := '';
+      for var Info in Others do
+        if (Info.Branch = Item.Name) and not Info.IsBare then
+          Place := Info.Path;
       if Item.Name = Head then
+      begin
         Mark := '* ';
+        Place := '';
+      end
+      else if Place <> '' then
+        Mark := '+ ';
+      Places.Add(Place);
       var Target := Repo.Refs.SymbolicTarget(Item.Name);
       if Target <> '' then
         Text := Text + ' -> ' + ShortRefName(Target);
@@ -886,8 +1030,8 @@ begin
     end;
   var Width := 0;
   for var Line in Lines.ToArray do
-    if Length(Line) > Width then
-      Width := Length(Line);
+    // Without what a symbolic one stands for
+    Width := Max(Width, Length(Line.Replace(' -> ', #10).Split([#10])[0]));
   for var I := 0 to Lines.Count - 1 do
   begin
     if not Args.Has('verbose') or Lines[I].Contains(' -> ') then
@@ -921,6 +1065,8 @@ begin
         Note := Colors.Paint('branch.upstream', ShortRefName(Upstreams[I])) + ': ' + Note;
     if Note <> '' then
       Note := '[' + Note + '] ';
+    if (Length(Args.GetAll('verbose')) > 1) and (Places[I] <> '') then
+      Note := '(' + Places[I] + ') ' + Note;
     EmitLine(
       Marks[I] + Colors.Start(Slots[I]) + Lines[I].PadRight(Width) + Colors.Stop + ' ' +
           Repo.Objects.Abbreviate(Ids[I]) + ' ' + Note +
@@ -945,9 +1091,10 @@ begin
       Result := 1;
       Continue;
     end;
-    if Repo.Refs.HeadBranch = Full then
+    var User: string;
+    if not Args.Has('remotes') and FindBranchUser(Repo, Full, True, User) then
     begin
-      Note('error: Cannot delete branch ''' + Name + ''' checked out at ''' + Repo.WorkTree + '''');
+      Note('error: cannot delete branch ''' + Name + ''' used by worktree at ''' + User + '''');
       Result := 1;
       Continue;
     end;
@@ -982,6 +1129,17 @@ begin
   end;
 end;
 
+// Nobody moves a branch below the files of a work tree
+procedure CheckMayMove(const Repo: TRepo; const Name: string);
+begin
+  var User: string;
+  if FindBranchUser(Repo, 'refs/heads/' + Name, True, User) then
+    raise EPit.CreateFmt(
+      'cannot force update the branch ''%s'' used by worktree at ''%s''',
+      [Name, User]
+    );
+end;
+
 procedure RenameBranch(const Repo: TRepo; const Args: TArgs);
 begin
   var Names := Args.All;
@@ -1006,20 +1164,35 @@ begin
     Repo.Refs.SetSymbolic('HEAD', NewFull);
     Exit;
   end;
-  if OldName <> NewName then
+  // Where the file system does not tell them apart, the new name seems to exist already
+  if (OldName <> NewName) and
+      not ((OldName.ToLower = NewName.ToLower) and
+      Repo.Config.GetBool('core.ignorecase', False)) then
     if Repo.Refs.Exists(NewFull) then
     begin
       if not Args.Has('M') and not Args.Has('force') then
         raise EPit.CreateFmt('a branch named ''%s'' already exists', [NewName]);
-      if Repo.Refs.HeadBranch = NewFull then
-        raise EPit.CreateFmt(
-          'cannot force update the branch ''%s'' used by worktree at ''%s''',
-          [NewName, Repo.WorkTree]
-        );
+      CheckMayMove(Repo, NewName);
       Repo.Refs.Delete(NewFull);
     end;
+  for var Info in ListWorktrees(Repo) do
+    if BranchInOperation(Info, OldFull) <> '' then
+      raise EPit.CreateFmt(
+        'branch %s is being %s at %s',
+        [OldFull, BranchInOperation(Info, OldFull), Info.Path]
+      );
   var Message := 'Branch: renamed ' + OldFull + ' to ' + NewFull;
+  var Users: TArray<TWorktreeInfo> := [];
+  if IsDirectory(Repo.CommonDir + '/worktrees') then
+    for var Info in ListWorktrees(Repo) do
+      if not Info.IsCurrent and (Info.Branch = OldFull) then
+        Users := Users + [Info];
   Repo.Refs.Rename(OldFull, NewFull, Message);
+  for var Info in Users do
+  begin
+    Repo.Refs.SetSymbolic(Info.RefName('HEAD'), NewFull);
+    Repo.Refs.LogOnly(Info.RefName('HEAD'), TOid.Zero, Info.Head, Message);
+  end;
   if IsHead then
   begin
     Repo.Refs.SetSymbolic('HEAD', NewFull);
@@ -1100,12 +1273,39 @@ begin
   else if Repo.Refs.HeadBranch <> '' then
     // The log names the branch
     Start := ShortRefName(Repo.Refs.HeadBranch);
-  if Args.Has('force') and (Repo.Refs.HeadBranch = 'refs/heads/' + Names[0]) then
-    raise EPit.CreateFmt(
-      'cannot force update the branch ''%s'' used by worktree at ''%s''',
-      [Names[0], Repo.WorkTree]
-    );
+  if Args.Has('force') then
+    CheckMayMove(Repo, Names[0]);
   CreateBranch(Repo, Names[0], Start, Args.Has('force'), Args.Has('quiet'), TrackOption(Args));
+end;
+
+// The hook runs after everything the command has said
+function WithHook(const Context: TContext; const Proc: TCommandProc): Integer;
+begin
+  CheckedOut := TCheckoutKind.Nothing;
+  var OldId := Context.Repo.HeadCommit;
+  Result := Proc(Context);
+  if (Result = 0) and (CheckedOut <> TCheckoutKind.Nothing) then
+    Result := RunPostCheckout(
+      Context.Repo,
+      OldId,
+      Context.Repo.HeadCommit,
+      CheckedOut = TCheckoutKind.Branch
+    );
+end;
+
+function RunSwitchHooked(const Context: TContext): Integer;
+begin
+  Result := WithHook(Context, RunSwitch);
+end;
+
+function RunRestoreHooked(const Context: TContext): Integer;
+begin
+  Result := WithHook(Context, RunRestore);
+end;
+
+function RunCheckoutHooked(const Context: TContext): Integer;
+begin
+  Result := WithHook(Context, RunCheckout);
 end;
 
 { tag }
@@ -1114,11 +1314,21 @@ function RunTag(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'l|list a|annotate m|message= F|file= d|delete f|force n=?' + RefListFlags
+    'l|list a|annotate m|message= F|file= d|delete f|force n=? s|sign no-sign ' +
+        'u|local-user= v|verify e|edit cleanup=' + RefListFlags
   );
   var Repo := Context.Repo;
   var Names := Args.All;
   Result := 0;
+  if Args.Has('verify') then
+  begin
+    if Args.Has('format') then
+      raise EPit.CreateError('unknown option `format''', 129);
+    for var Name in Names do
+      if not VerifyTag(Repo, Name, True, False) then
+        Result := 1;
+    Exit;
+  end;
   if Args.Has('delete') then
   begin
     for var Name in Names do
@@ -1182,7 +1392,12 @@ begin
   var Exists := Repo.Refs.TryRead(Full, OldId);
   if Exists and not Args.Has('force') then
     raise EPit.CreateFmt('tag ''%s'' already exists', [Names[0]]);
-  if Args.Has('annotate') or Args.Has('message') or Args.Has('file') then
+  var IsAnnotated := Args.Has('annotate') or Args.Has('message') or Args.Has('file');
+  var IsSigned := Args.Has('sign') or Args.Has('local-user') or
+      not Args.Has('no-sign') and
+      (Repo.Config.GetBool('tag.gpgsign', False) or
+      IsAnnotated and Repo.Config.GetBool('tag.forcesignannotated', False));
+  if IsAnnotated or IsSigned then
   begin
     var Message := '';
     for var Text in Args.GetAll('message') do
@@ -1192,22 +1407,35 @@ begin
       Message := Message + Chomp(Text) + NewLine;
     end;
     if Args.Has('file') then
-      Message := ReadText(Context.FullPath(Args.Get('file')))
-    else if not Args.Has('message') then
-      Message := EditText(Repo, Repo.GitPath('TAG_EDITMSG'), '');
-    Message := CleanMessage(Message, not Args.Has('message') and not Args.Has('file'));
+      Message := ReadText(Context.FullPath(Args.Get('file')));
+    var Edited := Args.Has('edit') or not Args.Has('message') and not Args.Has('file');
+    var Comment := CommentChar(Repo.Config, Message);
+    if Edited then
+    begin
+      var Hint := NewLine + 'Write a message for tag:'#10'  ' + Names[0] +
+          #10'Lines starting with ''' + Comment + ''' will be ignored.'#10;
+      if Args.Get('cleanup') = 'whitespace' then
+        Hint := Hint.Replace('ignored.', 'kept; you may remove them yourself if you want to.');
+      // The hint is only for an empty message
+      if Message = '' then
+        Message := NewLine + CommentLines(Hint, Comment)
+      else
+        Message := Chomp(Message);
+      Message := EditText(Repo, Repo.GitPath('TAG_EDITMSG'), Message);
+    end;
+    Message := CleanUp(Message, ParseCleanup(Args.Get('cleanup'), True), Comment);
     if (Message = '') and not Args.Has('message') then
       raise EPit.Create('no tag message?');
     var Kind: TObjectKind;
     var Size: Integer;
     Repo.Objects.TryHead(Id, Kind, Size);
-    Id := Repo.Objects.Write(
-      TObjectKind.Tag,
-      BytesOf(
-        'object ' + Id.ToHex + #10'type ' + KindNames[Kind] + #10'tag ' + Names[0] +
-            #10'tagger ' + Repo.CommitterIdent + #10#10 + Message
-      )
+    var Data := BytesOf(
+      'object ' + Id.ToHex + #10'type ' + KindNames[Kind] + #10'tag ' + Names[0] +
+          #10'tagger ' + Repo.CommitterIdent + #10#10 + Message
     );
+    if IsSigned then
+      Data := SignTag(Repo, Data, Args.Get('local-user'));
+    Id := Repo.Objects.Write(TObjectKind.Tag, Data);
   end;
   if Args.Has('force') then
     Repo.Refs.Update(Full, Id, '')
@@ -1241,9 +1469,9 @@ end;
 procedure RegisterBranches;
 begin
   RegisterCommand('branch', 'List, make, rename and delete branches', RunBranch);
-  RegisterCommand('switch', 'Switch to another branch', RunSwitch);
-  RegisterCommand('checkout', 'Switch to a commit, or restore files', RunCheckout);
-  RegisterCommand('restore', 'Restore files of the work tree or the index', RunRestore);
+  RegisterCommand('switch', 'Switch to another branch', RunSwitchHooked);
+  RegisterCommand('checkout', 'Switch to a commit, or restore files', RunCheckoutHooked);
+  RegisterCommand('restore', 'Restore files of the work tree or the index', RunRestoreHooked);
   RegisterCommand('tag', 'List, make and delete tags', RunTag);
   RegisterCommand('reflog', 'Show where references have been', RunReflog);
 end;

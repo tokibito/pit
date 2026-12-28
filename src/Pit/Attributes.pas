@@ -91,6 +91,8 @@ function IsAttributeName(const Name: string): Boolean;
 function AttributesOf(const Repo: TRepo): TAttributes;
 // The ones for files that are written to the work tree
 function CheckoutAttributes(const Repo: TRepo): TAttributes;
+// How long the marks of conflicts in a file are
+function MarkerSize(const Repo: TRepo; const Path: string): Integer;
 // After .gitattributes files may have changed
 procedure ResetAttributes(const Repo: TRepo);
 // `--attr-source`, an empty string for none
@@ -602,6 +604,14 @@ function AttributesOf(const Repo: TRepo): TAttributes;
 begin
   var At := KnownOf(Repo);
   Result := Known[At].Store;
+end;
+
+function MarkerSize(const Repo: TRepo; const Path: string): Integer;
+begin
+  var Items := AttributesOf(Repo).Find(Path, ['conflict-marker-size']);
+  if (Items[0].State <> TAttributeState.HasValue) or not TryStrToInt(Items[0].Value, Result) or
+      (Result <= 0) then
+    Result := 7;
 end;
 
 function CheckoutAttributes(const Repo: TRepo): TAttributes;

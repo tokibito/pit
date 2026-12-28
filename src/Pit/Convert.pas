@@ -82,6 +82,8 @@ type
     Renormalize: Boolean;
     // What is checked out, for the filters. May be empty
     RefName: string;
+    // Attributes in place of the usual ones for files that are written, or nil
+    Source: TAttributes;
     Treeish: TOid;
     constructor Create(const ARepo: TRepo);
     destructor Destroy; override;
@@ -390,7 +392,7 @@ begin
   if Items[4].State = TAttributeState.HasValue then
     Result.Filter := Items[4].Value;
   case Items[5].State of
-    TAttributeState.IsSet, TAttributeState.IsUnset:
+    TAttributeState.IsSet:
       raise EPit.Create('true/false are no valid working-tree-encodings');
     TAttributeState.HasValue:
       if CharsetOf(Items[5].Value) <> TCharset.Utf8 then
@@ -405,6 +407,8 @@ end;
 
 function TConverter.ToWriteRule(const Path: string): TConversion;
 begin
+  if Source <> nil then
+    Exit(Resolve(Source, Path));
   Result := Resolve(CheckoutAttributes(FRepo), Path);
 end;
 
@@ -585,6 +589,40 @@ begin
   end;
 end;
 
+// Reads a file with a `working-tree-encoding`. Returns what is wrong with it, or an empty string
+function DecodeFile(
+  const Path, Encoding: string;
+  const Data: TBytes;
+  out Text: TBytes
+): string;
+begin
+  Result := '';
+  Text := [];
+  var Charset := CharsetOf(Encoding);
+  var Bom := BomOf(Data, Encoding.Contains('32'));
+  var Family := 'UTF-' +
+      Encoding.ToUpper.Replace('UTF', '').Replace('-', '').Substring(0, 2);
+  if (Charset in [TCharset.Utf16LE, TCharset.Utf16BE, TCharset.Utf32LE, TCharset.Utf32BE]) and
+      (Bom <> TCharset.Unknown) then
+  begin
+    Note(
+      'hint: The file ''' + Path + ''' contains a byte order mark (BOM). Please use ' + Family +
+          ' as working-tree-encoding.'
+    );
+    Exit('BOM is prohibited in ''' + Path + ''' if encoded as ' + Encoding);
+  end;
+  if (Charset in [TCharset.Utf16, TCharset.Utf32]) and (Bom = TCharset.Unknown) then
+  begin
+    Note(
+      'hint: The file ''' + Path + ''' is missing a byte order mark (BOM). Please use ' + Family +
+          'BE or ' + Family + 'LE (depending on the byte order) as working-tree-encoding.'
+    );
+    Exit('BOM is required in ''' + Path + ''' if encoded as ' + Encoding);
+  end;
+  if not DecodeText(Data, Charset, Text) then
+    Result := 'failed to encode ''' + Path + ''' from ' + Encoding + ' to UTF-8';
+end;
+
 function TConverter.ToStored(const Path: string; const Data: TBytes; Mode: TStoreMode): TBytes;
 begin
   Result := Data;
@@ -598,42 +636,14 @@ begin
   end;
   if (Rule.Encoding <> '') and (Length(Result) > 0) then
   begin
-    var Charset := CharsetOf(Rule.Encoding);
-    var IsWide := Rule.Encoding.ToUpper.Contains('32');
-    var Bom := BomOf(Result, IsWide);
-    if (Charset in [TCharset.Utf16LE, TCharset.Utf16BE, TCharset.Utf32LE, TCharset.Utf32BE]) and
-        (Bom <> TCharset.Unknown) then
-    begin
-      Note(
-        'hint: The file ''' + Path + ''' contains a byte order mark (BOM). Please use UTF-' +
-            Rule.Encoding.ToUpper.Replace('UTF', '').Replace('-', '').Substring(0, 2) +
-            ' as working-tree-encoding.'
-      );
-      raise EPit.CreateFmt(
-        'BOM is prohibited in ''%s'' if encoded as %s',
-        [Path, Rule.Encoding]
-      );
-    end;
-    if (Charset in [TCharset.Utf16, TCharset.Utf32]) and (Bom = TCharset.Unknown) then
-    begin
-      var Name := 'UTF-' +
-          Rule.Encoding.ToUpper.Replace('UTF', '').Replace('-', '').Substring(0, 2);
-      Note(
-        'hint: The file ''' + Path + ''' is missing a byte order mark (BOM). Please use ' + Name +
-            'BE or ' + Name + 'LE (depending on the byte order) as working-tree-encoding.'
-      );
-      raise EPit.CreateFmt('BOM is required in ''%s'' if encoded as %s', [Path, Rule.Encoding]);
-    end;
     var Text: TBytes;
-    if DecodeText(Result, Charset, Text) then
+    var Problem := DecodeFile(Path, Rule.Encoding, Result, Text);
+    if Problem = '' then
       Result := Text
+    else if Mode = TStoreMode.Checked then
+      raise EPit.Create(Problem)
     else
-    begin
-      var Problem := 'failed to encode ''' + Path + ''' from ' + Rule.Encoding + ' to UTF-8';
-      if Mode = TStoreMode.Checked then
-        raise EPit.Create(Problem);
       Note('error: ' + Problem);
-    end;
   end;
   if (Rule.Mode <> TTextMode.Binary) and (Length(Result) > 0) then
   begin

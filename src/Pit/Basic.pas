@@ -4,6 +4,25 @@ unit Pit.Basic;
 
 interface
 
+uses
+  Pit.Index,
+  Pit.PathSpec,
+  Pit.Repo,
+  Pit.Sparse,
+  Pit.WorkTree,
+  System.SysUtils;
+
+// Brings the index up to date with the tracked files that match
+procedure UpdateTracked(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const Tree: TWorkTree;
+  const Spec: TPathSpec;
+  const Report: TProc<string>;
+  // Leaves out what it does not allow
+  const Guard: TSparseGuard = nil
+);
+
 procedure RegisterBasic;
 
 implementation
@@ -14,38 +33,47 @@ uses
   Pit.Checkout,
   Pit.Color,
   Pit.Command,
+  Pit.CommitGraph,
+  Pit.CommitMessage,
   Pit.Committing,
   Pit.Convert,
   Pit.Dates,
+  Pit.DiffOptions,
   Pit.Files,
   Pit.Format,
   Pit.Ignore,
-  Pit.Index,
+  Pit.Interactive,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,
   Pit.Pack,
-  Pit.PathSpec,
+  Pit.Patch,
   Pit.Refs,
-  Pit.Repo,
+  Pit.Rerere,
   Pit.Revisions,
+  Pit.Stash,
   Pit.Status,
-  Pit.WorkTree,
+  Pit.SubmoduleCommands,
+  Pit.Submodules,
+  Pit.TreeScan,
   Puy.Console,
-  System.Generics.Collections,
-  System.SysUtils;
+  System.Classes,
+  System.Generics.Collections;
 
 { add, rm, mv }
 
-// Brings the index up to date with the tracked files that match
 procedure UpdateTracked(
+  const Repo: TRepo;
   const Index: TIndex;
   const Tree: TWorkTree;
   const Spec: TPathSpec;
-  const Report: TProc<string>
+  const Report: TProc<string>;
+  const Guard: TSparseGuard
 );
 begin
+  Tree.OnlyStates := True;
   var Changes := Tree.Changes(Index, Spec, False);
+  Tree.OnlyStates := False;
   for var Path in Index.UnmergedPaths do
     if Spec.Matches(Path) then
     begin
@@ -57,11 +85,15 @@ begin
   SortChanges(Changes);
   for var Change in Changes do
   begin
+    if (Guard <> nil) and not Guard.Allows(Change.Path) then
+      Continue;
     var IsGone := Change.Status = 'D';
     if Change.Status = 'U' then
     begin
       var State := StateOf(Tree.FullPath(Change.Path));
-      IsGone := not State.Exists or (State.Kind = TFileKind.fkDirectory);
+      IsGone := not State.Exists or
+          (State.Kind = TFileKind.fkDirectory) and
+          not IsPopulated(Repo, Change.Path);
     end;
     if IsGone then
     begin
@@ -77,15 +109,53 @@ begin
   end;
 end;
 
+// Adds another repository in the work tree, which is a submodule nobody else can get
+procedure AddEmbedded(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const Tree: TWorkTree;
+  const Name: string;
+  DryRun: Boolean;
+  var HasWarned: Boolean
+);
+begin
+  var Path := Name.TrimRight(['/']);
+  var Entry := Tree.StoreFile(Path);
+  Note('warning: adding embedded git repository: ' + Path);
+  if not HasWarned then
+    Note(
+      'hint: You''ve added another git repository inside your current repository.'#10 +
+          'hint: Clones of the outer repository will not contain the contents of'#10 +
+          'hint: the embedded repository and will not know how to obtain it.'#10 +
+          'hint: If you meant to add a submodule, use:'#10'hint: '#10 +
+          'hint: '#9'git submodule add <url> ' + Path + #10'hint: '#10 +
+          'hint: If you added this path by mistake, you can remove it from the'#10 +
+          'hint: index with:'#10'hint: '#10'hint: '#9'git rm --cached ' + Path + #10'hint: '#10 +
+          'hint: See "git help submodule" for more information.'
+    );
+  HasWarned := True;
+  if not DryRun then
+    Index.Put(Entry);
+end;
+
 function RunAdd(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add renormalize'
+    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add renormalize sparse ' +
+        'p|patch i|interactive'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
+  if (Args.Has('patch') or Args.Has('interactive')) and Args.Has('dry-run') then
+    raise EPit.Create(
+      'options ''--dry-run'' and ''--interactive/--patch'' cannot be used together'
+    );
+  if Args.Has('patch') then
+    Exit(RunAddPatch(Context, Names));
+  if Args.Has('interactive') then
+    Exit(RunAddInteractive(Context, Names));
   Result := 0;
   if (Length(Names) = 0) and not Args.Has('all') and not Args.Has('update') and
       not Args.Has('renormalize') then
@@ -143,9 +213,26 @@ begin
   end;
   for var Entry in Index.Entries do
     Spec.Matches(Entry.Path);
+  var Guard := TSparseGuard.Create(Repo, Index, Args.Has('sparse'));
+  Guard.CheckItems(Spec, Untracked);
+  var Allowed := TVec<string>.Create;
+  for var Path in Untracked do
+    if Guard.Allows(Path) then
+      Allowed.Add(Path)
+    else
+      Guard.Refuse(Path);
+  Untracked := Allowed.ToArray;
   var Refused: TArray<string> := [];
   for var Item in Spec.Items do
   begin
+    var Outer := Item.Path;
+    while Outer.Contains('/') do
+    begin
+      Outer := ParentOf(Outer);
+      var Module: TIndexEntry;
+      if Index.TryGet(Outer, Module) and (Module.Mode = ModeSubmodule) then
+        raise EPit.CreateFmt('Pathspec ''%s'' is in submodule ''%s''', [Item.Text, Outer]);
+    end;
     if Item.Excluded or (Item.Path = '') or Args.Has('update') then
       Continue;
     var State := StateOf(Repo.FullPath(Item.Path));
@@ -189,7 +276,7 @@ begin
   end;
 
   if not Args.Has('intent-to-add') then
-    UpdateTracked(Index, Tree, Spec, Report)
+    UpdateTracked(Repo, Index, Tree, Spec, Report, Guard)
   else
   begin
     // Contents are not stored, but files that are gone are taken out
@@ -205,11 +292,15 @@ begin
           Untracked := Untracked + [Path];
       end;
   end;
+  var HasWarned := not Repo.Config.GetBool('advice.addembeddedrepo', True);
   for var Path in Untracked do
   begin
     if Path.EndsWith('/') then
-      // A repository in the work tree
+    begin
+      AddEmbedded(Repo, Index, Tree, Path, Args.Has('dry-run'), HasWarned);
+      Report('add ''' + Path + '''');
       Continue;
+    end;
     if Args.Has('intent-to-add') then
     begin
       var Entry := MakeEntry(Path, ModeFile, Repo.Objects.Write(TObjectKind.Blob, []));
@@ -227,6 +318,8 @@ begin
   end;
   if not Args.Has('dry-run') then
     Index.Save;
+  if Guard.Report then
+    Result := 1;
   if Length(Refused) > 0 then
   begin
     Note(
@@ -239,18 +332,28 @@ end;
 
 function RunRm(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'cached f|force r q|quiet n|dry-run ignore-unmatch');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'cached f|force r q|quiet n|dry-run ignore-unmatch sparse'
+  );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   if Length(Args.All) = 0 then
     raise EPit.Create('No pathspec was given. Which files should I remove?');
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, not Args.Has('dry-run'));
   var Tree := TWorkTree.Create(Repo);
+  // Nothing in a submodule is to be lost
+  Tree.IgnoreInSubmodules := 'none';
   var Spec := TPathSpec.Create(Repo, Args.All);
   var Paths := TVec<string>.Create;
+  var Guard := TSparseGuard.Create(Repo, Index, Args.Has('sparse'));
+  Guard.CheckItems(Spec, []);
   for var Entry in Index.Entries do
-    if Spec.Matches(Entry.Path) and ((Paths.Count = 0) or (Paths.Last <> Entry.Path)) then
+    if Spec.Matches(Entry.Path) and ((Paths.Count = 0) or (Paths.Last <> Entry.Path)) and
+        Guard.Allows(Entry.Path) then
       Paths.Add(Entry.Path);
+  if Guard.Report and (Paths.Count = 0) then
+    Exit(1);
   for var Item in Spec.Items do
   begin
     if not Item.Used and not Args.Has('ignore-unmatch') then
@@ -352,6 +455,13 @@ begin
             raise EPit.CreateFmt('git rm: ''%s'': Is a directory', [Path]);
           Continue;
         end;
+        if IsModule then
+        begin
+          if IsDirectory(Repo.FullPath(Path) + '/.git') then
+            AbsorbGitDir(Repo, Path);
+          RemoveTree(Repo.FullPath(Path));
+          RemoveModuleSection(Repo, Index, Path);
+        end;
         Tree.Remove(Path);
         HasRemoved := True;
       end;
@@ -374,7 +484,7 @@ type
 
 function RunMv(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'f|force n|dry-run v|verbose k');
+  var Args := TArgs.Create(Context.Arguments, 'f|force n|dry-run v|verbose k sparse');
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
@@ -387,6 +497,7 @@ begin
   if not IntoDirectory and (Length(Names) > 2) then
     raise EPit.CreateFmt('destination ''%s'' is not a directory', [LastName]);
 
+  var Guard := TSparseGuard.Create(Repo, Index, Args.Has('sparse'));
   // Everything is checked first, so that a refusal leaves nothing half done
   var Steps := TVec<TMoveStep>.Create;
   for var I := 0 to High(Names) - 1 do
@@ -417,9 +528,18 @@ begin
         Problem := 'can not move directory into itself'
       else if State.Kind = TFileKind.fkDirectory then
       begin
-        if Index.Contains(Step.Source) then
+        var Module: TIndexEntry;
+        if Index.Contains(Step.Source) and
+            not (Index.TryGet(Step.Source, Module) and (Module.Mode = ModeSubmodule)) then
           raise EPit.CreateFmt('Directory %s is in index and no submodule?', [Step.Source]);
-        if not Index.HasBelow(Step.Source) then
+        if Index.Contains(Step.Source) then
+        begin
+          if Found.Exists then
+            Problem := 'destination already exists'
+          else if Seen.ContainsKey(Step.Target) then
+            Problem := 'multiple sources for the same target';
+        end
+        else if not Index.HasBelow(Step.Source) then
           Problem := 'source directory is empty'
         else if Found.Exists then
           Problem := 'destination already exists'
@@ -456,6 +576,18 @@ begin
       end
       else if Found.Exists and Args.Has('verbose') then
         Note('warning: overwriting ''' + Step.Target + '''');
+      if (Problem = '') and not Step.IsWhole then
+      begin
+        var IsAllowed := True;
+        for var Path in [Step.Source, Step.Target] do
+          if not Guard.Allows(Path) then
+          begin
+            Guard.Refuse(Path);
+            IsAllowed := False;
+          end;
+        if not IsAllowed then
+          Continue;
+      end;
       if Problem <> '' then
       begin
         if Args.Has('k') then
@@ -479,6 +611,8 @@ begin
             [Step.Source, Whole.Source]
           );
 
+  if Guard.Report then
+    Exit(1);
   Result := 0;
   var Failed: TArray<string> := [];
   for var Step in Accepted.ToArray do
@@ -496,6 +630,9 @@ begin
     begin
       // A link to a directory will do
       var Parent := ParentOf(Repo.FullPath(Step.Target));
+      // A place outside of a sparse checkout is not there
+      if Args.Has('sparse') and not Guard.InCheckout(Step.Target) then
+        MakeDirectories(Parent);
       if not IsDirectory(Parent) then
       begin
         if Args.Has('k') then
@@ -517,8 +654,13 @@ begin
       Index.Remove(Step.Source);
       Moved.Path := Step.Target;
       Index.Put(Moved);
+      if Moved.Mode = ModeSubmodule then
+        RenameModulePath(Repo, Index, Step.Source, Step.Target);
     end;
   end;
+  // What was moved out of a sparse checkout leaves the work tree
+  if Args.Has('sparse') and not Args.Has('dry-run') then
+    TCheckout.Create(Repo, Index).ApplySparse;
   if not Args.Has('dry-run') then
     Index.Save;
 end;
@@ -529,7 +671,8 @@ function RunStatus(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    's|short b|branch porcelain=? u|untracked-files=? ignored=? z long'
+    's|short b|branch porcelain=? u|untracked-files=? ignored=? z long v|verbose ' +
+        'ignore-submodules=?'
   );
   var Mode := TUntrackedMode.Normal;
   var ShowUntracked := True;
@@ -555,7 +698,9 @@ begin
     TPathSpec.Create(Context.Repo, Args.All),
     ShowUntracked,
     Mode,
-    Args.Has('ignored')
+    Args.Has('ignored'),
+    nil,
+    IgnoreInSubmodules(Args)
   );
   if not Args.Has('porcelain') and not Args.Has('z') then
     Status.Colors := TColors.Create(
@@ -569,254 +714,18 @@ begin
       Args.Has('z')
     )
   else
+  begin
     Status.ShowLong(False);
-  Result := 0;
-end;
-
-{ commit }
-
-function ReadMessageFile(const Context: TContext; const Name: string): string;
-begin
-  if Name <> '-' then
-    Exit(ReadText(Context.FullPath(Name)));
-  var Lines := '';
-  while not Eof do
-    Lines := Lines + TConsole.ReadLine + NewLine;
-  Result := Lines;
-end;
-
-function MergeParents(const Repo: TRepo): TArray<TOid>;
-begin
-  Result := [];
-  if IsFile(Repo.GitPath('MERGE_HEAD')) then
-    for var Line in Chomp(ReadText(Repo.GitPath('MERGE_HEAD'))).Split([NewLine]) do
-      Result := Result + [TOid.Parse(Line)];
-end;
-
-function RunCommit(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(
-    Context.Arguments,
-    'm|message= F|file= a|all amend allow-empty allow-empty-message C|reuse-message= author= ' +
-        'date= q|quiet n|no-verify e|edit no-edit i|include o|only s|signoff reset-author ' +
-        'dry-run v|verbose no-gpg-sign no-status'
-  );
-  var Repo := Context.Repo;
-  Repo.NeedWorkTree;
-  var Head := Repo.HeadCommit;
-  var Amend := Args.Has('amend');
-  if Amend and Head.IsZero then
-    raise EPit.Create('You have nothing to amend.');
-  var Operation := CurrentOperation(Repo);
-  if Amend and (Operation = TOperation.Merging) then
-    raise EPit.Create('You are in the middle of a merge -- cannot amend.');
-  if Amend and (Operation = TOperation.CherryPicking) then
-    raise EPit.Create('You are in the middle of a cherry-pick -- cannot amend.');
-
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-  var Tree := TWorkTree.Create(Repo);
-  var Silent: TProc<string> :=
-      procedure(Text: string)
-      begin
-      end;
-  var Paths := Args.All;
-  // The index that is committed: another one when only some paths are
-  var Partial: TIndex := nil;
-  if Length(Paths) > 0 then
-  begin
-    if Args.Has('all') then
-      raise EPit.CreateFmt('paths ''%s ...'' with -a does not make sense', [Paths[0]]);
-    var Spec := TPathSpec.Create(Repo, Paths);
-    if not Args.Has('include') then
-    begin
-      if Operation = TOperation.Merging then
-        raise EPit.Create('cannot do a partial commit during a merge.');
-      if Operation = TOperation.CherryPicking then
-        raise EPit.Create('cannot do a partial commit during a cherry-pick.');
-      Partial := TIndex.Create('', '');
-      for var Item in FlattenTree(Repo.Objects, Repo.HeadTree) do
-      begin
-        Spec.Matches(Item.Path);
-        Partial.Put(MakeEntry(Item.Path, Item.Mode, Item.Id));
-      end;
-    end;
-    for var Entry in Index.Entries do
-      Spec.Matches(Entry.Path);
-    if not Args.Has('include') then
-      Spec.CheckAllMatched;
-    UpdateTracked(Index, Tree, Spec, Silent);
-    if Partial <> nil then
-    begin
-      for var Entry in Partial.Entries do
-        if Spec.Matches(Entry.Path) and not Index.Contains(Entry.Path) then
-          Partial.Remove(Entry.Path);
-      for var Entry in Index.Entries do
-        if Spec.Matches(Entry.Path) then
-          Partial.Put(Entry);
-    end;
-  end
-  else if Args.Has('all') then
-    UpdateTracked(Index, Tree, TPathSpec.Create(Repo, []), Silent);
-  var Committed := Index;
-  if Partial <> nil then
-    Committed := Partial;
-  if Committed.HasConflicts then
-  begin
-    for var Path in Committed.UnmergedPaths do
-      EmitLine('U'#9 + Path);
-    raise EPit.CreateError(
-      'Committing is not possible because you have unmerged files.'#10 +
-          'hint: Fix them up in the work tree, and then use ''git add/rm <file>'''#10 +
-          'hint: as appropriate to mark resolution and make a commit.'#10 +
-          'fatal: Exiting because of an unresolved conflict.',
-      128
+    Emit(
+      VerboseText(
+        Context.Repo,
+        Status.Staged,
+        Status.Unstaged,
+        Length(Args.GetAll('verbose')),
+        ''
+      )
     );
   end;
-
-  var Details := Default(TCommitDetails);
-  Details.Head := Head;
-  Details.Tree := WriteTreeOf(Committed, Repo.Objects);
-  var Old: TCommit := nil;
-  if Amend then
-    Old := Repo.Objects.ReadCommit(Head);
-  if Amend then
-    Details.Parents := Old.Parents
-  else if not Head.IsZero then
-    Details.Parents := [Head] + MergeParents(Repo);
-
-  if not Args.Has('allow-empty') and (Operation <> TOperation.Merging) then
-  begin
-    var ParentTree := EmptyTree;
-    if Length(Details.Parents) > 0 then
-      ParentTree := Repo.Objects.ReadCommit(Details.Parents[0]).Tree;
-    // The first commit may not be empty either; an amended merge may
-    if (Details.Tree = ParentTree) and (Length(Details.Parents) < 2) then
-    begin
-      if Amend then
-      begin
-        if Repo.Refs.HeadBranch <> '' then
-          EmitLine('On branch ' + ShortRefName(Repo.Refs.HeadBranch));
-        EmitLine('No changes');
-        Note(
-          'You asked to amend the most recent commit, but doing so would make'#10 +
-              'it empty. You can repeat your command with --allow-empty, or you can'#10 +
-              'remove the commit entirely with "git reset HEAD^".'
-        );
-        Exit(1);
-      end;
-      if not Args.Has('quiet') then
-        // Of the index that would have been committed
-        TStatus.Create(
-          Repo,
-          TPathSpec.Create(Repo, []),
-          True,
-          TUntrackedMode.Normal,
-          False,
-          Index
-        ).ShowLong(True);
-      Exit(1);
-    end;
-  end;
-  // An index that stays as it is does not have to be locked while the user writes the message.
-  // Others may change it from now on: it must not be saved again.
-  var ChangesIndex := (Length(Paths) > 0) or Args.Has('all');
-  if not ChangesIndex and not Args.Has('dry-run') then
-    Index.Save;
-
-  // The message
-  var Message := '';
-  var Edited := Args.Has('edit');
-  for var Text in Args.GetAll('message') do
-  begin
-    if Message <> '' then
-      Message := Message + NewLine;
-    Message := Message + Chomp(Text) + NewLine;
-  end;
-  var Reused: TCommit := nil;
-  if Args.Has('reuse-message') then
-    Reused := Repo.Objects.ReadCommit(ResolveCommit(Repo, Args.Get('reuse-message')));
-  if Args.Has('file') then
-    Message := ReadMessageFile(Context, Args.Get('file'))
-  else if Reused <> nil then
-    Message := Reused.Message
-  else if not Args.Has('message') then
-  begin
-    Edited := not Args.Has('no-edit');
-    if Amend then
-      Message := Old.Message
-    else if IsFile(Repo.GitPath('MERGE_MSG')) then
-      Message := ReadText(Repo.GitPath('MERGE_MSG'));
-  end;
-  if Edited then
-    Message := CleanMessage(EditText(Repo, Repo.GitPath('COMMIT_EDITMSG'), Message), True)
-  else
-    // Lines with # are only taken for comments after an editor
-    Message := CleanMessage(Message);
-  if Args.Has('signoff') then
-  begin
-    var Line := 'Signed-off-by: ' +
-        Repo.CommitterIdent.Substring(0, Repo.CommitterIdent.IndexOf('>') + 1);
-    if not Message.Contains(Line) then
-      Message := Message + NewLine + Line + NewLine;
-  end;
-  if (Message = '') and not Args.Has('allow-empty-message') then
-  begin
-    Note('Aborting commit due to empty commit message.');
-    Exit(1);
-  end;
-  Details.Message := Message;
-
-  // The author
-  if Reused <> nil then
-    Details.Author := Reused.Author
-  else if Amend and not Args.Has('reset-author') then
-    Details.Author := Old.Author
-  else if Operation = TOperation.CherryPicking then
-    Details.Author := Repo.Objects.ReadCommit(
-      TOid.Parse(ReadText(Repo.GitPath('CHERRY_PICK_HEAD')).Trim)
-    ).Author
-  else
-    Details.Author := Repo.AuthorIdent;
-  var Name: string;
-  var Email: string;
-  var Time: Int64;
-  var Zone: string;
-  SplitIdent(Details.Author, Name, Email, Time, Zone);
-  var Date := Time.ToString + ' ' + Zone;
-  if Args.Has('author') then
-  begin
-    var Given := Args.Get('author');
-    if not Given.Contains('<') then
-      raise EPit.CreateFmt(
-        '--author ''%s'' is not ''Name <email>'' and matches no existing author',
-        [Given]
-      );
-    var UnusedTime: Int64;
-    var UnusedZone: string;
-    SplitIdent(Given, Name, Email, UnusedTime, UnusedZone);
-  end;
-  if Args.Has('date') then
-    Date := ParseDate(Args.Get('date'));
-  Details.Author := Name + ' <' + Email + '> ' + Date;
-
-  Details.Action := 'commit';
-  if Amend then
-    Details.Action := 'commit (amend)'
-  else if Head.IsZero then
-    Details.Action := 'commit (initial)'
-  else if Operation = TOperation.Merging then
-    Details.Action := 'commit (merge)'
-  else if Operation = TOperation.CherryPicking then
-    Details.Action := 'commit (cherry-pick)';
-  Details.Verbose := not Args.Has('quiet');
-  Details.ShowDate := Amend or Args.Has('date') or (Reused <> nil) or
-      (Operation = TOperation.CherryPicking);
-  if Args.Has('dry-run') then
-    Exit(0);
-  MakeCommit(Repo, Details);
-  if ChangesIndex then
-    Index.Save;
-  ClearOperation(Repo);
   Result := 0;
 end;
 
@@ -842,7 +751,10 @@ end;
 
 function RunReset(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'soft mixed hard keep q|quiet');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'soft mixed hard keep q|quiet p|patch recurse-submodules=? no-recurse-submodules'
+  );
   var Repo := Context.Repo;
   var Names := Args.Free;
   var Target := 'HEAD';
@@ -860,6 +772,12 @@ begin
         not TIndex.Create(Repo.IndexPath, Repo.WorkTree).Contains(RepoPath(Repo, Names[0])) then
       raise UnknownRevision(Names[0]);
   var Paths := Names + Args.AfterDashes;
+  if Args.Has('patch') then
+  begin
+    if Args.Has('soft') or Args.Has('mixed') or Args.Has('hard') or Args.Has('keep') then
+      raise EPit.Create('options ''--patch'' and ''--{hard,mixed,soft}'' cannot be used together');
+    Exit(RunResetPatch(Repo, Target, Paths));
+  end;
   Result := 0;
   if Length(Paths) > 0 then
   begin
@@ -891,6 +809,7 @@ begin
     finally
       Files.Free;
     end;
+    Index.HasOtherEntries := True;
     Index.Save;
     if not Args.Has('quiet') and not Repo.Bare then
       ShowUnstaged(TWorkTree.Create(Repo), Index);
@@ -912,8 +831,16 @@ begin
   else
   begin
     Repo.NeedWorkTree;
+    var Recursing := (Args.Has('hard') or Args.Has('keep')) and
+        WantsRecursion(Repo, RecursionOption(Args));
+    if Recursing then
+      PrepareSubmodules(Repo, NewTree, Args.Has('hard'));
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     var Checkout := TCheckout.Create(Repo, Index);
+    var RefName := FullRefName(Repo, Target);
+    if RefName = 'HEAD' then
+      RefName := Repo.Refs.HeadBranch;
+    Checkout.Describe(RefName, NewId);
     if Args.Has('keep') then
     begin
       if Index.HasConflicts or (CurrentOperation(Repo) = TOperation.Merging) then
@@ -933,7 +860,10 @@ begin
       Checkout.Force(NewTree)
     else
       Checkout.ResetIndex(NewTree);
+    Index.HasOtherEntries := not Index.HasMovedFiles;
     Index.Save;
+    if Recursing then
+      MoveSubmodules(Repo, Args.Has('hard'));
     if not Args.Has('hard') and not Args.Has('keep') and not Args.Has('quiet') then
       ShowUnstaged(Checkout.Tree, Index);
   end;
@@ -949,7 +879,12 @@ begin
       );
   end;
   if not Args.Has('soft') then
+  begin
     ClearOperation(Repo);
+    // What rerere has noted about the merge belongs to it
+    RemoveFile(Repo.GitPath('MERGE_RR'));
+    EndMergeAutoStash(Repo, False);
+  end;
 end;
 
 procedure RegisterBasic;
@@ -958,7 +893,6 @@ begin
   RegisterCommand('rm', 'Remove files from the work tree and the index', RunRm);
   RegisterCommand('mv', 'Move or rename files', RunMv);
   RegisterCommand('status', 'Show what has changed', RunStatus);
-  RegisterCommand('commit', 'Store the index as a commit', RunCommit);
   RegisterCommand('reset', 'Move the branch, and the index and files with it', RunReset);
 end;
 

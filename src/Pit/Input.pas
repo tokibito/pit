@@ -10,7 +10,9 @@ uses
 function ReadInput: TBytes;
 // The lines without their line breaks
 function InputLines: TArray<string>;
-// The parts between zero bytes when WithZeros is set, else as InputLines
+// The paths of a text, one to a line, where they can be in quotes, or before zero bytes
+function SplitItems(const Text: string; WithZeros: Boolean): TArray<string>;
+// The same for the input
 function InputItems(WithZeros: Boolean): TArray<string>;
 // The next line, or False at the end. Reads no more than it needs when the input is a pipe that
 // another program writes to while it waits for answers
@@ -61,22 +63,40 @@ begin
   Result := Data.ToBytes;
 end;
 
+// The parts before Stop, which can be missing after the last one
+function SplitText(const Text, Stop: string): TArray<string>;
+begin
+  if Text = '' then
+    Exit([]);
+  Result := Text.Split([Stop]);
+  if Text.EndsWith(Stop) then
+    SetLength(Result, Length(Result) - 1);
+end;
+
 function InputLines: TArray<string>;
 begin
-  Result := InputItems(False);
+  Result := SplitText(TextOf(ReadInput), NewLine);
 end;
 
 function InputItems(WithZeros: Boolean): TArray<string>;
 begin
-  var Stop := NewLine;
+  Result := SplitItems(TextOf(ReadInput), WithZeros);
+end;
+
+function SplitItems(const Text: string; WithZeros: Boolean): TArray<string>;
+begin
   if WithZeros then
-    Stop := #0;
-  var Text := TextOf(ReadInput);
-  if Text.EndsWith(Stop) then
-    Text := Copy(Text, 1, Length(Text) - 1);
-  if Text = '' then
-    Exit([]);
-  Result := Text.Split([Stop]);
+    Exit(SplitText(Text, #0));
+  Result := SplitText(Text, NewLine);
+  for var I := 0 to High(Result) do
+  begin
+    if Result[I].EndsWith(#13) then
+      Result[I] := Copy(Result[I], 1, Length(Result[I]) - 1);
+    var Value: string;
+    var Rest := Result[I];
+    if TakeQuoted(Rest, Value) and (Rest = '') then
+      Result[I] := Value;
+  end;
 end;
 
 function ReadInputLine(out Line: string): Boolean;

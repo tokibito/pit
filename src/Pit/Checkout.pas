@@ -10,6 +10,7 @@ uses
   Pit.Index,
   Pit.Oid,
   Pit.Repo,
+  Pit.Sparse,
   Pit.WorkTree;
 
 type
@@ -27,11 +28,20 @@ type
     FUntracked: TVec<string>;
     // Untracked files that would be deleted
     FLost: TVec<string>;
+    // Nil when all files are wanted
+    FSparse: TSparse;
+    FLeftDirty: TArray<string>;
+    FConflicts: TArray<string>;
+    function IsWanted(const Path: string): Boolean;
+    // Writes the file and its entry, or only the entry when it is not wanted in the work tree
+    procedure PutFile(const Path: string; Mode: Integer; const Id: TOid);
     procedure CheckAbsent(const Path: string; const Ignored: TIgnoreTest);
     function IsClean(const Path: string): Boolean;
     procedure RaiseBlocked(Reason: TCheckoutReason);
   public
     constructor Create(const ARepo: TRepo; const AIndex: TIndex);
+    // Tells the filters what is checked out: the full name of a branch, or an empty string
+    procedure Describe(const RefName: string; const Commit: TOid);
     // Changes only what differs between the trees. Raises EPit before the first change when
     // something would be lost. The caller saves the index.
     procedure Move(
@@ -44,7 +54,14 @@ type
     procedure ResetIndex(const NewTree: TOid);
     // Raises when files that are neither tracked nor ignored are at one of the paths
     procedure CheckUntracked(const Paths: TArray<string>; Reason: TCheckoutReason);
+    // Writes the files that are wanted but were left out, and removes the others. Files with
+    // changes stay (LeftDirty).
+    procedure ApplySparse;
     property Tree: TWorkTree read FTree;
+    property Sparse: TSparse read FSparse write FSparse;
+    property LeftDirty: TArray<string> read FLeftDirty;
+    // Paths that Move writes even outside of a sparse checkout, because they have conflicts
+    property Conflicts: TArray<string> read FConflicts write FConflicts;
   end;
 
 implementation
@@ -52,8 +69,10 @@ implementation
 uses
   Pit.Attributes,
   Pit.Changes,
+  Pit.Convert,
   Pit.Files,
   Pit.Ignore,
+  Pit.Objects,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -63,9 +82,74 @@ begin
   FRepo := ARepo;
   FIndex := AIndex;
   FTree := TWorkTree.Create(ARepo);
+  FTree.OnlyStates := True;
   FDirty := TVec<string>.Create;
   FUntracked := TVec<string>.Create;
   FLost := TVec<string>.Create;
+  FSparse := LoadSparse(ARepo);
+end;
+
+function TCheckout.IsWanted(const Path: string): Boolean;
+begin
+  Result := (FSparse = nil) or FSparse.Includes(Path) or
+      TArray.Contains<string>(FConflicts, Path);
+end;
+
+procedure TCheckout.PutFile(const Path: string; Mode: Integer; const Id: TOid);
+begin
+  if IsWanted(Path) then
+  begin
+    FTree.ClearWay(Path);
+    // A filter may put the file off. The caller finishes them all
+    FIndex.Put(FTree.WriteEntry(Path, Mode, Id, True));
+    Exit;
+  end;
+  var Old: TIndexEntry;
+  if FIndex.Contains(Path) and not (FIndex.TryGet(Path, Old) and Old.SkipWorktree) then
+    FTree.Remove(Path);
+  var Entry := MakeEntry(Path, Mode, Id);
+  Entry.SkipWorktree := True;
+  FIndex.Put(Entry);
+end;
+
+procedure TCheckout.ApplySparse;
+begin
+  FLeftDirty := [];
+  if FRepo.Objects.Promisor <> nil then
+  begin
+    var Needed: TArray<TOid> := [];
+    for var Item in FIndex.Entries do
+      if Item.SkipWorktree and (Item.Mode <> ModeSubmodule) and IsWanted(Item.Path) then
+        Needed := Needed + [Item.Id];
+    FRepo.Objects.Prefetch(Needed);
+  end;
+  for var Item in FIndex.Entries do
+  begin
+    var IsHere := IsWanted(Item.Path);
+    if (Item.Stage > 0) or Item.IntentToAdd or (IsHere <> Item.SkipWorktree) then
+      Continue;
+    var Entry := Item;
+    if IsHere then
+    begin
+      FTree.ClearWay(Entry.Path);
+      FIndex.Put(FTree.WriteEntry(Entry.Path, Entry.Mode, Entry.Id));
+      Continue;
+    end;
+    if not IsClean(Entry.Path) then
+    begin
+      FLeftDirty := FLeftDirty + [Entry.Path];
+      Continue;
+    end;
+    FTree.Remove(Entry.Path);
+    Entry.SkipWorktree := True;
+    FIndex.Put(Entry);
+  end;
+end;
+
+procedure TCheckout.Describe(const RefName: string; const Commit: TOid);
+begin
+  ConverterOf(FRepo).RefName := RefName;
+  ConverterOf(FRepo).Treeish := Commit;
 end;
 
 function TCheckout.IsClean(const Path: string): Boolean;
@@ -73,6 +157,9 @@ begin
   var Entry: TIndexEntry;
   if not FIndex.TryGet(Path, Entry) then
     Exit(False);
+  // What is in a submodule stays there whatever happens here
+  if Entry.Mode = ModeSubmodule then
+    Exit(True);
   var NewMode: Integer;
   var NewId: TOid;
   var Refreshed: Boolean;
@@ -210,7 +297,9 @@ begin
     end;
     if not InIndex then
     begin
-      if Change.Status = 'A' then
+      if (Change.NewMode = ModeSubmodule) and DirectoryExists(FRepo.FullPath(Change.Path)) then
+        // Its files are from when it was here before
+      else if Change.Status = 'A' then
       begin
         CheckAbsent(Change.Path, Ignore.IsIgnored);
         if FUntracked.Count > 0 then
@@ -228,19 +317,27 @@ begin
   end;
   RaiseBlocked(Reason);
 
+  var Needed: TArray<TOid> := [];
+  if FRepo.Objects.Promisor <> nil then
+    for var Change in Written.ToArray do
+      if (Change.NewMode <> ModeSubmodule) and IsWanted(Change.Path) then
+        Needed := Needed + [Change.NewId];
+  FRepo.Objects.Prefetch(Needed);
   for var Path in Removed.ToArray do
   begin
     FTree.Remove(Path);
     FIndex.Remove(Path);
   end;
+  FIndex.HasMovedFiles := True;
   CheckoutAttributes(FRepo).UseTree(NewTree);
   for var Change in Written.ToArray do
-  begin
     // What may still be in the way is ignored
-    FTree.ClearWay(Change.Path);
-    FIndex.Put(FTree.WriteEntry(Change.Path, Change.NewMode, Change.NewId, True));
-  end;
+    PutFile(Change.Path, Change.NewMode, Change.NewId);
   FTree.FinishEntries(FIndex);
+  if FSparse <> nil then
+    ApplySparse;
+  FIndex.MatchTrees(FRepo.Objects, NewTree);
+  FIndex.ClearUndo;
 end;
 
 procedure TCheckout.Force(const NewTree: TOid);
@@ -259,7 +356,16 @@ begin
   finally
     Wanted.Free;
   end;
+  FIndex.HasMovedFiles := True;
   CheckoutAttributes(FRepo).UseTree(NewTree);
+  if FRepo.Objects.Promisor <> nil then
+  begin
+    var Ids: TArray<TOid> := [];
+    for var Item in Files do
+      if (Item.Mode <> ModeSubmodule) and IsWanted(Item.Path) then
+        Ids := Ids + [Item.Id];
+    FRepo.Objects.Prefetch(Ids);
+  end;
   for var Item in Files do
   begin
     var Entry: TIndexEntry;
@@ -275,14 +381,19 @@ begin
         Continue;
       end;
     end;
-    FTree.ClearWay(Item.Path);
-    FIndex.Put(FTree.WriteEntry(Item.Path, Item.Mode, Item.Id, True));
+    PutFile(Item.Path, Item.Mode, Item.Id);
   end;
   FTree.FinishEntries(FIndex);
+  if FSparse <> nil then
+    ApplySparse;
+  FIndex.MatchTrees(FRepo.Objects, NewTree);
+  FIndex.ClearUndo;
 end;
 
 procedure TCheckout.ResetIndex(const NewTree: TOid);
 begin
+  for var Path in FIndex.UnmergedPaths do
+    FIndex.Remove(Path);
   var Files := FlattenTree(FRepo.Objects, NewTree);
   var Entries := TVec<TIndexEntry>.Create;
   for var Item in Files do
@@ -290,13 +401,22 @@ begin
     var Entry: TIndexEntry;
     if not FIndex.TryGet(Item.Path, Entry) or (Entry.Id <> Item.Id) or
         (Entry.Mode <> Item.Mode) then
+    begin
       Entry := MakeEntry(Item.Path, Item.Mode, Item.Id);
+      Entry.SkipWorktree := (FSparse <> nil) and not FSparse.Includes(Item.Path) and
+          not StateOf(FRepo.FullPath(Item.Path)).Exists;
+    end;
     Entry.IntentToAdd := False;
     Entries.Add(Entry);
   end;
+  // Conflicts can still be brought back
+  var Undo := FIndex.UndoEntries;
   FIndex.Clear;
+  for var Item in Undo do
+    FIndex.AddUndo(Item);
   for var Entry in Entries.ToArray do
     FIndex.Put(Entry);
+  FIndex.MatchTrees(FRepo.Objects, NewTree);
 end;
 
 end.

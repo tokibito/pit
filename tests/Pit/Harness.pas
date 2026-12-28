@@ -114,10 +114,13 @@ type
 
 // The program under test: PIT_BIN, or the one `puy build` has made
 function PitProgram: string;
+// PIT_TEST_FORMAT=sha256 makes all repositories with SHA-256
+function UsesSha256: Boolean;
 
 implementation
 
 uses
+  Pit.Platform,
   Puy.OS,
   Puy.Random,
   System.Generics.Collections,
@@ -143,8 +146,15 @@ begin
         Result := Path;
     end;
   end;
+  // For command lines of a shell
+  Result := SlashPath(Result);
   if not FileExists(Result) then
     raise Exception.Create('build pit first (puy build): there is no program in dist');
+end;
+
+function UsesSha256: Boolean;
+begin
+  Result := GetEnvironmentVariable('PIT_TEST_FORMAT') = 'sha256';
 end;
 
 function TRunResult.Text: string;
@@ -178,8 +188,11 @@ begin
   SetVariable('LC_ALL', 'C');
   SetVariable('TZ', 'UTC');
   // Runs any test with the other format
-  if GetEnvironmentVariable('PIT_TEST_FORMAT') = 'sha256' then
+  if UsesSha256 then
     UseSha256;
+  // The same for the storage of references. It needs a git that knows the format in PATH
+  if GetEnvironmentVariable('PIT_TEST_REFS') <> '' then
+    SetVariable('GIT_DEFAULT_REF_FORMAT', GetEnvironmentVariable('PIT_TEST_REFS'));
   Tick(0);
 end;
 
@@ -611,9 +624,12 @@ end;
 
 procedure TPair.Script(const Text: string);
 begin
+  // Windows has no names with quotes
   for var Item in Text.Split([#10]) do
   begin
     var Line := Item.Trim;
+    if IsWindows then
+      Line := Line.Replace('q"', 'q~');
     if (Line = '') or Line.StartsWith('#') then
       Continue;
     var Words := SplitWords(Line);
