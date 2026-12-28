@@ -153,9 +153,19 @@ begin
     append a 'z\n'
     git status -v
     git status -v -v
-    git stash
-    git stash show
-    git stash pop
+    '''
+  );
+  // git 2.43 cannot stash with SHA-256
+  if not UsesSha256 then
+    Pair.Script(
+      '''
+      git stash
+      git stash show
+      git stash pop
+      '''
+    );
+  Pair.Script(
+    '''
     git add .
     git commit -m three
     git checkout -b other HEAD~1
@@ -203,6 +213,32 @@ begin
   Pair.Ok('am --abort');
   Pair.Run(['am', '-n'], Mail);
   Pair.Compare;
+end;
+
+// The text is the same in the usual encodings of Japanese mails
+[TestCase('iso-2022-jp', 'GyRCRnxLXBsoQg==')]
+[TestCase('shift_jis', 'k/qWew==')]
+[TestCase('euc-jp', 'xvzL3A==')]
+procedure ReadsJapaneseMails(const Charset, Text: string);
+begin
+  var Pair := TPair.Create;
+  Pair.Script(
+    '''
+    write a '1\n'
+    git add .
+    git commit -m one
+    '''
+  );
+  Pair.Run(
+    ['am'],
+    'From x Mon Sep 17 00:00:00 2001'#10'From: =?' + Charset + '?B?' + Text +
+        '?= <n@example.com>'#10'Date: Tue, 14 Nov 2023 22:13:20 +0000'#10 +
+        'Subject: [PATCH] =?' + Charset + '?B?' + Text + '?='#10'MIME-Version: 1.0'#10 +
+        'Content-Type: text/plain; charset=' + Charset + #10#10'---'#10 +
+        'diff --git a/a b/a'#10'--- a/a'#10'+++ b/a'#10'@@ -1 +1,2 @@'#10' 1'#10'+2'#10
+  );
+  Pair.Compare;
+  Pair.Ok('log --format=%an%n%B');
 end;
 
 [Test]

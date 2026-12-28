@@ -42,6 +42,7 @@ uses
   Pit.Revisions,
   Pit.Worktrees,
   Puy.Console,
+  Puy.Time,
   System.Classes,
   System.Generics.Collections,
   System.SysUtils;
@@ -801,6 +802,25 @@ begin
       Result := Result + [Pack];
 end;
 
+// Tells others that gc runs. nil when another one does
+function LockGc(const Repo: TRepo): TLockFile;
+const
+  // One that was left behind does not count for ever
+  MaxSeconds = 12 * 3600;
+begin
+  var Path := Repo.GitPath('gc.pid');
+  var State := StateOf(Path + '.lock');
+  if State.Exists and
+      (TInstant.Now.ToUnixSeconds - State.Modified div 1000000000 > MaxSeconds) then
+    RemoveFile(Path + '.lock');
+  try
+    Result := TLockFile.Create(Path);
+  except
+    on EPit do
+      Result := nil;
+  end;
+end;
+
 function RunGc(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -867,19 +887,31 @@ begin
       Options.KeptPacks := [NameOf(Largest.Path)];
   end;
 
-  if Repo.Config.GetBool('gc.packrefs', True) then
-    PackRefs(Repo);
-  ExpireLogs(Repo);
-  PruneWorktrees(
-    Repo,
-    ExpiryTime(Repo.Config.Get('gc.worktreepruneexpire', '3.months.ago')),
-    False,
-    False
-  );
-  TRepacker.Create(Repo, Options).Run;
-  if Limit >= 0 then
-    PruneLoose(Repo, Limit, False, False);
-  UpdateCommitGraph(Repo, 'gc.writecommitgraph', True, False);
+  // Only one at a time
+  var Lock := LockGc(Repo);
+  if (Lock = nil) and not Args.Has('force') then
+    if Args.Has('auto') then
+      Exit
+    else
+      raise EPit.Create('gc is already running (use --force if not)');
+  try
+    if Repo.Config.GetBool('gc.packrefs', True) then
+      PackRefs(Repo);
+    ExpireLogs(Repo);
+    PruneWorktrees(
+      Repo,
+      ExpiryTime(Repo.Config.Get('gc.worktreepruneexpire', '3.months.ago')),
+      False,
+      False
+    );
+    TRepacker.Create(Repo, Options).Run;
+    if Limit >= 0 then
+      PruneLoose(Repo, Limit, False, False);
+    UpdateCommitGraph(Repo, 'gc.writecommitgraph', True, False);
+  finally
+    if Lock <> nil then
+      Lock.Release;
+  end;
 end;
 
 function RunPrune(const Context: TContext): Integer;

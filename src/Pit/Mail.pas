@@ -71,6 +71,7 @@ implementation
 uses
   Pit.Command,
   Pit.Dates,
+  Pit.Encodings,
   Pit.Files,
   Pit.Input,
   Pit.Oid,
@@ -257,6 +258,40 @@ begin
 end;
 
 // The bytes of a text as UTF-8
+// ISO-2022-JP, the usual one of Japanese mails, as EUC-JP
+function FromIso2022(const Data: TBytes): TBytes;
+begin
+  var Target := TByteBuilder.Create;
+  // How many bytes a character has, and whether they are half-width kana
+  var Size := 1;
+  var IsKana := False;
+  var I := 0;
+  while I < Length(Data) do
+  begin
+    if (Data[I] = 27) and (I + 2 < Length(Data)) then
+    begin
+      var Mark := Chr(Data[I + 1]) + Chr(Data[I + 2]);
+      if (Mark = '$B') or (Mark = '$@') or (Mark = '(B') or (Mark = '(J') or (Mark = '(I') then
+      begin
+        Size := 1 + Ord(Mark[1] = '$');
+        IsKana := Mark = '(I';
+        Inc(I, 3);
+        Continue;
+      end;
+    end;
+    if (Data[I] <= 32) or (Size = 1) and not IsKana then
+      Target.AddByte(Data[I])
+    else
+    begin
+      if IsKana then
+        Target.AddByte($8E);
+      Target.AddByte(Data[I] or $80);
+    end;
+    Inc(I);
+  end;
+  Result := Target.ToBytes;
+end;
+
 function ToUtf8(const Text, Charset: string): string;
 begin
   case Charset.ToLower of
@@ -267,6 +302,17 @@ begin
     if IsAscii(Text) and not Charset.ToLower.StartsWith('iso-2022') and
         not Charset.ToLower.StartsWith('utf-16') then
       Exit(Text);
+    // The ones the attribute working-tree-encoding knows too
+    var Data := FromLossless(Text, False);
+    var Known := CharsetOf(Charset);
+    if Charset.ToLower.StartsWith('iso-2022-jp') then
+    begin
+      Data := FromIso2022(Data);
+      Known := TCharset.EucJp;
+    end;
+    var Converted: TBytes;
+    if (Known <> TCharset.Unknown) and DecodeText(Data, Known, Converted) then
+      Exit(ToLossless(Converted, False));
     raise EPit.CreateFmt('cannot convert from %s to UTF-8', [Charset]);
   end;
 end;

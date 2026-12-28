@@ -251,15 +251,18 @@ begin
   Target.AddText(SubjectHeader(Settings, Number, Commit.Subject));
   var Body := BodyOf(Commit.Message);
   if Settings.SignOff <> '' then
+  begin
     // The subject keeps the first part from being taken for trailers
+    var Whole := Commit.Subject + NewLine;
+    if Body <> '' then
+      Whole := Whole + NewLine + Body;
     Body := AddSignoff(
-      Commit.Subject + NewLine + NewLine + Body,
+      Whole,
       Settings.SignOff,
       CommentChar(Repo.Config),
       Repo.Config
-    ).Substring(
-      Length(Commit.Subject) + 2
-    );
+    ).Substring(Length(Commit.Subject) + 2);
+  end;
   if Settings.EscapeFrom then
   begin
     var Lines := Body.Split([NewLine]);
