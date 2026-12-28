@@ -2048,8 +2048,7 @@ begin
   else if Config.GetBool('commit.gpgsign', False) then
     Start.Sign := '-S';
   Start.NoVerify := Args.Has('no-verify');
-  Start.Force := Args.Has('no-ff') or Start.SignOff or Start.KeepsDate or Start.IgnoresDate or
-      Start.Sign.StartsWith('-S');
+  Start.Force := Args.Has('no-ff') or Start.SignOff or Start.KeepsDate or Start.IgnoresDate;
   Start.Stat := not Start.Quiet and not Args.Has('no-stat') and
       (Args.Has('stat') or Start.Verbose or Config.GetBool('rebase.stat', False));
   Start.Reschedule := (Args.Has('reschedule-failed-exec') or

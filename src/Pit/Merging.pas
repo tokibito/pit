@@ -1846,9 +1846,12 @@ begin
 
   if Length(Args.All) = 0 then
     raise EPit.CreateError('usage: pit ' + WordOf(Action) + ' [<options>] <commit>...', 129);
+  var Doing := 'Cherry-picking';
+  if Action = TPickAction.Undo then
+    Doing := 'Reverting';
   if TIndex.Create(Repo.IndexPath, Repo.WorkTree).HasConflicts then
     raise EPit.CreateError(
-      WordOf(Action) + ' is not possible because you have unmerged files.'#10 +
+      Doing + ' is not possible because you have unmerged files.'#10 +
           'hint: Fix them up in the work tree, and then use ''git add/rm <file>'''#10 +
           'hint: as appropriate to mark resolution and make a commit.'#10 +
           'fatal: ' + WordOf(Action) + ' failed',
