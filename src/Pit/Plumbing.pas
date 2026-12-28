@@ -59,7 +59,10 @@ end;
 
 function RunInit(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'bare q|quiet b|initial-branch= object-format= ref-format=');
+  var Args := TArgs.Create(
+    Context.Arguments,
+    'bare q|quiet b|initial-branch= object-format= ref-format='
+  );
   var Directory := Context.Directory;
   if Length(Args.Free) > 0 then
     Directory := AbsolutePath(Context.FullPath(Args.Free[0]));

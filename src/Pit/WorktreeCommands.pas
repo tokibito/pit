@@ -92,7 +92,8 @@ end;
 procedure CheckFree(const Repo: TRepo; const Options: TAddOptions);
 begin
   var State := StateOf(Options.Path);
-  if State.Exists and ((State.Kind <> TFileKind.fkDirectory) or
+  if State.Exists and
+      ((State.Kind <> TFileKind.fkDirectory) or
       (Length(TFileSystem.Host.ListDirectory(Options.Path)) > 0)) then
     raise EPit.CreateFmt('''%s'' already exists', [Options.Given]);
   for var Info in ListWorktrees(Repo) do

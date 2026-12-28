@@ -73,6 +73,19 @@ function MergeCommits(
   const Options: TMergeOptions
 ): TTreeMerge;
 
+type
+  // Finds the commit of a submodule that has both sides, or returns False. Text is what to say
+  TSubmoduleJoiner = function(
+    const Path: string;
+    const Base, Ours, Theirs: TOid;
+    out Joined: TOid;
+    out Text: string
+  ): Boolean;
+
+var
+  // Set by the unit that knows submodules
+  JoinSubmodules: TSubmoduleJoiner;
+
 implementation
 
 uses
@@ -405,6 +418,9 @@ type
     FSides: TDictionary<string, Integer>;
     FStages: TDictionary<string, TArray<TIndexEntry>>;
     FMessages: TDictionary<string, string>;
+    // What to do about submodules in conflict
+    FSubmoduleAdvice: TArray<string>;
+    FSubmodulePaths: TArray<string>;
     // The directories of all files of both sides
     FFolders: THashSet<string>;
     // Files that were moved because their directory was renamed, with the side they are from
@@ -484,6 +500,8 @@ begin
   FSides := TDictionary<string, Integer>.Create;
   FStages := TDictionary<string, TArray<TIndexEntry>>.Create;
   FMessages := TDictionary<string, string>.Create;
+  FSubmoduleAdvice := [];
+  FSubmodulePaths := [];
   FFolders := THashSet<string>.Create;
   FMoved := TDictionary<string, Integer>.Create;
   FMovedFrom := TDictionary<string, string>.Create;
@@ -596,6 +614,31 @@ begin
   end;
   if Base.Exists and (Base.Id = Theirs.Id) then
     Exit;
+  if (Ours.Mode = ModeSubmodule) and (Theirs.Mode = ModeSubmodule) and (FOptions.Depth = 0) then
+  begin
+    var Joined: TOid;
+    var Text: string;
+    var BaseId := TOid.Zero;
+    if Base.Exists then
+      BaseId := Base.Id;
+    if Assigned(JoinSubmodules) and
+        JoinSubmodules(Path, BaseId, Ours.Id, Theirs.Id, Joined, Text) then
+    begin
+      Say(Path, Text);
+      Result.Id := Joined;
+      Exit;
+    end;
+    IsClean := False;
+    Say(Path, 'Failed to merge submodule ' + Path);
+    FSubmodulePaths := FSubmodulePaths + [Path];
+    FSubmoduleAdvice := FSubmoduleAdvice +
+        [
+          ' - go to submodule (' + Path + '), and either merge commit ' +
+              Theirs.Id.ToHex.Substring(0, 7) +
+              #10'   or update to an existing commit which has merged those changes'#10
+        ];
+    Exit;
+  end;
   if not Ours.IsText then
   begin
     // Links are not merged
@@ -1302,14 +1345,18 @@ begin
     OurChanges,
     DefaultRenameScore,
     False,
-    RelevantFor(TheirChanges)
+    RelevantFor(TheirChanges),
+    nil,
+    False
   );
   var TheirRenames := DetectRenames(
     FObjects,
     TheirChanges,
     DefaultRenameScore,
     False,
-    RelevantFor(OurChanges)
+    RelevantFor(OurChanges),
+    nil,
+    False
   );
   if FOptions.Depth = 0 then
   begin
@@ -1382,6 +1429,19 @@ begin
   TArray.Sort<string>(Spoken);
   for var Path in Spoken do
     Result.Messages := Result.Messages + [FMessages[Path]];
+  if Length(FSubmodulePaths) > 0 then
+    Result.Messages := Result.Messages +
+        [
+          'Recursive merging with submodules currently only supports trivial cases.'#10 +
+              'Please manually handle the merging of each conflicted submodule.'#10 +
+              'This can be accomplished with the following steps:'#10 +
+              string.Join('', FSubmoduleAdvice) +
+              ' - come back to superproject and run:'#10#10'      git add ' +
+              string.Join(' ', FSubmodulePaths) +
+              #10#10'   to record the above merge or update'#10 +
+              ' - resolve any other conflicts in the superproject'#10 +
+              ' - commit the resulting index in the superproject'#10
+        ];
 end;
 
 function MergeTrees(

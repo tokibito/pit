@@ -609,8 +609,11 @@ begin
     Stack.Release;
 end;
 
-function TReftableStore.MakeRef(const Name: string; const Id: TOid; const Target: string):
-    TTableRef;
+function TReftableStore.MakeRef(
+  const Name: string;
+  const Id: TOid;
+  const Target: string
+): TTableRef;
 begin
   Result := Default(TTableRef);
   Result.Name := Name;

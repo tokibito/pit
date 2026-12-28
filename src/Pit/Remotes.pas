@@ -27,6 +27,7 @@ uses
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.SubmoduleCommands,
   Pit.Transport,
   Pit.Wild,
   Pit.Worktrees,
@@ -530,7 +531,8 @@ begin
 end;
 
 const
-  FetchFlags = 'p|prune t|tags no-tags f|force q|quiet n v|verbose all dry-run ';
+  FetchFlags = 'p|prune t|tags no-tags f|force q|quiet n v|verbose all dry-run ' +
+      'recurse-submodules=? no-recurse-submodules j|jobs= ';
 
 // Splits the arguments into the name of the remote and the refspecs
 function FetchOptionsOf(
@@ -559,10 +561,23 @@ begin
   Result.Action := (Action + ' ' + string.Join(' ', Arguments)).Trim;
 end;
 
+// What all references stand for
+function TipsOf(const Repo: TRepo): TArray<TOid>;
+begin
+  Result := [];
+  var Id: TOid;
+  for var Item in Repo.Refs.List do
+    if Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) then
+      Result := Result + [Id];
+  if not Repo.HeadCommit.IsZero then
+    Result := Result + [Repo.HeadCommit];
+end;
+
 function RunFetch(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, FetchFlags);
   var Repo := Context.Repo;
+  var Known := TipsOf(Repo);
   if Args.Has('all') then
   begin
     Result := 0;
@@ -572,13 +587,21 @@ begin
       Options.Remote := Name;
       Result := Result or DoFetch(Repo, Context.Directory, Options);
     end;
-    Exit;
-  end;
-  Result := DoFetch(
-    Repo,
-    Context.Directory,
-    FetchOptionsOf(Repo, Args, Context.Arguments, 'fetch')
-  );
+  end
+  else
+    Result := DoFetch(
+      Repo,
+      Context.Directory,
+      FetchOptionsOf(Repo, Args, Context.Arguments, 'fetch')
+    );
+  if (Result = 0) and not Args.Has('dry-run') then
+    Result := FetchSubmodules(
+      Context,
+      RecursionOption(Args),
+      TipsOf(Repo),
+      Known,
+      Args.Has('quiet')
+    );
 end;
 
 function RunPull(const Context: TContext): Integer;
@@ -591,7 +614,17 @@ begin
   Repo.NeedWorkTree;
   var Options := FetchOptionsOf(Repo, Args, Context.Arguments, 'pull');
   var Action := Options.Action;
+  var Known := TipsOf(Repo);
   Result := DoFetch(Repo, Context.Directory, Options);
+  if Result <> 0 then
+    Exit;
+  Result := FetchSubmodules(
+    Context,
+    RecursionOption(Args),
+    TipsOf(Repo),
+    Known,
+    Args.Has('quiet')
+  );
   if Result <> 0 then
     Exit;
   // What FETCH_HEAD says is for a merge
@@ -631,10 +664,20 @@ begin
     if not IsTold then
       raise EPit.Create('Need to specify how to reconcile divergent branches.');
   end;
+  // Afterwards the submodules get the commits of the new index
+  var UpdateSubmodules: TFunc<Integer, Integer> :=
+      function(Code: Integer): Integer
+      begin
+        Result := Code;
+        if (Code <> 0) or not WantsRecursion(Repo, RecursionOption(Args)) then
+          Exit;
+        var Rest: TArray<string> := ['submodule', 'update', '--recursive'];
+        if WantsRebase then
+          Rest := Rest + ['--rebase'];
+        Result := RunInside(Context, Repo.WorkTree, Rest);
+      end;
   if WantsRebase and not CanForward then
-  begin
-    Exit(RebaseForPull(Context, Target, Action));
-  end;
+    Exit(UpdateSubmodules(RebaseForPull(Context, Target, Action)));
   var Branch := Repo.Refs.HeadBranch;
   var Message := 'Merge ' + Words;
   if (Branch <> 'refs/heads/main') and (Branch <> 'refs/heads/master') then
@@ -647,6 +690,7 @@ begin
     Args.Has('no-ff'),
     Args.Has('quiet')
   );
+  Result := UpdateSubmodules(Result);
 end;
 
 { clone }
@@ -670,7 +714,9 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'q|quiet bare n|no-checkout b|branch= o|origin= no-local l|local tags v|verbose ' +
-        'depth= no-single-branch mirror progress c|config= ref-format='
+        'depth= no-single-branch mirror progress c|config= ref-format= ' +
+        'recurse-submodules|recursive=? shallow-submodules no-shallow-submodules ' +
+        'remote-submodules no-remote-submodules j|jobs='
   );
   if Args.Has('depth') or Args.Has('mirror') then
     raise EPit.CreateError('--depth and --mirror are not supported', 129);
@@ -750,6 +796,8 @@ begin
     MakeDirectories(Target);
     InitRepo(GitDir, IsBare, DefaultBranch, ChooseRefFormat(Args.Get('ref-format'), Global));
     var ConfigPath := GitDir + '/config';
+    for var Pattern in Args.GetAll('recursive') do
+      SetConfigValue(ConfigPath, 'submodule.active', IfThen(Pattern = '', '.', Pattern), True);
     SetConfigValue(ConfigPath, 'remote.' + OriginName + '.url', Url);
     if not IsBare then
       SetConfigValue(
@@ -844,6 +892,17 @@ begin
       var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
       TCheckout.Create(Repo, Index).Force(Repo.Objects.ReadCommit(Commit).Tree);
       Index.Save;
+      if Args.Has('recursive') then
+      begin
+        var Options: TArray<string> := [];
+        if Args.Has('quiet') then
+          Options := Options + ['--quiet'];
+        if Args.Has('shallow-submodules') then
+          Options := Options + ['--depth', '1'];
+        if Args.Has('remote-submodules') then
+          Options := Options + ['--remote', '--no-fetch'];
+        Result := CloneSubmodules(Context, Options);
+      end;
     end;
   except
     // Nothing is left of a clone that has failed
@@ -866,7 +925,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'f|force d|delete u|set-upstream all branches tags n|dry-run q|quiet v|verbose ' +
-        'force-with-lease=? progress'
+        'force-with-lease=? progress recurse-submodules= no-recurse-submodules'
   );
   var Repo := Context.Repo;
   var Names := Args.All;
@@ -1051,12 +1110,35 @@ begin
     Shown := Shown + [SourceText + ' -> ' + TargetText];
   end;
 
+  var Recursion := RecursionOption(Args);
+  if Recursion = '' then
+    Recursion := Repo.Config.Get(
+      'push.recursesubmodules',
+      IfThen(Repo.Config.GetBool('submodule.recurse', False), 'on-demand', 'no')
+    );
   if (Length(Updates) > 0) and not Args.Has('dry-run') then
   begin
     var Tips: TArray<TOid> := [];
     for var Item in Updates do
       if not Item.NewId.IsZero then
         Tips := Tips + [Item.NewId];
+    var Theirs: TArray<TOid> := [];
+    for var Item in Refs do
+    begin
+      var Id: TOid;
+      if Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) then
+        Theirs := Theirs + [Id];
+    end;
+    var Commits: TArray<TOid> := [];
+    for var Tip in Tips do
+    begin
+      var Id: TOid;
+      if Repo.Objects.TryPeel(Tip, TObjectKind.Commit, Id) then
+        Commits := Commits + [Id];
+    end;
+    PushSubmodules(Context, Recursion, Commits, Theirs, RemoteName, Args.Has('quiet'));
+    if Recursion = 'only' then
+      Exit;
     var Pack: TBytes := [];
     if Length(Tips) > 0 then
     begin

@@ -53,6 +53,7 @@ uses
   Pit.Changes,
   Pit.Files,
   Pit.Ignore,
+  Pit.Objects,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -72,6 +73,9 @@ begin
   var Entry: TIndexEntry;
   if not FIndex.TryGet(Path, Entry) then
     Exit(False);
+  // What is in a submodule stays there whatever happens here
+  if Entry.Mode = ModeSubmodule then
+    Exit(True);
   var NewMode: Integer;
   var NewId: TOid;
   var Refreshed: Boolean;
@@ -209,7 +213,9 @@ begin
     end;
     if not InIndex then
     begin
-      if Change.Status = 'A' then
+      if (Change.NewMode = ModeSubmodule) and DirectoryExists(FRepo.FullPath(Change.Path)) then
+        // Its files are from when it was here before
+      else if Change.Status = 'A' then
       begin
         CheckAbsent(Change.Path, Ignore.IsIgnored);
         if FUntracked.Count > 0 then

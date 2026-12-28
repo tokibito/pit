@@ -697,7 +697,11 @@ begin
   CommitRef(LockRef(Name), Name, Contents);
 end;
 
-procedure TFileRefStore.WriteLog(const Name: string; const OldId, NewId: TOid; const Message: string);
+procedure TFileRefStore.WriteLog(
+  const Name: string;
+  const OldId, NewId: TOid;
+  const Message: string
+);
 begin
   if not ShouldLog(Name) then
     Exit;
@@ -712,7 +716,11 @@ begin
   AppendText(Path, Line + NewLine);
 end;
 
-procedure TFileRefStore.LogOnly(const Name: string; const OldId, NewId: TOid; const Message: string);
+procedure TFileRefStore.LogOnly(
+  const Name: string;
+  const OldId, NewId: TOid;
+  const Message: string
+);
 begin
   var Lock := LockRef(Name);
   WriteLog(Name, OldId, NewId, Message);
@@ -1239,13 +1247,17 @@ begin
     end;
     var Name := Line.Substring(HexSize + 1);
     if (Length(Line) <= HexSize) or (Line[HexSize + 1] <> ' ') then
-      Problem('badPackedRefEntry: has no space after oid ''' + Id.ToHex + ''' but with ''' +
-          Line.Substring(HexSize) + '''')
+      Problem(
+        'badPackedRefEntry: has no space after oid ''' + Id.ToHex + ''' but with ''' +
+            Line.Substring(HexSize) + ''''
+      )
     else if not IsValidRefName(Name) then
       Problem('badRefName: has bad refname ''' + Name + '''')
     else if IsSorted and (Last <> '') and (Name <= Last) then
-      Problem('packedRefUnsorted: refname ''' + Name +
-          ''' is less than previous refname ''' + Last + '''');
+      Problem(
+        'packedRefUnsorted: refname ''' + Name +
+            ''' is less than previous refname ''' + Last + ''''
+      );
     Last := Name;
   end;
 end;

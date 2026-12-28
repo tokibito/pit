@@ -873,8 +873,12 @@ type
     FPlaces: TVec<TBlockPlace>;
     // The room before the records: the header of the block, and that of the file in the first one
     function HeadSize: Integer;
-    function Encode(const Key: TBytes; ValueKind: Integer; const Value: TBytes; Whole: Boolean):
-        TBytes;
+    function Encode(
+      const Key: TBytes;
+      ValueKind: Integer;
+      const Value: TBytes;
+      Whole: Boolean
+    ): TBytes;
     procedure Pad;
   public
     constructor Create(const AOptions: TTableOptions; const AHeader: TBytes);

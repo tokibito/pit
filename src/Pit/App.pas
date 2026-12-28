@@ -24,8 +24,9 @@ uses
   Pit.Platform,
   Pit.Plumbing,
   Pit.RefCommands,
-  Pit.WorktreeCommands,
   Pit.Remotes,
+  Pit.SubmoduleCommands,
+  Pit.WorktreeCommands,
   Puy.OS,
   System.SysUtils;
 
@@ -39,6 +40,7 @@ begin
   RegisterPlumbing;
   RegisterRefCommands;
   RegisterWorktreeCommands;
+  RegisterSubmoduleCommands;
 end;
 
 function UsageText: string;
@@ -51,6 +53,7 @@ function RunCommand(const Arguments: TArray<string>): Integer;
 begin
   var Context := TContext.Create;
   Context.Directory := CurrentDirectory;
+  KnowSubmodules(Context);
   var I := 0;
   while (I < Length(Arguments)) and Arguments[I].StartsWith('-') do
   begin

@@ -53,6 +53,7 @@ uses
   Pit.Refs,
   Pit.Revisions,
   Pit.Status,
+  Pit.SubmoduleCommands,
   Pit.Wild,
   Pit.WorkTree,
   Pit.Worktrees,
@@ -61,8 +62,15 @@ uses
 
 { Switching }
 
+var
+  // Whether the submodules go to the commits of the new tree too
+  Recursing: Boolean;
+
 procedure ShowLocalChanges(const Repo: TRepo; const Index: TIndex; const Tree: TWorkTree);
 begin
+  // The submodules are only moved after this
+  if Recursing then
+    Tree.IgnoreInSubmodules := 'all';
   // One line for each path that differs from the new commit
   var Lines := TDictionary<string, Char>.Create;
   // The modes in the commit
@@ -131,6 +139,8 @@ begin
   var OldName := HeadName(Repo);
   var OldId := Repo.HeadCommit;
   var NewTree := Repo.Objects.ReadCommit(Id).Tree;
+  if Recursing then
+    PrepareSubmodules(Repo, NewTree, Force);
   var Checkout := TCheckout.Create(Repo, Index);
   if Force then
     Checkout.Force(NewTree)
@@ -275,6 +285,8 @@ begin
       CheckNoConflicts(Index);
     var Checkout := TCheckout.Create(Repo, Index);
     var NewTree := Repo.Objects.ReadCommit(Id).Tree;
+    if Recursing and Moves then
+      PrepareSubmodules(Repo, NewTree, Force);
     if Force then
       Checkout.Force(NewTree)
     else if Moves then
@@ -415,17 +427,19 @@ begin
   );
 end;
 
-function RunSwitch(const Context: TContext): Integer;
+function DoSwitch(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
     'c|create= C|force-create= d|detach f|force|discard-changes q|quiet t|track no-track ' +
-        'orphan= guess no-guess ignore-other-worktrees'
+        'orphan= guess no-guess ignore-other-worktrees ' +
+        'recurse-submodules=? no-recurse-submodules'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
   var Force := Args.Has('discard-changes');
+  Recursing := WantsRecursion(Repo, RecursionOption(Args));
   var Command := '';
   case CurrentOperation(Repo) of
     TOperation.Merging: Command := 'merge';
@@ -679,17 +693,18 @@ begin
   Result := 0;
 end;
 
-function RunCheckout(const Context: TContext): Integer;
+function DoCheckout(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
     'b= B= d|detach f|force q|quiet t|track no-track orphan= ours theirs guess no-guess ' +
-        'overlay no-overlay ignore-other-worktrees'
+        'overlay no-overlay ignore-other-worktrees recurse-submodules=? no-recurse-submodules'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.Free;
   var Quiet := Args.Has('quiet');
+  Recursing := WantsRecursion(Repo, RecursionOption(Args));
   Result := 0;
   if Args.Has('orphan') then
   begin
@@ -820,6 +835,27 @@ begin
       From := Repo.Objects.Abbreviate(Options.Tree);
     Note('Updated ' + Count.ToString + Noun + ' from ' + From);
   end;
+end;
+
+// Runs one of the two and then goes on in the submodules
+function WithSubmodules(const Context: TContext; const Proc: TCommandProc): Integer;
+begin
+  var Force := False;
+  for var Text in Context.Arguments do
+    Force := Force or (Text = '-f') or (Text = '--force') or (Text = '--discard-changes');
+  Result := Proc(Context);
+  if (Result = 0) and Recursing then
+    MoveSubmodules(Context, Force);
+end;
+
+function RunSwitch(const Context: TContext): Integer;
+begin
+  Result := WithSubmodules(Context, DoSwitch);
+end;
+
+function RunCheckout(const Context: TContext): Integer;
+begin
+  Result := WithSubmodules(Context, DoCheckout);
 end;
 
 { branch }

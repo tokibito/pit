@@ -138,13 +138,13 @@ begin
   if Objects = nil then
     Exit;
   Result.Peel := function(Id: TOid): TOid
-      begin
-        Result := TOid.Zero;
-        var Kind: TObjectKind;
-        var Size: Integer;
-        if Objects.TryHead(Id, Kind, Size) and (Kind = TObjectKind.Tag) then
-          Result := Objects.Peel(Id, TObjectKind.Unknown);
-      end;
+  begin
+    Result := TOid.Zero;
+    var Kind: TObjectKind;
+    var Size: Integer;
+    if Objects.TryHead(Id, Kind, Size) and (Kind = TObjectKind.Tag) then
+      Result := Objects.Peel(Id, TObjectKind.Unknown);
+  end;
 end;
 
 function ReplaceBase: string;
@@ -231,20 +231,20 @@ begin
   // The repository has the references: a strong reference back would keep both alive
   var Config := FConfig;
   FWho := function: string
-      begin
-        Result := IdentOf(Config, 'COMMITTER', False);
-      end;
+  begin
+    Result := IdentOf(Config, 'COMMITTER', False);
+  end;
   ReloadRefs(RefFormat);
   if HasEnvVar('GIT_NO_REPLACE_OBJECTS') or not FConfig.GetBool('core.usereplacerefs', True) then
     Exit;
   var Directory := FGitDir;
   var Common := FCommonDir;
   FObjects.LoadReplacements := function: TReplacements
-      begin
-        Result := ReadReplacements(
-          OpenRefStore(RefFormat, Directory, Common, Config, nil, nil).List(ReplaceBase)
-        );
-      end;
+  begin
+    Result := ReadReplacements(
+      OpenRefStore(RefFormat, Directory, Common, Config, nil, nil).List(ReplaceBase)
+    );
+  end;
 end;
 
 // The rules of `core.repositoryFormatVersion`
