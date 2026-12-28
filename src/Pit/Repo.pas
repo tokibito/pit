@@ -279,6 +279,7 @@ end;
 procedure TRepo.ReloadRefs(const Format: string);
 begin
   FRefs := OpenRefStore(Format, FGitDir, FCommonDir, FConfig, FWho, FObjects);
+  FRefs.IsBare := FBare;
 end;
 
 function TRepo.OpenRefs(const Directory: string): TRefStore;

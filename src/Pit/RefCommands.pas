@@ -100,7 +100,7 @@ begin
     OldId := TOid.Zero;
   Repo.Refs.SetSymbolic(Name, Names[1]);
   var NewId: TOid;
-  if Args.Has('m') and Repo.Refs.TryRead(Name, NewId) then
+  if Repo.Refs.TryRead(Name, NewId) and (Args.Has('m') or (OldId <> NewId)) then
     Repo.Refs.LogOnly(Name, OldId, NewId, Args.Get('m'));
 end;
 
@@ -685,7 +685,8 @@ begin
           raise EPit.Create('input format error: ' + Line);
         var Entry := Default(TTreeEntry);
         Entry.Mode := OctalToInt(Words[0]);
-        Entry.Id := TOid.Parse(Words[2]);
+        if not TOid.TryParse(Words[2], Entry.Id) then
+          raise EPit.Create('input format error: ' + Line);
         Entry.Name := Line.Substring(Tab + 1);
         Entries := Entries + [Entry];
       end;
@@ -694,7 +695,16 @@ begin
     end;
     case Item.Kind of
       TObjectKind.Tree: ParseTree(Data);
-      TObjectKind.Commit: ParseCommit(OldId, Data);
+      TObjectKind.Commit:
+      begin
+        ParseCommit(OldId, Data);
+        for var Line in ['author', 'committer'] do
+          if not Text.Contains(#10 + Line + ' ') then
+            raise EPit.CreateFmt(
+              'missing%s: invalid format - expected ''%s'' line',
+              [Line.Substring(0, 1).ToUpper + Line.Substring(1), Line]
+            );
+      end;
       TObjectKind.Tag:
         if ParseTag(Data).Target.IsZero then
           raise EPit.Create('missingObject: invalid format - expected ''object'' line');
@@ -712,6 +722,20 @@ begin
   PutReplacement(Repo, OldId, NewId, Force);
 end;
 
+function UsageError(const Text: string): EPit;
+begin
+  Result := EPit.Create(Text);
+  Result.ExitCode := 129;
+end;
+
+function OptionOf(const Verb: string): string;
+begin
+  if Verb = 'convert-graft-file' then
+    Result := '--' + Verb
+  else
+    Result := '-' + Verb[1];
+end;
+
 function RunReplace(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -726,22 +750,21 @@ begin
     if Args.Has(Verb) then
       Verbs := Verbs + [Verb];
   if Length(Verbs) > 1 then
-    raise EPit.CreateError('--' + Verbs[0] + ' is incompatible with --' + Verbs[1], 129);
+    raise EPit.CreateError(OptionOf(Verbs[0]) + ' is incompatible with ' + OptionOf(Verbs[1]), 129);
   var Verb := 'replace';
   if Length(Verbs) > 0 then
     Verb := Verbs[0]
   else if Length(Names) = 0 then
     Verb := 'list';
   if Args.Has('format') and (Verb <> 'list') then
-    raise EPit.Create('--format cannot be used when not listing');
+    raise UsageError('--format cannot be used when not listing');
   // The names and kinds are those of the objects themselves
-  if (Verb <> 'graft') and (Verb <> 'convert-graft-file') then
-    Repo.Objects.IgnoreReplacements;
+  Repo.Objects.IgnoreReplacements;
   case Verb of
     'list':
     begin
       if Length(Names) > 1 then
-        raise EPit.Create('only one pattern can be given with -l');
+        raise UsageError('only one pattern can be given with -l');
       var Format := Args.Get('format', 'short');
       if (Format <> 'short') and (Format <> 'medium') and (Format <> 'long') then
         raise ReplaceError(
@@ -766,7 +789,7 @@ begin
     'delete':
     begin
       if Length(Names) = 0 then
-        raise EPit.Create('-d needs at least one argument');
+        raise UsageError('-d needs at least one argument');
       for var Name in Names do
       begin
         var Id: TOid;
@@ -790,24 +813,24 @@ begin
     'edit':
     begin
       if Length(Names) <> 1 then
-        raise EPit.Create('-e needs exactly one argument');
+        raise UsageError('-e needs exactly one argument');
       EditObject(Repo, Names[0], Args.Has('force'), Args.Has('raw'));
     end;
     'graft':
     begin
       if Length(Names) = 0 then
-        raise EPit.Create('-g needs at least one argument');
+        raise UsageError('-g needs at least one argument');
       GraftCommit(Repo, Names[0], Copy(Names, 1, Length(Names)), Args.Has('force'), False);
     end;
     'convert-graft-file':
     begin
       if Length(Names) > 0 then
-        raise EPit.Create('--convert-graft-file takes no argument');
+        raise UsageError('--convert-graft-file takes no argument');
       ConvertGrafts(Repo, Args.Has('force'));
     end;
   else
     if Length(Names) <> 2 then
-      raise EPit.CreateError('bad number of arguments', 129);
+      raise UsageError('bad number of arguments');
     var OldId := ObjectNamed(Repo, Names[0]);
     var NewId := ObjectNamed(Repo, Names[1]);
     if not Args.Has('force') and (KindOf(Repo, OldId) <> KindOf(Repo, NewId)) then

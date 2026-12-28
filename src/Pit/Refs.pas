@@ -89,6 +89,8 @@ type
   public
     // The target of an annotated tag, or zero. Set by whoever knows the objects.
     Peel: TFunc<TOid, TOid>;
+    // No logs are kept there by default
+    IsBare: Boolean;
     // Common is the directory all work trees share
     constructor Create(
       const ADirectory, ACommon: string;
@@ -317,6 +319,7 @@ begin
   FCommon := ACommon;
   FConfig := AConfig;
   FWho := AWho;
+  IsBare := AConfig.GetBool('core.bare', False);
 end;
 
 destructor TRefStore.Destroy;
@@ -487,7 +490,7 @@ begin
     Exit(True);
   var Setting := FConfig.Get('core.logallrefupdates', '');
   if Setting = '' then
-    Result := not FConfig.GetBool('core.bare', False)
+    Result := not IsBare
   else if Setting.ToLower = 'always' then
     Exit(True)
   else if not ParseConfigBool(Setting, Result) then
@@ -886,7 +889,14 @@ begin
   var Lock := LockPacked;
   LoadPacked;
   for var Item in Items do
+  begin
     FPacked.AddOrSetValue(Item.Name, Item.Id);
+    var Target := Peel(Item.Id);
+    if Target.IsZero then
+      FPeeled.Remove(Item.Name)
+    else
+      FPeeled.AddOrSetValue(Item.Name, Target);
+  end;
   SavePacked(Lock);
   Lock.Release;
 end;
@@ -1017,10 +1027,10 @@ begin
     begin
       if IsPerWorktree(Name) then
         Continue;
-      var Wanted := Choice.All or FPacked.ContainsKey(Name);
+      var Wanted := Choice.All;
       if not Wanted then
         if Length(Choice.Includes) = 0 then
-          Wanted := Name.StartsWith('refs/tags/')
+          Wanted := FPacked.ContainsKey(Name) or Name.StartsWith('refs/tags/')
         else
           for var Pattern in Choice.Includes do
             Wanted := Wanted or WildMatch(Pattern, Name, False);

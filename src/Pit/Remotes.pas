@@ -328,6 +328,15 @@ begin
     Fetched.AddRange(Rest.ToArray);
   end;
 
+  for var Target in Targets.ToArray do
+  begin
+    var User: string;
+    if Target.StartsWith('refs/heads/') and FindBranchUser(Repo, Target, True, User) then
+      raise EPit.CreateFmt(
+        'refusing to fetch into branch ''%s'' checked out at ''%s''',
+        [Target, User]
+      );
+  end;
   var Wanted: TArray<TOid> := [];
   for var Item in Sources.ToArray do
     Wanted := Wanted + [Item.Id];
@@ -412,12 +421,6 @@ begin
       OldId := TOid.Zero;
     if OldId = Source.Id then
       Continue;
-    var User: string;
-    if Target.StartsWith('refs/heads/') and FindBranchUser(Repo, Target, True, User) then
-      raise EPit.CreateFmt(
-        'refusing to fetch into branch ''%s'' checked out at ''%s''',
-        [Target, User]
-      );
     var Mark := ' ';
     var Summary := '';
     var Extra := '';

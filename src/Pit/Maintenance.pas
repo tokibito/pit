@@ -937,6 +937,10 @@ begin
     end;
     if not FRepo.HeadCommit.IsZero then
       AddRoot(FRepo.HeadCommit, 'HEAD');
+    // References that stand for nothing
+    for var Name in FRepo.Refs.ListNames do
+      if not FRepo.Refs.Exists(Name) then
+        AddRoot(TOid.Zero, Name);
     if WithLogs then
       for var Name in Names do
         for var Entry in FRepo.Refs.ReadLog(Name) do

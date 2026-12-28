@@ -28,6 +28,7 @@ uses
   Pit.Repo,
   Pit.Revisions,
   Pit.WorkTree,
+  Pit.Worktrees,
   Puy.Console,
   System.Classes,
   System.Generics.Collections,
@@ -534,15 +535,68 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'verify q|quiet short=? abbrev-ref symbolic-full-name git-dir show-toplevel ' +
-        'is-bare-repository is-inside-work-tree show-prefix absolute-git-dir all'
+        'is-bare-repository is-inside-work-tree show-prefix absolute-git-dir all ' +
+        'git-common-dir git-path= is-inside-git-dir show-cdup path-format= show-ref-format ' +
+        'show-superproject-working-tree'
   );
   var Repo := Context.Repo;
   Result := 0;
+  // A path as the user would write it from here, or as a whole
+  var Show: TProc<string, string> :=
+      procedure(Path, Short: string)
+      begin
+        if Args.Get('path-format') = 'absolute' then
+          EmitLine(Path)
+        else if Args.Get('path-format') = 'relative' then
+          EmitLine(RelativePath(Context.Directory, Path))
+        else
+          EmitLine(Short);
+      end;
+  // git moves to the top of the work tree first, and shows the directory from there
+  var IsNear := (Repo.WorkTree <> '') and (Repo.GitDir = Repo.WorkTree + '/.git') or
+      (Repo.GitDir = Context.Directory);
   if Args.Has('git-dir') then
-    if Repo.Prefix = '' then
-      EmitLine('.git')
+    if Repo.GitDir = Context.Directory then
+      Show(Repo.GitDir, '.')
+    else if IsNear and (Repo.Prefix = '') then
+      Show(Repo.GitDir, '.git')
     else
-      EmitLine(Repo.GitDir);
+      Show(Repo.GitDir, Repo.GitDir);
+  if Args.Has('git-common-dir') then
+    if Repo.IsLinked then
+      Show(Repo.CommonDir, Repo.CommonDir)
+    else if IsNear then
+      Show(Repo.CommonDir, RelativePath(Context.Directory, Repo.CommonDir))
+    else
+      Show(Repo.CommonDir, Repo.CommonDir);
+  for var Name in Args.GetAll('git-path') do
+  begin
+    var Path := Repo.GitPath(Name);
+    if IsNear and not HasEnvVar('GIT_OBJECT_DIRECTORY') then
+      Show(Path, RelativePath(Context.Directory, Path))
+    else
+      Show(Path, Path);
+  end;
+  if Args.Has('is-inside-git-dir') then
+    EmitLine(
+      LowerCase((Context.Directory + '/').StartsWith(Repo.GitDir + '/').ToString)
+    );
+  if Args.Has('show-cdup') then
+  begin
+    var Up := '';
+    for var Part in Repo.Prefix.Split(['/']) do
+      if Part <> '' then
+        Up := Up + '../';
+    EmitLine(Up);
+  end;
+  if Args.Has('show-ref-format') then
+    EmitLine(Repo.Refs.Format);
+  if Args.Has('show-superproject-working-tree') then
+  begin
+    var Outer := SuperprojectOf(Repo);
+    if Outer <> '' then
+      EmitLine(Outer);
+  end;
   if Args.Has('absolute-git-dir') then
     EmitLine(Repo.GitDir);
   if Args.Has('show-toplevel') then
@@ -555,7 +609,12 @@ begin
   if Args.Has('is-bare-repository') then
     EmitLine(LowerCase(Repo.Bare.ToString));
   if Args.Has('is-inside-work-tree') then
-    EmitLine(LowerCase((not Repo.Bare).ToString));
+    EmitLine(
+      LowerCase(
+        (not Repo.Bare and (Repo.WorkTree <> '') and
+            (Context.Directory + '/').StartsWith(Repo.WorkTree.TrimRight(['/']) + '/')).ToString
+      )
+    );
   if Args.Has('all') then
     for var Item in Repo.Refs.List do
       EmitLine(Item.Id.ToHex);
@@ -751,6 +810,18 @@ begin
     Exit(Context.FullPath(Args.Get('file')));
   if Args.Has('global') then
     Exit(GlobalConfigPath);
+  if Args.Has('worktree') then
+  begin
+    var Repo := Context.Repo;
+    if Repo.Config.GetBool('extensions.worktreeconfig', False) then
+      Exit(Repo.GitPath('config.worktree'));
+    if Length(ListWorktrees(Repo)) > 1 then
+      raise EPit.Create(
+        '--worktree cannot be used with multiple working trees unless the config'#10 +
+            'extension worktreeConfig is enabled. Please read "CONFIGURATION FILE"'#10 +
+            'section in "git help worktree" for details'
+      );
+  end;
   Result := Context.Repo.GitPath('config');
 end;
 
@@ -758,7 +829,7 @@ function RunConfig(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'get get-all add unset l|list global local f|file= bool remove-section rename-section'
+    'get get-all add unset l|list global local worktree f|file= bool remove-section rename-section'
   );
   var Names := Args.All;
   Result := 0;
@@ -796,7 +867,7 @@ begin
     Exit;
   end;
   var Config := TConfig.Create;
-  if Args.Has('global') or Args.Has('file') or Args.Has('local') then
+  if Args.Has('global') or Args.Has('file') or Args.Has('local') or Args.Has('worktree') then
     Config.LoadFile(ConfigFile(Context, Args))
   else
   begin

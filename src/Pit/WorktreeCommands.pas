@@ -215,7 +215,7 @@ begin
   if Options.LockReason = '' then
     RemoveFile(GitDir + '/locked')
   else
-    WriteText(GitDir + '/locked', Options.LockReason);
+    WriteText(GitDir + '/locked', Options.LockReason + NewLine);
 end;
 
 // The only remote branch with the name, as `remotes/origin/x`
@@ -372,12 +372,13 @@ begin
   end
   else if IsBranch and not Detach then
   begin
-    var User: string;
-    if (Options.Force = 0) and FindBranchUser(Repo, Full, True, User) then
-      raise EPit.CreateFmt('''%s'' is already used by worktree at ''%s''', [Start, User]);
     Options.Branch := Start;
   end;
   CheckFree(Repo, Options);
+  var User: string;
+  if (Options.Branch <> '') and (NewBranch = '') and (Options.Force = 0) and
+      FindBranchUser(Repo, Full, True, User) then
+    raise EPit.CreateFmt('''%s'' is already used by worktree at ''%s''', [Start, User]);
   MakeWorktree(Context, Options);
   Result := 0;
 end;
@@ -439,14 +440,15 @@ begin
   var IdWidth := 7;
   for var Info in Items do
   begin
-    if Length(Info.Path) > PathWidth then
-      PathWidth := Length(Info.Path);
+    // git counts bytes here, and characters for the spaces
+    if Length(BytesOf(Info.Path)) > PathWidth then
+      PathWidth := Length(BytesOf(Info.Path));
     if not Info.IsBare and (Length(Repo.Objects.Abbreviate(Info.Head)) > IdWidth) then
       IdWidth := Length(Repo.Objects.Abbreviate(Info.Head));
   end;
   for var Info in Items do
   begin
-    var Line := Info.Path.PadRight(PathWidth) + '  ';
+    var Line := Info.Path + StringOfChar(' ', PathWidth - Length(Info.Path) + 2);
     if Info.IsBare then
       Line := Line + '(bare)'
     else
@@ -658,7 +660,12 @@ begin
     TFileSystem.Host.Rename(Info.Path, Target);
   except
     on E: EInOutError do
-      raise EPit.CreateFmt('failed to move ''%s'' to ''%s'': %s', [Name, Shown, E.Message]);
+    begin
+      var Reason := E.Message;
+      if E.ErrorKind = TIOErrorKind.ekNotFound then
+        Reason := 'No such file or directory';
+      raise EPit.CreateFmt('failed to move ''%s'' to ''%s'': %s', [Info.Path, Shown, Reason]);
+    end;
   end;
   WriteText(Info.GitDir + '/gitdir', Target + '/.git'#10);
   Result := 0;

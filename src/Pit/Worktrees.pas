@@ -36,6 +36,10 @@ type
 function ListWorktrees(const Repo: TRepo; const Expire: Int64 = High(Int64)): TArray<TWorktreeInfo>;
 // Forgets the work trees whose files are gone
 procedure PruneWorktrees(const Repo: TRepo; const Expire: Int64; Show, DryRun: Boolean);
+// A path as it is written from a directory, with `..` where needed; `.` for the directory itself
+function RelativePath(const Directory, Path: string): string;
+// The work tree in which the one of the repository is a submodule, or an empty string
+function SuperprojectOf(const Repo: TRepo): string;
 // Seconds since 1970 for a limit such as `now`, `never`, `3.months.ago` or a date
 function ExpiryTime(const Text: string): Int64;
 // Whether an unfinished operation goes back to the branch: rebased, bisected or empty
@@ -54,6 +58,8 @@ implementation
 uses
   Pit.Dates,
   Pit.Files,
+  Pit.Index,
+  Pit.Objects,
   Pit.Output,
   Pit.Platform,
   Pit.Refs,
@@ -180,6 +186,45 @@ begin
   end;
   if not DryRun and DirectoryExists(Repo.CommonDir + '/worktrees') then
     RemoveDir(Repo.CommonDir + '/worktrees');
+end;
+
+function RelativePath(const Directory, Path: string): string;
+begin
+  var From := Directory.TrimRight(['/']).Split(['/']);
+  var To_ := Path.TrimRight(['/']).Split(['/']);
+  if (Length(From) = 0) or (Length(To_) = 0) or (From[0] <> To_[0]) then
+    Exit(Path);
+  var Same := 0;
+  while (Same < Length(From)) and (Same < Length(To_)) and (From[Same] = To_[Same]) do
+    Inc(Same);
+  Result := '';
+  for var I := Same to High(From) do
+    Result := JoinPath(Result, '..');
+  for var I := Same to High(To_) do
+    Result := JoinPath(Result, To_[I]);
+  if Result = '' then
+    Result := '.';
+end;
+
+function SuperprojectOf(const Repo: TRepo): string;
+begin
+  Result := '';
+  if Repo.WorkTree = '' then
+    Exit;
+  var Outer: TRepo := nil;
+  try
+    Outer := FindRepo(ParentOf(Repo.WorkTree), []);
+  except
+    on EPit do
+      Exit;
+  end;
+  if (Outer.WorkTree = '') or not IsFile(Outer.IndexPath) then
+    Exit;
+  var Entry: TIndexEntry;
+  var Path := Repo.WorkTree.Substring(Length(Outer.WorkTree) + 1);
+  if TIndex.Create(Outer.IndexPath, Outer.WorkTree).TryGet(Path, Entry) and
+      (Entry.Mode = ModeSubmodule) then
+    Result := Outer.WorkTree;
 end;
 
 function ExpiryTime(const Text: string): Int64;
