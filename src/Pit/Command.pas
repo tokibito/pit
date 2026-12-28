@@ -6,6 +6,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.Config,
   Pit.Repo,
   System.Generics.Collections;
 
@@ -26,6 +27,9 @@ type
     procedure AdoptObjectFormat(const Name: string = '');
     // Forgets the repository, whose configuration has changed
     procedure Reopen;
+    // The configuration of the repository here, or without one the global one
+    function Config: TConfig;
+    function GlobalConfig: TConfig;
     property Repo: TRepo read GetRepo;
   end;
 
@@ -69,6 +73,23 @@ begin
     on EPit do
       if Name <> '' then
         UseObjectFormat(Name);
+  end;
+end;
+
+function TContext.GlobalConfig: TConfig;
+begin
+  Result := TConfig.Create;
+  Result.LoadAll('');
+  ApplyOverrides(Result, Overrides);
+end;
+
+function TContext.Config: TConfig;
+begin
+  try
+    Result := GetRepo.Config;
+  except
+    on EPit do
+      Result := GlobalConfig;
   end;
 end;
 

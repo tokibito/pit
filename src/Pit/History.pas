@@ -50,6 +50,8 @@ type
     Filter: TFunc<TCommit, Boolean>;
     // The parents to go on with, when not all of them
     Follow: TFunc<TCommit, TArray<TOid>>;
+    // The same for the commits that are left out
+    FollowHidden: TFunc<TCommit, TArray<TOid>>;
   end;
 
 // The commits reachable from Tips but not from Hidden
@@ -59,10 +61,18 @@ function WalkCommits(
   const Options: TWalkOptions
 ): TArray<TCommit>;
 
-// All commits reachable from the tips
-function Reachable(const Objects: TObjectStore; const Tips: TArray<TOid>): THashSet<TOid>;
+// All commits reachable from the tips. Follow gives the parents to go on with
+function Reachable(
+  const Objects: TObjectStore;
+  const Tips: TArray<TOid>;
+  const Follow: TFunc<TCommit, TArray<TOid>> = nil
+): THashSet<TOid>;
 // Notes with 1 for them
-function MarkReachable(const Objects: TObjectStore; const Tips: TArray<TOid>): TCommitNotes;
+function MarkReachable(
+  const Objects: TObjectStore;
+  const Tips: TArray<TOid>;
+  const Follow: TFunc<TCommit, TArray<TOid>> = nil
+): TCommitNotes;
 // Notes that are not 0 for the commits that Hidden reach, as far as Tips reach them too
 function MarkHidden(const Objects: TObjectStore; const Tips, Hidden: TArray<TOid>): TCommitNotes;
 // A number that is larger than the ones of all commits below. Reads all of them unless they are in
@@ -165,7 +175,25 @@ begin
   FValues[Commit.Number] := Value;
 end;
 
-function MarkReachable(const Objects: TObjectStore; const Tips: TArray<TOid>): TCommitNotes;
+// The parents to go on with
+function ParentsOf(
+  const Objects: TObjectStore;
+  const Commit: TCommit;
+  const Follow: TFunc<TCommit, TArray<TOid>>
+): TArray<TCommit>;
+begin
+  if not Assigned(Follow) then
+    Exit(Objects.ReadParents(Commit));
+  Result := [];
+  for var Id in Follow(Commit) do
+    Result := Result + [Objects.ReadCommit(Id)];
+end;
+
+function MarkReachable(
+  const Objects: TObjectStore;
+  const Tips: TArray<TOid>;
+  const Follow: TFunc<TCommit, TArray<TOid>>
+): TCommitNotes;
 begin
   Result := TCommitNotes.Create;
   var Pending := TVec<TCommit>.Create;
@@ -177,13 +205,17 @@ begin
     if Result[Commit] <> 0 then
       Continue;
     Result[Commit] := 1;
-    for var Parent in Objects.ReadParents(Commit) do
+    for var Parent in ParentsOf(Objects, Commit, Follow) do
       if Result[Parent] = 0 then
         Pending.Add(Parent);
   end;
 end;
 
-function Reachable(const Objects: TObjectStore; const Tips: TArray<TOid>): THashSet<TOid>;
+function Reachable(
+  const Objects: TObjectStore;
+  const Tips: TArray<TOid>;
+  const Follow: TFunc<TCommit, TArray<TOid>>
+): THashSet<TOid>;
 begin
   Result := THashSet<TOid>.Create;
   var Notes := TCommitNotes.Create;
@@ -197,7 +229,7 @@ begin
       Continue;
     Notes[Commit] := 1;
     Result.Add(Commit.Id);
-    for var Parent in Objects.ReadParents(Commit) do
+    for var Parent in ParentsOf(Objects, Commit, Follow) do
       if Notes[Parent] = 0 then
         Pending.Add(Parent);
   end;
@@ -375,7 +407,12 @@ function WalkCommits(
 ): TArray<TCommit>;
 begin
   var Found := TVec<TCommit>.Create;
-  var Seen := MarkHidden(Objects, Tips, Hidden);
+  var Seen: TCommitNotes := nil;
+  // The graph does not know of other ways to go on
+  if Assigned(Options.FollowHidden) or Assigned(Options.Follow) then
+    Seen := MarkReachable(Objects, Hidden, Options.FollowHidden)
+  else
+    Seen := MarkHidden(Objects, Tips, Hidden);
   var Queue := TCommitQueue.Create;
   for var Tip in Tips do
   begin
@@ -394,29 +431,16 @@ begin
     var Commit := Queue.Pop;
     if not Assigned(Options.Filter) or Options.Filter(Commit) then
       Found.Add(Commit);
-    if Assigned(Options.Follow) then
-      for var Id in Options.Follow(Commit) do
+    for var Parent in ParentsOf(Objects, Commit, Options.Follow) do
+    begin
+      if Seen[Parent] = 0 then
       begin
-        var Parent := Objects.ReadCommit(Id);
-        if Seen[Parent] = 0 then
-        begin
-          Seen[Parent] := 1;
-          Queue.Push(Parent);
-        end;
-        if Options.FirstParent then
-          Break;
-      end
-    else
-      for var Parent in Objects.ReadParents(Commit) do
-      begin
-        if Seen[Parent] = 0 then
-        begin
-          Seen[Parent] := 1;
-          Queue.Push(Parent);
-        end;
-        if Options.FirstParent then
-          Break;
+        Seen[Parent] := 1;
+        Queue.Push(Parent);
       end;
+      if Options.FirstParent then
+        Break;
+    end;
   end;
   Result := Found.ToArray;
   if Options.Order = TWalkOrder.Topological then

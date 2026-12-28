@@ -5,6 +5,20 @@ unit Pit.Repacking;
 
 interface
 
+uses
+  Pit.PackWriter,
+  Pit.Repo;
+
+// Puts all reachable objects into one pack and removes the old ones. Unreachable objects are kept
+// as loose ones when KeepUnreachable is set. What alternates have is left there unless
+// WithAlternates is set.
+procedure Repack(
+  const Repo: TRepo;
+  const Settings: TPackSettings;
+  KeepUnreachable: Boolean;
+  WithAlternates: Boolean = False
+);
+
 procedure RegisterRepacking;
 
 implementation
@@ -14,6 +28,7 @@ uses
   Pit.Command,
   Pit.Dates,
   Pit.Files,
+  Pit.Filters,
   Pit.GraphWriter,
   Pit.Maintenance,
   Pit.MultiPackWriter,
@@ -21,8 +36,7 @@ uses
   Pit.Oid,
   Pit.Output,
   Pit.Pack,
-  Pit.PackWriter,
-  Pit.Repo,
+  Pit.Promisors,
   Pit.Revisions,
   Puy.Console,
   System.Classes,
@@ -58,7 +72,15 @@ end;
 procedure DeletePack(const Path: string);
 const
   // The index first, so that nobody looks for a pack that is gone
-  Extensions: array[0..5] of string = ('.idx', '.pack', '.rev', '.bitmap', '.mtimes', '.keep');
+  Extensions: array[0..6] of string = (
+    '.idx',
+    '.pack',
+    '.rev',
+    '.bitmap',
+    '.mtimes',
+    '.keep',
+    '.promisor'
+  );
 begin
   for var Extension in Extensions do
     RemoveFile(Path + Extension);
@@ -75,6 +97,14 @@ function IsPacked(const Repo: TRepo; const Id: TOid): Boolean;
 begin
   var Pack: TPack;
   Result := Repo.Objects.FindPacked(Id, Pack) >= 0;
+end;
+
+// All objects that have to be kept. In a partial clone some of them are not here
+function KeptObjects(const Repo: TRepo): TArray<TPackItem>;
+begin
+  var Options := Default(TCollectOptions);
+  Options.SkipMissing := IsPartial(Repo);
+  Result := CollectObjects(Repo.Objects, RootsOf(Repo, True), [], Options);
 end;
 
 procedure PrunePacked(const Repo: TRepo);
@@ -153,7 +183,8 @@ begin
       Continue;
     var Kind: TObjectKind;
     var Size: Integer;
-    if not Repo.Objects.TryHead(Id, Kind, Size) then
+    // Without asking the remote of a partial clone for it
+    if not Repo.Objects.Exists(Id) or not Repo.Objects.TryHead(Id, Kind, Size) then
       Continue;
     case Kind of
       TObjectKind.Commit:
@@ -207,7 +238,7 @@ begin
   var Known := THashSet<TOid>.Create;
   var Times: TDictionary<TOid, Int64> := nil;
   try
-    for var Item in CollectObjects(Repo.Objects, RootsOf(Repo, True), []) do
+    for var Item in KeptObjects(Repo) do
       Known.Add(Item.Id);
     Times := TimesOfOthers(Repo, Known);
     // Something that was written lately may be about to be used, with all it refers to
@@ -236,8 +267,15 @@ begin
     if Times <> nil then
       Times.Free;
   end;
-  if HasDeleted then
-    DropStaleGraph(Repo);
+  if not HasDeleted then
+    Exit;
+  DropStaleGraph(Repo);
+  // The boundary of a shallow history only has commits that are here
+  var Gone: TArray<TOid> := [];
+  for var Id in Repo.Objects.ShallowIds do
+    if not Repo.Objects.Exists(Id) then
+      Gone := Gone + [Id];
+  Repo.Objects.UpdateShallow([], Gone);
 end;
 
 { repack }
@@ -271,6 +309,11 @@ type
     KeptPacks: TArray<string>;
     WriteMulti: Boolean;
     Quiet: Boolean;
+    // What alternates have is not packed again
+    IsLocal: Boolean;
+    // What it leaves out goes into a pack of its own, at FilterTo when that is given
+    Filter: TObjectFilter;
+    FilterTo: string;
   end;
 
   TRepacker = class(TRefObject)
@@ -281,10 +324,16 @@ type
     FOld, FKept: TArray<TPack>;
     function IsKept(const Pack: TPack): Boolean;
     function InKeptPack(const Id: TOid): Boolean;
+    function IsBorrowed(const Id: TOid): Boolean;
+    // Returns the paths of the packs
     function Write(
       const Items: TArray<TPackItem>;
-      const Times: TDictionary<TOid, Int64> = nil
-    ): string;
+      const Times: TDictionary<TOid, Int64> = nil;
+      IsPromised: Boolean = False;
+      const Prefix: string = ''
+    ): TArray<string>;
+    // Takes what the filter leaves out from the items
+    function TakeFiltered(const Items: TVec<TPackItem>): TArray<TPackItem>;
     // The packs that together are too small for the progression
     function SmallPacks: TArray<TPack>;
     procedure HandleUnreachable(const Reachable: TArray<TPackItem>; const Written: TVec<string>);
@@ -318,18 +367,54 @@ begin
   Result := False;
 end;
 
+function TRepacker.IsBorrowed(const Id: TOid): Boolean;
+begin
+  for var Store in FRepo.Objects.Alternates do
+    if Store.Exists(Id) then
+      Exit(True);
+  Result := False;
+end;
+
 function TRepacker.Write(
   const Items: TArray<TPackItem>;
-  const Times: TDictionary<TOid, Int64>
-): string;
+  const Times: TDictionary<TOid, Int64>;
+  IsPromised: Boolean;
+  const Prefix: string
+): TArray<string>;
 begin
-  Result := WritePackFile(
-    FRepo.Objects,
-    Items,
-    FOptions.Pack,
-    FRepo.Objects.Directory + '/pack/pack',
-    Times
-  ).Path;
+  var Settings := FOptions.Pack;
+  Settings.IsPromised := IsPromised;
+  var Start := Prefix;
+  if Start = '' then
+    Start := FRepo.Objects.Directory + '/pack/pack';
+  Result := [];
+  for var Pack in WritePackFiles(FRepo.Objects, Items, Settings, Start, Times) do
+    Result := Result + [Pack.Path];
+end;
+
+function TRepacker.TakeFiltered(const Items: TVec<TPackItem>): TArray<TPackItem>;
+begin
+  var Options := Default(TCollectOptions);
+  Options.Filter := FOptions.Filter;
+  Options.SkipMissing := IsPartial(FRepo);
+  var Wanted := THashSet<TOid>.Create;
+  try
+    for var Item in CollectObjects(FRepo.Objects, RootsOf(FRepo, True), [], Options) do
+      Wanted.Add(Item.Id);
+    var Kept := TVec<TPackItem>.Create;
+    var Others := TVec<TPackItem>.Create;
+    for var Item in Items.ToArray do
+      if Wanted.Contains(Item.Id) then
+        Kept.Add(Item)
+      else if IsPacked(FRepo, Item.Id) then
+        // Loose ones stay loose
+        Others.Add(Item);
+    Items.Clear;
+    Items.AddRange(Kept.ToArray);
+    Result := Others.ToArray;
+  finally
+    Wanted.Free;
+  end;
 end;
 
 function TRepacker.SmallPacks: TArray<TPack>;
@@ -338,7 +423,7 @@ begin
   var Packs: TArray<TPack> := [];
   for var Pack in FOld do
   begin
-    if IsKept(Pack) or IsFile(Pack.Path + '.mtimes') then
+    if IsKept(Pack) or IsFile(Pack.Path + '.mtimes') or IsPromisorPack(Pack.Path) then
       Continue;
     Packs := Packs + [Pack];
     var At := High(Packs);
@@ -410,7 +495,7 @@ begin
       Items.Add(Item);
     end;
     if Items.Count > 0 then
-      Written.Add(Write(Items.ToArray, Times));
+      Written.AddRange(Write(Items.ToArray, Times));
   finally
     Known.Free;
     if Times <> nil then
@@ -425,6 +510,22 @@ begin
   // The packs whose objects all are in the new ones
   var Replaced: TArray<TPack> := [];
   var Reachable: TArray<TPackItem> := [];
+  // What came from the remote of a partial clone stays in a pack of its own, whose mark allows gaps
+  var Promised := TVec<TPackItem>.Create;
+  if FOptions.All then
+  begin
+    var Ids := PromisedObjects(FRepo, False);
+    try
+      for var Id in Ids do
+      begin
+        var Item := Default(TPackItem);
+        Item.Id := Id;
+        Promised.Add(Item);
+      end;
+    finally
+      Ids.Free;
+    end;
+  end;
   if FOptions.Geometric > 0 then
   begin
     var Seen := THashSet<TOid>.Create;
@@ -456,11 +557,23 @@ begin
   end
   else
   begin
-    Reachable := CollectObjects(FRepo.Objects, RootsOf(FRepo, True), []);
-    for var Item in Reachable do
-      if FOptions.All and not InKeptPack(Item.Id) or
-          not FOptions.All and not IsPacked(FRepo, Item.Id) then
-        Items.Add(Item);
+    Reachable := KeptObjects(FRepo);
+    var Elsewhere := THashSet<TOid>.Create;
+    try
+      for var Item in Promised.ToArray do
+        Elsewhere.Add(Item.Id);
+      for var Item in Reachable do
+      begin
+        if Elsewhere.Contains(Item.Id) or FOptions.IsLocal and IsBorrowed(Item.Id) then
+          Continue;
+        if FOptions.All and not InKeptPack(Item.Id) or
+            not FOptions.All and not IsPacked(FRepo, Item.Id) then
+          Items.Add(Item);
+      end;
+    finally
+      Elsewhere.Free;
+    end;
+    Reachable := Reachable + Promised.ToArray;
     if FOptions.All then
       for var Pack in FOld do
         // The file says that the pack stays, also when its objects are packed again
@@ -484,9 +597,16 @@ begin
       end;
     end;
   end;
+  var Filtered: TArray<TPackItem> := [];
+  if not FOptions.Filter.IsEmpty then
+    Filtered := TakeFiltered(Items);
+  if Promised.Count > 0 then
+    Written.AddRange(Write(Promised.ToArray, nil, True));
+  if Length(Filtered) > 0 then
+    Written.AddRange(Write(Filtered, nil, False, FOptions.FilterTo));
   if Items.Count > 0 then
-    Written.Add(Write(Items.ToArray))
-  else if not FOptions.Quiet then
+    Written.AddRange(Write(Items.ToArray))
+  else if not FOptions.Quiet and (Written.Count = 0) then
     EmitLine('Nothing new to pack.');
   if FOptions.All and (FOptions.Unreachable <> TUnreachable.Keep) and
       (FOptions.Geometric = 0) and FOptions.Delete then
@@ -533,6 +653,56 @@ begin
   RefreshPackList(FRepo);
 end;
 
+procedure Repack(
+  const Repo: TRepo;
+  const Settings: TPackSettings;
+  KeepUnreachable: Boolean;
+  WithAlternates: Boolean
+);
+begin
+  var Options := Default(TRepackOptions);
+  Options.Pack := Settings;
+  Options.All := True;
+  Options.Delete := True;
+  Options.Quiet := True;
+  Options.Expiry := -1;
+  Options.IsLocal := not WithAlternates;
+  if KeepUnreachable then
+    Options.Unreachable := TUnreachable.Loosen;
+  TRepacker.Create(Repo, Options).Run;
+end;
+
+// The value of --max-pack-size or pack.packSizeLimit: bytes, or with k, m or g
+function PackLimit(const Repo: TRepo; const Args: TArgs): Int64;
+const
+  Smallest = 1024 * 1024;
+begin
+  Result := 0;
+  var Text := Args.Get('max-pack-size', Repo.Config.Get('pack.packsizelimit', '0')).ToLower;
+  if (Text = '') or (Text = '0') then
+    Exit;
+  var Factor: Int64 := 1;
+  if Text.EndsWith('k') then
+    Factor := 1024
+  else if Text.EndsWith('m') then
+    Factor := 1024 * 1024
+  else if Text.EndsWith('g') then
+    Factor := 1024 * 1024 * 1024;
+  if Factor > 1 then
+    Text := Text.Substring(0, Length(Text) - 1);
+  if not Int64.TryParse(Text, Result) or (Result < 0) then
+    raise EPit.CreateError(
+      'option `max-pack-size'' expects a non-negative integer value with an optional k/m/g suffix',
+      129
+    );
+  Result := Result * Factor;
+  if (Result > 0) and (Result < Smallest) then
+  begin
+    Note('warning: minimum pack size limit is 1 MiB');
+    Result := Smallest;
+  end;
+end;
+
 function PackSettings(const Args: TArgs): TPackSettings;
 begin
   Result := TPackSettings.Default;
@@ -546,7 +716,7 @@ begin
     Context.Arguments,
     'a A d f F q|quiet l|local n window= depth= threads= window-memory= cruft cruft-expiration= ' +
         'k|keep-unreachable unpack-unreachable= g|geometric= m|write-midx pack-kept-objects ' +
-        'keep-pack= write-bitmap-index progress'
+        'keep-pack= write-bitmap-index progress max-pack-size= filter= filter-to='
   );
   var Refuse: TProc<string, string> :=
       procedure(Left, Right: string)
@@ -565,6 +735,8 @@ begin
     Refuse('--cruft', '-k');
   if Args.Has('A') and Args.Has('keep-unreachable') then
     Refuse('--keep-unreachable', '-A');
+  if Args.Has('filter-to') and not Args.Has('filter') then
+    raise EPit.Create('option ''--filter-to'' can only be used along with ''--filter''');
   if Args.Has('geometric') and (IsAll or Args.Has('cruft')) then
     Refuse('--geometric', '-A/-a');
   var Repo := Context.Repo;
@@ -586,6 +758,11 @@ begin
   if Args.Has('cruft-expiration') then
     Options.Expiry := ExpiryOf(Args.Get('cruft-expiration'));
   Options.Geometric := Args.GetInt('geometric', 0);
+  Options.IsLocal := Args.Has('local');
+  Options.Pack.MaxSize := PackLimit(Repo, Args);
+  Options.Filter := TObjectFilter.Parse(Args.Get('filter'));
+  if Args.Has('filter-to') then
+    Options.FilterTo := Context.FullPath(Args.Get('filter-to'));
   Options.WriteMulti := Args.Has('write-midx');
   Options.PackKept := Args.Has('pack-kept-objects') or
       Repo.Config.GetBool('repack.packkeptobjects', False);
@@ -627,9 +804,11 @@ begin
 
   var Options := Default(TRepackOptions);
   Options.Pack := TPackSettings.Default;
+  Options.Pack.MaxSize := PackLimit(Repo, Args);
   Options.Delete := True;
   Options.All := True;
   Options.Quiet := True;
+  Options.IsLocal := True;
   Options.Expiry := Limit;
   if Args.Has('no-cruft') or
       not Args.Has('cruft') and not Repo.Config.GetBool('gc.cruftpacks', True) then
@@ -715,7 +894,7 @@ begin
     'stdout revs all reflog indexed-objects unpacked incremental local non-empty q|quiet progress ' +
         'all-progress all-progress-implied window= depth= threads= window-memory= f ' +
         'delta-base-offset thin reuse-delta reuse-object stdin-packs honor-pack-keep sparse ' +
-        'keep-true-parents include-tag'
+        'keep-true-parents include-tag max-pack-size='
   );
   var Repo := Context.Repo;
   var Settings := PackSettings(Args);
@@ -823,10 +1002,21 @@ begin
   Result := 0;
   if Args.Has('non-empty') and (Length(Items) = 0) then
     Exit;
+  if Args.Has('stdout') and Args.Has('max-pack-size') then
+    raise EPit.Create('--max-pack-size cannot be used to build a pack for transfer');
   if Args.Has('stdout') then
     EmitBytes(WritePack(Repo.Objects, Items, Settings).Pack)
   else
-    EmitLine(WritePackFile(Repo.Objects, Items, Settings, Context.FullPath(Args.All[0])).Name);
+  begin
+    Settings.MaxSize := PackLimit(Repo, Args);
+    for var Pack in WritePackFiles(
+      Repo.Objects,
+      Items,
+      Settings,
+      Context.FullPath(Args.All[0])
+    ) do
+      EmitLine(Pack.Name);
+  end;
 end;
 
 procedure RegisterRepacking;

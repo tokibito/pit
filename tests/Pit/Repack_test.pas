@@ -289,6 +289,164 @@ begin
   Assert(Box.Pit('r', ['multi-pack-index', 'verify']).Code <> 0);
 end;
 
+// Many versions of files that hardly compress
+procedure WriteNoise(const Box: TSandbox; Count, Size: Integer);
+begin
+  var Seed: Int64 := 7;
+  for var I := 1 to Count do
+  begin
+    var Data: TBytes;
+    SetLength(Data, Size);
+    for var J := 0 to High(Data) do
+    begin
+      Seed := (Seed * 1103515245 + 12345) and $7FFFFFFF;
+      Data[J] := Seed shr 16 and 255;
+    end;
+    Box.WriteBytes('r/n' + I.ToString, Data);
+    // One that is nearly the same
+    Data[Size div 2] := Data[Size div 2] xor 1;
+    Box.WriteBytes('r/v/n' + I.ToString, Data);
+  end;
+end;
+
+[Test]
+procedure SplitsPacks;
+begin
+  var Box := TSandbox.Create;
+  Succeeds(Box.Git('', ['init', '-q', 'r']));
+  WriteNoise(Box, 9, 300000);
+  Succeeds(Box.Git('r', ['add', '.']));
+  Succeeds(Box.Git('r', ['commit', '-q', '-m', 'x']));
+  Succeeds(Box.Pit('r', ['repack', '-a', '-d', '-q', '--max-pack-size=1m']));
+  Succeeds(Box.Git('r', ['fsck', '--strict']));
+  Succeeds(Box.Pit('r', ['fsck', '--strict']));
+  var Count := 0;
+  for var Path in TDirectory.GetFiles(Box.PathOf('r/.git/objects/pack')) do
+    if Path.EndsWith('.pack') then
+    begin
+      Assert(TFile.GetSize(Path) <= 1024 * 1024);
+      Inc(Count);
+    end;
+  Assert(Count >= 3);
+  // And back into one, with the limit of the configuration in between
+  Succeeds(Box.Pit('r', ['-c', 'pack.packSizeLimit=2m', 'repack', '-a', '-d', '-f', '-q']));
+  Succeeds(Box.Git('r', ['fsck', '--strict']));
+  Succeeds(Box.Pit('r', ['repack', '-a', '-d', '-q']));
+  Assert(Succeeds(Box.Git('r', ['count-objects', '-v'])).Contains(#10'packs: 1'#10));
+  Succeeds(Box.Git('r', ['fsck', '--strict']));
+end;
+
+[Test]
+procedure FiltersPacks;
+begin
+  var Pair := TPair.Create;
+  Commit(Pair, 'a', 3);
+  Commit(Pair, 'b');
+  RunBoth(Pair, 'repack -a -d -q');
+  RunBoth(Pair, 'repack -a -d -q --filter=blob:none');
+  RunBoth(Pair, 'repack -a -d -q');
+  Pair.Do_('repack -a -d --filter-to=x');
+end;
+
+[Test]
+procedure ReadsOldIndexes;
+begin
+  var Box := TSandbox.Create;
+  Succeeds(Box.Git('', ['init', '-q', 'r']));
+  for var I := 1 to 5 do
+  begin
+    Box.WriteFile('r/f', 'version ' + I.ToString);
+    Succeeds(Box.Git('r', ['add', '.']));
+    Succeeds(Box.Git('r', ['commit', '-q', '-m', 'c' + I.ToString]));
+  end;
+  Succeeds(Box.Git('r', ['-c', 'pack.indexVersion=1', 'repack', '-a', '-d', '-q']));
+  Assert(Succeeds(Box.Pit('r', ['log', '-p'])) = Succeeds(Box.Git('r', ['log', '-p'])));
+  Succeeds(Box.Pit('r', ['fsck', '--strict']));
+  Succeeds(Box.Pit('r', ['gc', '-q']));
+  Succeeds(Box.Git('r', ['fsck', '--strict']));
+end;
+
+[Test]
+procedure RepacksPartialAndSharedClones;
+begin
+  var Box := TSandbox.Create;
+  Succeeds(Box.Git('', ['init', '-q', 'r']));
+  Succeeds(Box.Git('r', ['config', 'uploadpack.allowFilter', 'true']));
+  for var I := 1 to 6 do
+  begin
+    Box.WriteFile('r/a/f' + (I mod 2).ToString, 'version ' + I.ToString);
+    Box.WriteFile('r/b/g', 'version ' + I.ToString);
+    Succeeds(Box.Git('r', ['add', '.']));
+    Succeeds(Box.Git('r', ['commit', '-q', '-m', 'c' + I.ToString]));
+  end;
+  var Url := 'file://' + Box.PathOf('r');
+  var Check: TProc<string> :=
+      procedure(Name: string)
+      begin
+        for var Line in [
+          'gc -q',
+          'repack -a -d -q',
+          'repack -a -d -f -q',
+          'gc -q --prune=now',
+          'commit-graph write --reachable',
+          'multi-pack-index write',
+          'log --oneline',
+          'repack -d -q --geometric=2',
+          'fsck'
+        ] do
+        begin
+          Succeeds(Box.Pit(Name, Line.Split([' '])));
+          Succeeds(Box.Git(Name, ['fsck', '--strict']));
+          Assert(
+            Succeeds(Box.Git(Name, ['rev-list', '--count', 'HEAD'])) =
+                Succeeds(Box.Pit(Name, ['rev-list', '--count', 'HEAD']))
+          );
+        end;
+      end;
+  // Files that were left out stay out, and the pack keeps its mark
+  Succeeds(Box.Pit('', ['clone', '-q', '--filter=blob:none', '--sparse', Url, 'partial']));
+  Box.WriteFile('partial/new', 'own');
+  Succeeds(Box.Pit('partial', ['add', '.']));
+  Succeeds(Box.Pit('partial', ['commit', '-q', '-m', 'own']));
+  var Missing: TFunc<string> :=
+      function: string
+      begin
+        Result := Succeeds(
+          Box.Git('partial', ['rev-list', '--objects', '--all', '--missing=print'])
+        );
+      end;
+  var Before := Missing();
+  Assert(Before.Contains(#10'?'));
+  Check('partial');
+  Assert(Missing() = Before);
+  // Only the files that are wanted come
+  Succeeds(Box.Pit('partial', ['sparse-checkout', 'set', 'b']));
+  Assert(FileExists(Box.PathOf('partial/b/g')) and not FileExists(Box.PathOf('partial/a/f0')));
+  Assert(Missing().Contains(#10'?'));
+  // A shallow one never has a commit graph
+  Succeeds(Box.Pit('', ['clone', '-q', '--depth=2', Url, 'shallow']));
+  Check('shallow');
+  Assert(not FileExists(Box.PathOf('shallow/.git/objects/info/commit-graph')));
+  Succeeds(Box.Pit('shallow', ['fetch', '-q', '--unshallow']));
+  Check('shallow');
+  Assert(FileExists(Box.PathOf('shallow/.git/objects/info/commit-graph')));
+  Assert(Succeeds(Box.Pit('shallow', ['rev-list', '--count', 'HEAD'])).Trim = '6');
+  // What is borrowed is not copied by gc, but by a repack without -l
+  Succeeds(Box.Pit('', ['clone', '-q', '--shared', 'r', 'shared']));
+  Box.WriteFile('shared/new', 'own');
+  Succeeds(Box.Pit('shared', ['add', '.']));
+  Succeeds(Box.Pit('shared', ['commit', '-q', '-m', 'own']));
+  Succeeds(Box.Pit('shared', ['gc', '-q']));
+  Assert(Succeeds(Box.Git('shared', ['count-objects', '-v'])).Contains(#10'in-pack: 3'#10));
+  Check('shared');
+  // Fetching writes a graph when it is asked to
+  Succeeds(Box.Pit('', ['clone', '-q', Url, 'copy']));
+  Succeeds(Box.Git('r', ['commit', '-q', '--allow-empty', '-m', 'more']));
+  Succeeds(Box.Pit('copy', ['-c', 'fetch.writeCommitGraph=true', 'fetch', '-q']));
+  Assert(DirectoryExists(Box.PathOf('copy/.git/objects/info/commit-graphs')));
+  Succeeds(Box.Git('copy', ['commit-graph', 'verify']));
+end;
+
 [Test]
 procedure ReadsLargeEntries;
 begin

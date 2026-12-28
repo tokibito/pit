@@ -41,6 +41,7 @@ uses
   Pit.Patch,
   Pit.Refs,
   Pit.Revisions,
+  Pit.Sparse,
   Pit.Status,
   Pit.WorkTree,
   System.Generics.Collections,
@@ -89,6 +90,7 @@ procedure ResetMerge(const Repo: TRepo; const Target: TOid);
 begin
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Tree := TWorkTree.Create(Repo);
+  var Sparse := LoadSparse(Repo);
   var Wanted := TDictionary<string, TFileEntry>.Create;
   try
     for var Item in FlattenTree(Repo.Objects, Repo.Objects.ReadCommit(Target).Tree) do
@@ -112,6 +114,14 @@ begin
       begin
         Entry.Id := Item.Id;
         Entry.Mode := Item.Mode;
+        Index.Put(Entry);
+        Continue;
+      end;
+      if (Sparse <> nil) and not Sparse.Includes(Item.Path) and not Index.Contains(Item.Path) then
+      begin
+        // The merge has removed it, but it was not in the work tree before either
+        Entry := MakeEntry(Item.Path, Item.Mode, Item.Id);
+        Entry.SkipWorktree := True;
         Index.Put(Entry);
         Continue;
       end;

@@ -297,7 +297,14 @@ end;
 // Deletes packs of which the index uses nothing
 procedure Expire(const Repo: TRepo);
 const
-  Extensions: array[0..4] of string = ('.idx', '.pack', '.rev', '.bitmap', '.mtimes');
+  Extensions: array[0..5] of string = (
+    '.idx',
+    '.pack',
+    '.rev',
+    '.bitmap',
+    '.mtimes',
+    '.promisor'
+  );
 begin
   var Multi := LoadMulti(Repo);
   if Multi = nil then
@@ -344,7 +351,7 @@ begin
     var Path := Repo.Objects.Directory + '/pack/' + Multi.PackNames[I];
     Times := Times + [StateOf(Path + '.pack').Modified div 1000000000];
     if (FindPack(Repo, Multi.PackNames[I]) = nil) or IsFile(Path + '.keep') or
-        IsFile(Path + '.mtimes') then
+        IsFile(Path + '.mtimes') or IsFile(Path + '.promisor') then
       Continue;
     Order := Order + [I];
     var At := High(Order);
@@ -387,12 +394,12 @@ begin
   end;
   if Items.Count = 0 then
     Exit;
-  var Pack := WritePackFile(
+  var Pack := WritePackFiles(
     Repo.Objects,
     Items.ToArray,
     TPackSettings.Default,
     Repo.Objects.Directory + '/pack/pack'
-  );
+  )[0];
   Repo.Objects.Reload;
   // The objects are found in the new pack from now on
   WriteMultiPack(Repo, Multi.PackNames + [NameOf(Pack.Path)], NameOf(Pack.Path));

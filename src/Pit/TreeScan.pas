@@ -23,12 +23,30 @@ type
     function NewEntries(const Path: string; const Data: TBytes): TArray<Integer>;
   end;
 
+// Where all entries of a tree start
+function EntryStarts(const Data: TBytes): TArray<Integer>;
+
 implementation
 
 uses
   Pit.Delta,
   Pit.Oid,
   System.Math;
+
+function EntryStarts(const Data: TBytes): TArray<Integer>;
+begin
+  var Found := TVec<Integer>.Create;
+  var At := 0;
+  while At < Length(Data) do
+  begin
+    Found.Add(At);
+    var NameEnd := IndexOfByte(Data, 0, At);
+    if (NameEnd < 0) or (NameEnd + OidSize >= Length(Data)) then
+      raise EPit.Create('too-short tree object');
+    At := NameEnd + 1 + OidSize;
+  end;
+  Result := Found.ToArray;
+end;
 
 constructor TTreeScan.Create;
 begin
@@ -101,14 +119,7 @@ begin
     // Two entries of the old tree cannot be told apart here: all are taken for new
     Before := 0;
     After := Length(OldStarts);
-    Found.Clear;
-    At := 0;
-    while At < Size do
-    begin
-      Found.Add(At);
-      At := IndexOfByte(Data, 0, At) + 1 + OidSize;
-    end;
-    Result := Found.ToArray;
+    Result := EntryStarts(Data);
   end;
   var Starts := Copy(OldStarts, 0, Before) + Result + Copy(OldStarts, After, Length(OldStarts));
   var Shift := Size - Length(Old);

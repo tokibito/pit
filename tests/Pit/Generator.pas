@@ -28,6 +28,7 @@ procedure RunFuzz(const Options: TFuzzOptions);
 implementation
 
 uses
+  Pit.Platform,
   Puy.Random,
   System.Generics.Collections,
   System.SysUtils;
@@ -75,6 +76,7 @@ const
     'a-b',
     'x.o',
     'é.txt',
+    // Without the quote on Windows, see NewPath
     'q"',
     'src',
     'doc'
@@ -150,6 +152,8 @@ end;
 function TGenerator.NewPath: string;
 begin
   Result := Folders[FRandom.Next(Length(Folders))] + Names[FRandom.Next(Length(Names))];
+  if IsWindows then
+    Result := Result.Replace('"', '~');
 end;
 
 function Lines(const Text: string): TArray<string>;

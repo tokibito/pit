@@ -70,6 +70,13 @@ function DetectRenames(
   const ReadNew: TContentReader = nil
 ): TArray<TChange>;
 
+// In a partial clone, gets the contents of all the files in one go
+procedure PrefetchChanges(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  WithNew: Boolean
+);
+
 // M, or T when a file became a link or the other way round
 function StatusOf(OldMode, NewMode: Integer): Char;
 
@@ -145,6 +152,25 @@ begin
   Result.NewMode := NewMode;
   Result.OldId := OldId;
   Result.NewId := NewId;
+end;
+
+procedure PrefetchChanges(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  WithNew: Boolean
+);
+begin
+  if Objects.Promisor = nil then
+    Exit;
+  var Ids := TVec<TOid>.Create;
+  for var Change in Changes do
+  begin
+    if (Change.OldMode <> 0) and (Change.OldMode <> ModeSubmodule) then
+      Ids.Add(Change.OldId);
+    if WithNew and (Change.NewMode <> 0) and (Change.NewMode <> ModeSubmodule) then
+      Ids.Add(Change.NewId);
+  end;
+  Objects.Prefetch(Ids.ToArray);
 end;
 
 function StatusOf(OldMode, NewMode: Integer): Char;
@@ -583,6 +609,18 @@ begin
 
   if MinScore < 100 then
   begin
+    var Doubtful: TArray<TChange> := [];
+    if Objects.Promisor <> nil then
+    begin
+      for var Source in Sources.ToArray do
+        if not Used[Source] then
+          Doubtful := Doubtful + [Changes[Source]];
+      if Length(Doubtful) > 0 then
+        for var Target in Targets.ToArray do
+          if SourceOf[Target] < 0 then
+            Doubtful := Doubtful + [Changes[Target]];
+    end;
+    PrefetchChanges(Objects, Doubtful, not Assigned(ReadNew));
     if Assigned(Relevant) then
     begin
       var Wanted := TVec<Integer>.Create;

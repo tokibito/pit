@@ -20,6 +20,11 @@ type
   public
     // `user:password` that requests have to give, or empty
     Password: string;
+    // Paths that start with it are at another server
+    RedirectFrom, RedirectTo: string;
+    // `Authorization` of each request, and other headers that a test looks at
+    Authorizations: TArray<string>;
+    Extras: TArray<string>;
     // Answer as a server that only knows the older protocol
     OnlyVersion0: Boolean;
     // The requests as `METHOD /path?query`
@@ -67,6 +72,19 @@ end;
 function TGitServer.Handle(const Request: THttpServerRequest): THttpServerResponse;
 begin
   Requests := Requests + [Request.Method + ' ' + Request.Target];
+  Authorizations := Authorizations + [Request.Headers.Value('Authorization')];
+  Extras := Extras +
+      [
+        Request.Headers.Value('X-Extra') + '|' + Request.Headers.Value('Content-Encoding') + '|' +
+            Request.Headers.Value('Transfer-Encoding')
+      ];
+  if (RedirectFrom <> '') and Request.Target.StartsWith(RedirectFrom) then
+    Exit(
+      THttpServerResponse.Text('elsewhere', 302).WithHeader(
+        'Location',
+        RedirectTo + Request.Target.Substring(Length(RedirectFrom))
+      )
+    );
   if Password <> '' then
     if Request.Headers.Value('Authorization') <>
         'Basic ' + TNetEncoding.Base64.Encode(Password) then

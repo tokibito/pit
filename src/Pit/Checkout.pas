@@ -68,6 +68,7 @@ uses
   Pit.Changes,
   Pit.Files,
   Pit.Ignore,
+  Pit.Objects,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -108,6 +109,14 @@ end;
 procedure TCheckout.ApplySparse;
 begin
   FLeftDirty := [];
+  if FRepo.Objects.Promisor <> nil then
+  begin
+    var Needed: TArray<TOid> := [];
+    for var Item in FIndex.Entries do
+      if Item.SkipWorktree and (Item.Mode <> ModeSubmodule) and IsWanted(Item.Path) then
+        Needed := Needed + [Item.Id];
+    FRepo.Objects.Prefetch(Needed);
+  end;
   for var Item in FIndex.Entries do
   begin
     var IsHere := IsWanted(Item.Path);
@@ -291,6 +300,12 @@ begin
   end;
   RaiseBlocked(Reason);
 
+  var Needed: TArray<TOid> := [];
+  if FRepo.Objects.Promisor <> nil then
+    for var Change in Written.ToArray do
+      if (Change.NewMode <> ModeSubmodule) and IsWanted(Change.Path) then
+        Needed := Needed + [Change.NewId];
+  FRepo.Objects.Prefetch(Needed);
   for var Path in Removed.ToArray do
   begin
     FTree.Remove(Path);
@@ -320,6 +335,14 @@ begin
       end;
   finally
     Wanted.Free;
+  end;
+  if FRepo.Objects.Promisor <> nil then
+  begin
+    var Ids: TArray<TOid> := [];
+    for var Item in Files do
+      if (Item.Mode <> ModeSubmodule) and IsWanted(Item.Path) then
+        Ids := Ids + [Item.Id];
+    FRepo.Objects.Prefetch(Ids);
   end;
   for var Item in Files do
   begin

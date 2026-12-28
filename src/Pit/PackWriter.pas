@@ -7,6 +7,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.Filters,
   Pit.Objects,
   Pit.Oid,
   Pit.Pack,
@@ -51,7 +52,20 @@ type
     ReuseObjects: Boolean;
     // Bases that the receiver has but that are not in the pack are allowed
     Thin: Boolean;
+    // Bytes in one pack file, after which another one is started; 0 for no limit
+    MaxSize: Int64;
+    // The files get a mark that a remote has what is missing (.promisor)
+    IsPromised: Boolean;
     class function Default: TPackSettings; static;
+  end;
+
+  TCollectOptions = record
+    // Commits below which nothing is wanted, and below which the receiver has nothing, although it
+    // has the commits (shallow clones). Can be nil
+    CutTips, CutHidden: THashSet<TOid>;
+    Filter: TObjectFilter;
+    // Leave out what is not here instead of failing (partial clones)
+    SkipMissing: Boolean;
   end;
 
 type
@@ -64,14 +78,14 @@ function WritePack(
 ): TPackResult;
 
 // The same to files, whose names start with Prefix and go on with `-NAME.pack`. The pack does not
-// have to fit into the memory. Times makes it a cruft pack, whose objects have times.
-function WritePackFile(
+// have to fit into the memory. There can be more than one when Settings.MaxSize is set. Times makes it a cruft pack, whose objects have times.
+function WritePackFiles(
   const Objects: TObjectStore;
   const Items: TArray<TPackItem>;
   const Settings: TPackSettings;
   const Prefix: string;
   const Times: TDictionary<TOid, Int64> = nil
-): TPackResult;
+): TArray<TPackResult>;
 
 // Reads a pack from the start to the end, checks it, and makes its index. Bases that are missing
 // in a thin pack are taken from Objects and added to the pack. Visit is called with each object.
@@ -90,7 +104,12 @@ function SavePack(const Objects: TObjectStore; const Pack: TPackResult): string;
 // The objects that can be reached from Tips but not from Hidden. Tips can be of any kind.
 function CollectObjects(const Objects: TObjectStore; const Tips, Hidden: TArray<TOid>): TArray<
   TPackItem
->;
+>; overload;
+function CollectObjects(
+  const Objects: TObjectStore;
+  const Tips, Hidden: TArray<TOid>;
+  const Options: TCollectOptions
+): TArray<TPackItem>; overload;
 
 // The reverse index of positions in the order of the pack
 function BuildReverse(const Order: TArray<Integer>; const PackHash: TBytes): TBytes;
@@ -147,6 +166,8 @@ type
     // Starts an entry, and returns the CRC-32 of it at its end
     procedure Start;
     function Crc: Cardinal;
+    // Forgets the entry
+    procedure TakeBack;
     procedure AddHeader(Code, Size: Integer);
     procedure AddDistance(Distance: Int64);
     // Adds the checksum and returns it
@@ -228,6 +249,11 @@ end;
 function TPackSink.Crc: Cardinal;
 begin
   Result := THashCRC32.GetHashValue(FBuffer, FMark, FUsed - FMark);
+end;
+
+procedure TPackSink.TakeBack;
+begin
+  FUsed := FMark;
 end;
 
 procedure TPackSink.AddHeader(Code, Size: Integer);
@@ -347,6 +373,15 @@ begin
   Result := BuildReverse(Order, PackHash);
 end;
 
+function ResultOf(const Items: TArray<TIndexItem>; const PackHash: TBytes): TPackResult;
+begin
+  Result := Default(TPackResult);
+  Result.Index := BuildIndex(Items, PackHash);
+  Result.Reverse := ReverseOf(Items, PackHash);
+  Result.Name := BytesToHex(PackHash);
+  Result.Count := Length(Items);
+end;
+
 // The times of the objects of a cruft pack in the order of the names
 function BuildTimes(
   const Items: TArray<TIndexItem>;
@@ -395,6 +430,11 @@ type
     Depth: Integer;
     // 0 until it is written
     Offset: Int64;
+    // Which of the packs has it
+    Pack: Integer;
+    // Whether the last base of the chain is an object that still can get a base. Such a delta is
+    // no base for others: it could come to depend on itself.
+    function IsUnsettled: Boolean;
   end;
 
   TPackBuilder = class(TRefObject)
@@ -405,14 +445,23 @@ type
     FTarget: TPackSink;
     FItems: TVec<TIndexItem>;
     FDeltas: Integer;
+    FAll: TArray<TPackEntryPlan>;
+    // The first one that may not be written yet
+    FNext: Integer;
+    FPack: Integer;
+    procedure LoadHead(const Plan: TPackEntryPlan);
     procedure PlanReuse(const Plan: TPackEntryPlan);
     procedure FindDeltas(const Plans: TArray<TPackEntryPlan>);
-    procedure WriteEntry(const Plan: TPackEntryPlan);
+    // Returns False when the pack is full
+    function WriteEntry(const Plan: TPackEntryPlan): Boolean;
   public
     constructor Create(const AObjects: TObjectStore; const ASettings: TPackSettings);
     destructor Destroy; override;
-    // Writes the pack to the stream
-    function Run(const Items: TArray<TPackItem>; const Target: TStream): TPackResult;
+    procedure Prepare(const Items: TArray<TPackItem>);
+    // Writes a pack to the stream with as many objects as may be in one. Its header has the number
+    // of all that were left, so that IsFull tells the caller to correct it.
+    function Run(const Target: TStream; out IsFull: Boolean): TPackResult;
+    function IsDone: Boolean;
     property Items: TVec<TIndexItem> read FItems;
   end;
 
@@ -431,10 +480,31 @@ begin
   inherited Destroy;
 end;
 
+function TPackEntryPlan.IsUnsettled: Boolean;
+begin
+  if Source = nil then
+    Exit(False);
+  var Last := Base;
+  while (Last <> nil) and (Last.Base <> nil) do
+    Last := Last.Base;
+  Result := (Last <> nil) and (Last.Source = nil);
+end;
+
+procedure TPackBuilder.LoadHead(const Plan: TPackEntryPlan);
+begin
+  Plan.Source := nil;
+  if not FObjects.TryHead(Plan.Id, Plan.Kind, Plan.Size) then
+    raise EPit.CreateFmt('unable to read %s', [Plan.Id.ToHex]);
+end;
+
 procedure TPackBuilder.PlanReuse(const Plan: TPackEntryPlan);
 begin
   var Pack: TPack;
   var Offset := FObjects.FindPacked(Plan.Id, Pack);
+  if Offset < 0 then
+    for var Store in FObjects.Alternates do
+      if Offset < 0 then
+        Offset := Store.FindPacked(Plan.Id, Pack);
   if Offset < 0 then
     Exit;
   Plan.SourceEntry := Pack.ReadEntry(Offset);
@@ -570,7 +640,7 @@ begin
   // because removing takes less than adding
   var Wanted := TVec<TPackEntryPlan>.Create;
   for var Plan in Plans do
-    if (Plan.Size >= 50) and (Plan.Size <= MaxDeltaSize) then
+    if (Plan.Size >= 50) and (Plan.Size <= MaxDeltaSize) and not Plan.IsUnsettled then
       Wanted.Add(Plan);
   var Sorted := Wanted.ToArray;
   TArray.Sort<TPackEntryPlan>(
@@ -681,23 +751,28 @@ begin
     end;
 end;
 
-procedure TPackBuilder.WriteEntry(const Plan: TPackEntryPlan);
+function TPackBuilder.WriteEntry(const Plan: TPackEntryPlan): Boolean;
 begin
   if Plan.Offset > 0 then
-    Exit;
+    Exit(True);
   // A base comes before its deltas
-  var Chain: TVec<TPackEntryPlan> := nil;
+  var Chain := TVec<TPackEntryPlan>.Create;
   var Current := Plan;
-  if (Plan.Base <> nil) and (Plan.Base.Offset = 0) then
+  while Current.Base <> nil do
   begin
-    Chain := TVec<TPackEntryPlan>.Create;
-    while Current.Base <> nil do
+    if Current.Base.Offset > 0 then
     begin
-      if Current.Base.Offset > 0 then
-        Break;
-      Chain.Add(Current);
-      Current := Current.Base;
+      if Current.Base.Pack <> FPack then
+      begin
+        // It cannot reach into another pack
+        Current.Base := nil;
+        Current.Delta := nil;
+        LoadHead(Current);
+      end;
+      Break;
     end;
+    Chain.Add(Current);
+    Current := Current.Base;
   end;
   while True do
   begin
@@ -705,7 +780,6 @@ begin
     FTarget.Start;
     if Current.Base <> nil then
     begin
-      Inc(FDeltas);
       var Size := Current.DeltaSize;
       if Current.Source <> nil then
         Size := Current.SourceEntry.Size;
@@ -729,21 +803,40 @@ begin
       var Data := Deflate(FObjects.Read(Current.Id).Data);
       FTarget.Add(Data, 0, Length(Data));
     end;
+    if (FSettings.MaxSize > 0) and (FItems.Count > 0) and
+        (FTarget.Size + OidSize > FSettings.MaxSize) then
+    begin
+      FTarget.TakeBack;
+      Current.Offset := 0;
+      Exit(False);
+    end;
+    if Current.Base <> nil then
+      Inc(FDeltas);
+    Current.Pack := FPack;
     Current.Delta := nil;
     var Item := Default(TIndexItem);
     Item.Id := Current.Id;
     Item.Offset := Current.Offset;
     Item.Crc := FTarget.Crc;
     FItems.Add(Item);
-    if (Chain = nil) or (Chain.Count = 0) then
+    if Chain.Count = 0 then
       Break;
     Current := Chain.Pop;
   end;
+  Result := True;
 end;
 
-function TPackBuilder.Run(const Items: TArray<TPackItem>; const Target: TStream): TPackResult;
+procedure TPackBuilder.Prepare(const Items: TArray<TPackItem>);
 begin
-  FTarget := TPackSink.Create(Target);
+  if FObjects.Promisor <> nil then
+  begin
+    // What is missing comes in one go
+    var Ids: TArray<TOid>;
+    SetLength(Ids, Length(Items));
+    for var I := 0 to High(Items) do
+      Ids[I] := Items[I].Id;
+    FObjects.Prefetch(Ids);
+  end;
   var Plans := TVec<TPackEntryPlan>.Create;
   for var Item in Items do
   begin
@@ -758,13 +851,7 @@ begin
     Plans.Add(Plan);
   end;
   var All := Plans.ToArray;
-  var LoadHead: TProc<TPackEntryPlan> :=
-      procedure(Plan: TPackEntryPlan)
-      begin
-        Plan.Source := nil;
-        if not FObjects.TryHead(Plan.Id, Plan.Kind, Plan.Size) then
-          raise EPit.CreateFmt('unable to read %s', [Plan.Id.ToHex]);
-      end;
+  FAll := All;
   for var Plan in All do
   begin
     if FSettings.ReuseObjects then
@@ -828,20 +915,39 @@ begin
         Plan.Size := Plan.Source.SizeAt(Plan.SourceEntry.Offset);
     FindDeltas(All);
   end;
+end;
 
+function TPackBuilder.IsDone: Boolean;
+begin
+  while (FNext < Length(FAll)) and (FAll[FNext].Offset > 0) do
+    Inc(FNext);
+  Result := FNext = Length(FAll);
+end;
+
+function TPackBuilder.Run(const Target: TStream; out IsFull: Boolean): TPackResult;
+begin
+  FTarget := TPackSink.Create(Target);
+  FItems := TVec<TIndexItem>.Create;
+  FDeltas := 0;
+  Inc(FPack);
+  var Left := 0;
+  for var Plan in FAll do
+    if Plan.Offset = 0 then
+      Inc(Left);
   var Head := TByteBuilder.Create;
   Head.AddText('PACK');
   Head.AddBE32(2);
-  Head.AddBE32(Length(All));
+  Head.AddBE32(Left);
   FTarget.Add(Head.ToBytes, 0, 12);
-  for var Plan in All do
-    WriteEntry(Plan);
+  IsFull := False;
+  for var Plan in FAll do
+    if not WriteEntry(Plan) then
+    begin
+      IsFull := True;
+      Break;
+    end;
   var Hash := FTarget.Finish;
-  Result := Default(TPackResult);
-  Result.Index := BuildIndex(FItems.ToArray, Hash);
-  Result.Reverse := ReverseOf(FItems.ToArray, Hash);
-  Result.Name := BytesToHex(Hash);
-  Result.Count := Length(All);
+  Result := ResultOf(FItems.ToArray, Hash);
   Result.Deltas := FDeltas;
 end;
 
@@ -852,49 +958,97 @@ function WritePack(
 ): TPackResult;
 begin
   var Target := TMemoryStream.Create;
-  Result := TPackBuilder.Create(Objects, Settings).Run(Items, Target);
+  var Whole := Settings;
+  Whole.MaxSize := 0;
+  var Builder := TPackBuilder.Create(Objects, Whole);
+  Builder.Prepare(Items);
+  var IsFull: Boolean;
+  Result := Builder.Run(Target, IsFull);
   Result.Pack := Target.ToBytes;
 end;
 
-function WritePackFile(
+// Sets the number of objects of a pack that was ended early. Returns its checksum
+function CorrectCount(const Target: TStream; Count: Integer): TBytes;
+const
+  PartSize = 1024 * 1024;
+begin
+  var Bytes := TByteBuilder.Create;
+  Bytes.AddBE32(Count);
+  Target.Position := 8;
+  Target.WriteBuffer(Bytes.ToBytes, 0, 4);
+  Target.Position := 0;
+  var Hash := THasher.Create;
+  var Left := Target.Size - OidSize;
+  var Part: TBytes;
+  SetLength(Part, PartSize);
+  while Left > 0 do
+  begin
+    var Count_ := PartSize;
+    if Left < PartSize then
+      Count_ := Integer(Left);
+    Target.ReadBuffer(Part, 0, Count_);
+    Hash.Update(Part, Count_);
+    Dec(Left, Count_);
+  end;
+  Result := Hash.Bytes;
+  Target.WriteBuffer(Result, 0, OidSize);
+end;
+
+function WritePackFiles(
   const Objects: TObjectStore;
   const Items: TArray<TPackItem>;
   const Settings: TPackSettings;
   const Prefix: string;
   const Times: TDictionary<TOid, Int64>
-): TPackResult;
+): TArray<TPackResult>;
 begin
+  Result := [];
   MakeDirectories(ParentOf(Prefix));
+  var Builder := TPackBuilder.Create(Objects, Settings);
+  Builder.Prepare(Items);
   // git removes files with such a name when they are old
   var Temp := ParentOf(Prefix) + '/tmp_pack_' + Int64(GetProcessId).ToString;
-  try
-    var Builder := TPackBuilder.Create(Objects, Settings);
-    var Target := TFileStream.Create(Temp, fmCreate);
+  repeat
     try
-      Result := Builder.Run(Items, Target);
-    finally
-      Target.Close;
-    end;
-    Result.Path := Prefix + '-' + Result.Name;
-    var Hash := Copy(Result.Index, Length(Result.Index) - 2 * OidSize, OidSize);
-    if not IsFile(Result.Path + '.idx') then
-    begin
-      TFileSystem.Host.Rename(Temp, Result.Path + '.pack');
-      SetReadOnly(Result.Path + '.pack');
-      WriteFile(Result.Path + '.rev', Result.Reverse);
-      SetReadOnly(Result.Path + '.rev');
-      if Times <> nil then
-      begin
-        WriteFile(Result.Path + '.mtimes', BuildTimes(Builder.Items.ToArray, Hash, Times));
-        SetReadOnly(Result.Path + '.mtimes');
+      var Written: TPackResult;
+      var Hash: TBytes;
+      var Target := TFileStream.Create(Temp, fmCreate);
+      try
+        var IsFull: Boolean;
+        Written := Builder.Run(Target, IsFull);
+        if IsFull then
+          Written := ResultOf(
+            Builder.Items.ToArray,
+            CorrectCount(Target, Builder.Items.Count)
+          );
+        Hash := Copy(Written.Index, Length(Written.Index) - 2 * OidSize, OidSize);
+      finally
+        Target.Close;
       end;
-      // The index last: git looks for it first
-      WriteFile(Result.Path + '.idx', Result.Index);
-      SetReadOnly(Result.Path + '.idx');
+      Written.Path := Prefix + '-' + Written.Name;
+      Result := Result + [Written];
+      if not IsFile(Written.Path + '.idx') then
+      begin
+        // The mark first, so that the pack is never without it
+        if Settings.IsPromised then
+          WriteText(Written.Path + '.promisor', '');
+        TFileSystem.Host.Rename(Temp, Written.Path + '.pack');
+        SetReadOnly(Written.Path + '.pack');
+        WriteFile(Written.Path + '.rev', Written.Reverse);
+        SetReadOnly(Written.Path + '.rev');
+        if Times <> nil then
+        begin
+          WriteFile(Written.Path + '.mtimes', BuildTimes(Builder.Items.ToArray, Hash, Times));
+          SetReadOnly(Written.Path + '.mtimes');
+        end;
+        // The index last: git looks for it first
+        WriteFile(Written.Path + '.idx', Written.Index);
+        SetReadOnly(Written.Path + '.idx');
+      end;
+    finally
+      RemoveFile(Temp);
     end;
-  finally
-    RemoveFile(Temp);
-  end;
+  until Builder.IsDone;
 end;
 
 { Indexing }
@@ -1387,15 +1541,6 @@ begin
   Result := FPack.Checksum;
 end;
 
-function ResultOf(const Items: TArray<TIndexItem>; const PackHash: TBytes): TPackResult;
-begin
-  Result := Default(TPackResult);
-  Result.Index := BuildIndex(Items, PackHash);
-  Result.Reverse := ReverseOf(Items, PackHash);
-  Result.Name := BytesToHex(PackHash);
-  Result.Count := Length(Items);
-end;
-
 function IndexPackFile(const FileName: string; const Visit: TObjectVisitor): TPackResult;
 begin
   var Source := TIndexSource.Create(nil);
@@ -1478,168 +1623,280 @@ end;
 
 { Collecting }
 
+function CollectObjects(const Objects: TObjectStore; const Tips, Hidden: TArray<TOid>): TArray<
+  TPackItem
+>;
+begin
+  Result := CollectObjects(Objects, Tips, Hidden, Default(TCollectOptions));
+end;
+
 type
+  // Goes through commits, trees and tags and remembers what it has seen
   TCollector = class(TRefObject)
   private
     FObjects: TObjectStore;
+    FOptions: TCollectOptions;
     FSeen: THashSet<TOid>;
+    // With a limit for the depth of trees: how deep each one was seen at the least
+    FDepths: TDictionary<TOid, Integer>;
+    // Which entries of a tree are new. Not used with a limit for the depth, where an entry that
+    // was seen can count again
     FScan: TTreeScan;
-    FTrees, FBlobs, FPending: TVec<TPackItem>;
+    // Trees and files that were asked for, which come last: they may have a name by then
+    FNamed: TArray<TOid>;
+    FTags, FTrees, FBlobs: TVec<TPackItem>;
+    FCommits, FHiddenCommits: TArray<TOid>;
+    procedure AddTree(const Top: TOid; IsHidden, IsWanted: Boolean);
+    procedure AddBlob(const Id: TOid; const Name: string; Depth: Integer);
+    procedure AddTip(const Id: TOid; IsHidden: Boolean);
+    function Enter(const Id: TOid; Depth: Integer): Boolean;
   public
-    constructor Create(const AObjects: TObjectStore);
+    constructor Create(const AObjects: TObjectStore; const AOptions: TCollectOptions);
     destructor Destroy; override;
-    procedure Add(const List: TVec<TPackItem>; const Id: TOid; const Name: string);
-    procedure AddTree(const Top: TOid; IsHidden: Boolean);
+    function Run(const Tips, Hidden: TArray<TOid>): TArray<TPackItem>;
   end;
 
-constructor TCollector.Create(const AObjects: TObjectStore);
+constructor TCollector.Create(const AObjects: TObjectStore; const AOptions: TCollectOptions);
 begin
   inherited Create;
   FObjects := AObjects;
+  FOptions := AOptions;
   FSeen := THashSet<TOid>.Create;
-  FScan := TTreeScan.Create;
+  FDepths := TDictionary<TOid, Integer>.Create;
+  if not AOptions.Filter.HasTreeDepth then
+    FScan := TTreeScan.Create;
+  FTags := TVec<TPackItem>.Create;
   FTrees := TVec<TPackItem>.Create;
   FBlobs := TVec<TPackItem>.Create;
-  FPending := TVec<TPackItem>.Create;
 end;
 
 destructor TCollector.Destroy;
 begin
   FSeen.Free;
+  FDepths.Free;
   inherited Destroy;
 end;
 
-procedure TCollector.Add(const List: TVec<TPackItem>; const Id: TOid; const Name: string);
+function ItemOf(const Id: TOid; const Name: string): TPackItem;
 begin
-  var Item := Default(TPackItem);
-  Item.Id := Id;
-  Item.Name := Name;
-  List.Add(Item);
+  Result := Default(TPackItem);
+  Result.Id := Id;
+  Result.Name := Name;
 end;
 
-// The trees are not parsed as a whole: most of their entries are known from the ones before
-procedure TCollector.AddTree(const Top: TOid; IsHidden: Boolean);
+// Whether a tree has to be looked at: a new one, or one that is now less deep
+function TCollector.Enter(const Id: TOid; Depth: Integer): Boolean;
 begin
-  if not FSeen.Add(Top) then
+  Result := FSeen.Add(Id);
+  if not FOptions.Filter.HasTreeDepth then
     Exit;
-  Add(FPending, Top, '');
-  while FPending.Count > 0 do
+  var Old: Integer;
+  if not Result and FDepths.TryGetValue(Id, Old) and (Old > Depth) then
+    Result := True;
+  if Result then
+    FDepths.AddOrSetValue(Id, Depth);
+end;
+
+procedure TCollector.AddBlob(const Id: TOid; const Name: string; Depth: Integer);
+begin
+  if FOptions.SkipMissing and not FObjects.Exists(Id) then
+    Exit;
+  if not FOptions.Filter.IsEmpty then
   begin
-    var Current := FPending.Pop;
-    if not IsHidden then
+    var Size := 0;
+    var Kind: TObjectKind;
+    if FOptions.Filter.NeedsSize then
+      FObjects.TryHead(Id, Kind, Size);
+    if not FOptions.Filter.AllowsBlob(Size, Depth) then
+    begin
+      // It may come again at a place that is not as deep
+      if FOptions.Filter.HasTreeDepth then
+        FSeen.Remove(Id);
+      Exit;
+    end;
+  end;
+  FBlobs.Add(ItemOf(Id, Name));
+end;
+
+procedure TCollector.AddTree(const Top: TOid; IsHidden, IsWanted: Boolean);
+begin
+  if not IsHidden and not IsWanted and not FOptions.Filter.AllowsTree(0) or
+      not Enter(Top, 0) then
+    Exit;
+  var Pending := TVec<TPackItem>.Create;
+  var Depths := TVec<Integer>.Create;
+  Pending.Add(ItemOf(Top, ''));
+  Depths.Add(0);
+  while Pending.Count > 0 do
+  begin
+    var Current := Pending.Pop;
+    var Depth := Depths.Pop;
+    if (FOptions.SkipMissing or IsHidden) and not FObjects.Exists(Current.Id) and
+        (Current.Id <> EmptyTree) then
+      Continue;
+    if not IsHidden and
+        (FOptions.Filter.AllowsTree(Depth) or IsWanted and (Current.Id = Top)) then
       FTrees.Add(Current);
     var Data := FObjects.ReadKind(Current.Id, TObjectKind.Tree);
     var Cursor := TTreeCursor.Create(Data);
-    for var Start in FScan.NewEntries(Current.Name, Data) do
+    var Starts: TArray<Integer> := [];
+    if FScan <> nil then
+      Starts := FScan.NewEntries(Current.Name, Data)
+    else
+      Starts := EntryStarts(Data);
+    for var Start in Starts do
     begin
       Cursor.MoveTo(Start);
       if Cursor.IsSubmodule then
         Continue;
       var Id := Cursor.Id;
-      if not FSeen.Add(Id) then
-        Continue;
       if Cursor.IsTree then
-        Add(FPending, Id, JoinPath(Current.Name, Cursor.Name))
-      else if not IsHidden then
-        Add(FBlobs, Id, JoinPath(Current.Name, Cursor.Name));
+      begin
+        if not IsHidden and FOptions.Filter.HasTreeDepth and
+            (Depth + 1 >= FOptions.Filter.TreeDepth) then
+          Continue;
+        if not Enter(Id, Depth + 1) then
+          Continue;
+        Pending.Add(ItemOf(Id, JoinPath(Current.Name, Cursor.Name)));
+        Depths.Add(Depth + 1);
+      end
+      else if FSeen.Add(Id) and not IsHidden then
+        AddBlob(Id, JoinPath(Current.Name, Cursor.Name), Depth + 1);
     end;
   end;
 end;
 
-function CollectObjects(const Objects: TObjectStore; const Tips, Hidden: TArray<TOid>): TArray<
-  TPackItem
->;
+// Follows a tag to its object
+procedure TCollector.AddTip(const Id: TOid; IsHidden: Boolean);
 begin
-  var Collector := TCollector.Create(Objects);
-  var Found := TVec<TPackItem>.Create;
-  // Sorts the tips by kind. Trees and files are left for the end, as they have no names here.
-  var Others: TArray<TOid> := [];
-  var Commits: TArray<TOid> := [];
-  var HiddenCommits: TArray<TOid> := [];
-  var Visit: TProc<TOid, Boolean> :=
-      procedure(Id: TOid; IsHidden: Boolean)
-      begin
-        var Current := Id;
-        while True do
-        begin
-          var Kind: TObjectKind;
-          var Size: Integer;
-          if not Objects.TryHead(Current, Kind, Size) then
-            // The other side may name objects that are not here
-            if IsHidden then
-              Exit
-            else
-              raise EPit.CreateFmt('bad object %s', [Current.ToHex]);
-          case Kind of
-            TObjectKind.Commit:
-            begin
-              if IsHidden then
-                HiddenCommits := HiddenCommits + [Current]
-              else
-                Commits := Commits + [Current];
-              Exit;
-            end;
-            TObjectKind.Tag:
-            begin
-              if Collector.FSeen.Add(Current) and not IsHidden then
-                Collector.Add(Found, Current, '');
-              Current := Objects.ReadTag(Current).Target;
-            end;
-            TObjectKind.Tree:
-            begin
-              if IsHidden then
-                Collector.AddTree(Current, IsHidden)
-              else
-                Others := Others + [Current];
-              Exit;
-            end;
-          else
-            if IsHidden then
-              Collector.FSeen.Add(Current)
-            else
-              Others := Others + [Current];
-            Exit;
-          end;
-        end;
-      end;
-  for var Id in Hidden do
-    Visit(Id, True);
-  for var Id in Tips do
-    Visit(Id, False);
-
-  var Wanted := WalkCommits(Objects, Commits, HiddenCommits, Default(TWalkOptions));
-  // The files of the commits just below the wanted ones are there already
-  if Length(HiddenCommits) > 0 then
+  var Current := Id;
+  while True do
   begin
-    var New := TCommitNotes.Create;
-    for var Commit in Wanted do
-      New[Commit] := 1;
-    for var Id in HiddenCommits do
-      Collector.AddTree(Objects.ReadCommit(Id).Tree, True);
-    for var Commit in Wanted do
-      for var Parent in Objects.ReadParents(Commit) do
-        if New[Parent] = 0 then
-        begin
-          New[Parent] := 1;
-          Collector.AddTree(Parent.Tree, True);
-        end;
+    var Kind: TObjectKind;
+    var Size: Integer;
+    if (IsHidden or FOptions.SkipMissing) and not FObjects.Exists(Current) or
+        not FObjects.TryHead(Current, Kind, Size) then
+      // The other side may name objects that are not here
+      if IsHidden or FOptions.SkipMissing then
+        Exit
+      else
+        raise EPit.CreateFmt('bad object %s', [Current.ToHex]);
+    case Kind of
+      TObjectKind.Commit:
+      begin
+        if IsHidden then
+          FHiddenCommits := FHiddenCommits + [Current]
+        else
+          FCommits := FCommits + [Current];
+        Exit;
+      end;
+      TObjectKind.Tag:
+      begin
+        if FSeen.Add(Current) and not IsHidden then
+          FTags.Add(ItemOf(Current, ''));
+        Current := FObjects.ReadTag(Current).Target;
+      end;
+      TObjectKind.Tree:
+      begin
+        if not IsHidden and FOptions.Filter.IsEmpty then
+          FNamed := FNamed + [Current]
+        else
+          AddTree(Current, IsHidden, True);
+        Exit;
+      end;
+    else
+      if not IsHidden and FOptions.Filter.IsEmpty then
+      begin
+        FNamed := FNamed + [Current];
+        Exit;
+      end;
+      // What was asked for by its name is not left out
+      if FSeen.Add(Current) and not IsHidden then
+        FBlobs.Add(ItemOf(Current, ''));
+      Exit;
+    end;
+  end;
+end;
+
+function FollowUpTo(
+  const Cut: THashSet<TOid>;
+  const Objects: TObjectStore;
+  SkipMissing: Boolean
+): TFunc<TCommit, TArray<TOid>>;
+begin
+  if (Cut = nil) and not SkipMissing then
+    Exit(nil);
+  Result :=
+      function(Commit: TCommit): TArray<TOid>
+      begin
+        if (Cut <> nil) and Cut.Contains(Commit.Id) then
+          Exit([]);
+        Result := Commit.Parents;
+        if not SkipMissing then
+          Exit;
+        Result := [];
+        for var Parent in Commit.Parents do
+          if Objects.Exists(Parent) then
+            Result := Result + [Parent];
+      end;
+end;
+
+function TCollector.Run(const Tips, Hidden: TArray<TOid>): TArray<TPackItem>;
+begin
+  for var Id in Hidden do
+    AddTip(Id, True);
+  for var Id in Tips do
+    AddTip(Id, False);
+  var Walk := Default(TWalkOptions);
+  Walk.Follow := FollowUpTo(FOptions.CutTips, FObjects, FOptions.SkipMissing);
+  Walk.FollowHidden := FollowUpTo(FOptions.CutHidden, FObjects, FOptions.SkipMissing);
+  var Wanted := WalkCommits(FObjects, FCommits, FHiddenCommits, Walk);
+  // The files of the commits just below the wanted ones are there already
+  if Length(FHiddenCommits) > 0 then
+  begin
+    // Once each, also when many commits have the same parent
+    var New := THashSet<TOid>.Create;
+    try
+      for var Commit in Wanted do
+        New.Add(Commit.Id);
+      for var Id in FHiddenCommits do
+        AddTree(FObjects.ReadCommit(Id).Tree, True, False);
+      for var Commit in Wanted do
+        if (FOptions.CutTips = nil) or not FOptions.CutTips.Contains(Commit.Id) then
+          for var Parent in Commit.Parents do
+            if not New.Contains(Parent) and
+                (not FOptions.SkipMissing or FObjects.Exists(Parent)) then
+              AddTree(FObjects.ReadCommit(Parent).Tree, True, False);
+    finally
+      New.Free;
+    end;
   end;
   var Heads := TVec<TPackItem>.Create;
   for var Commit in Wanted do
   begin
-    Collector.Add(Heads, Commit.Id, '');
-    Collector.AddTree(Commit.Tree, False);
+    if FOptions.Filter.Kind in [TObjectKind.Unknown, TObjectKind.Commit] then
+      Heads.Add(ItemOf(Commit.Id, ''));
+    AddTree(Commit.Tree, False, False);
   end;
-  for var Id in Others do
+  for var Id in FNamed do
   begin
     var Kind: TObjectKind;
     var Size: Integer;
-    if Objects.TryHead(Id, Kind, Size) and (Kind = TObjectKind.Tree) then
-      Collector.AddTree(Id, False)
-    else if Collector.FSeen.Add(Id) then
-      Collector.Add(Collector.FBlobs, Id, '');
+    if FObjects.TryHead(Id, Kind, Size) and (Kind = TObjectKind.Tree) then
+      AddTree(Id, False, True)
+    else if FSeen.Add(Id) then
+      FBlobs.Add(ItemOf(Id, ''));
   end;
-  Result := Heads.ToArray + Found.ToArray + Collector.FTrees.ToArray + Collector.FBlobs.ToArray;
+  Result := Heads.ToArray + FTags.ToArray + FTrees.ToArray + FBlobs.ToArray;
+end;
+
+function CollectObjects(
+  const Objects: TObjectStore;
+  const Tips, Hidden: TArray<TOid>;
+  const Options: TCollectOptions
+): TArray<TPackItem>;
+begin
+  Result := TCollector.Create(Objects, Options).Run(Tips, Hidden);
 end;
 
 end.

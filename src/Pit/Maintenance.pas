@@ -34,6 +34,7 @@ uses
   Pit.Output,
   Pit.Pack,
   Pit.PackWriter,
+  Pit.Promisors,
   Pit.Refs,
   Pit.Revisions,
   Puy.Console,
@@ -291,6 +292,7 @@ begin
       var Item := Source.ReadAt(Source.OffsetAt(I));
       Repo.Objects.Write(Item.Kind, Item.Data);
     end;
+    Source.Close;
   finally
     RemoveFile(Folder + '.idx');
     RemoveFile(Folder + '.pack');
@@ -310,7 +312,7 @@ begin
         Path := Path.Substring(0, Length(Path) - Length(Extension));
     try
       var Rebuilt := IndexPackFile(Path + '.pack');
-      if not SameBytes(Rebuilt.Index, ReadFile(Path + '.idx')) then
+      if not TPack.Create(Path, nil).HasIndex(Rebuilt.Index) then
         raise EPit.CreateError('index does not match the pack');
       if not Args.Has('verbose') then
         Continue;
@@ -389,6 +391,7 @@ type
     procedure CheckTag(const Id: TOid; const Data: TBytes);
     procedure CheckIdent(const Id: TOid; const Kind, Line, Prefix: string);
     procedure CheckObject(const Id: TOid; const Item: TRawObject; IsHashed: Boolean);
+    procedure CheckStore(const Store: TObjectStore);
   public
     Strict: Boolean;
     constructor Create(const ARepo: TRepo);
@@ -516,10 +519,15 @@ begin
   end
   else
     Report('error', Name, 'missingTree: invalid format - expected ''tree'' line');
+  // The parents of the boundary of a shallow history are not here
+  var IsBoundary := FRepo.Objects.IsShallow(Id);
   while (At < Length(Lines)) and Lines[At].StartsWith('parent ') do
   begin
     if TOid.TryParse(Lines[At].Substring(7), Target) then
-      Links := Links + [Target]
+    begin
+      if not IsBoundary then
+        Links := Links + [Target];
+    end
     else
       Report('error', Name, 'badParentSha1: invalid ''parent'' line format - bad sha1');
     Inc(At);
@@ -590,11 +598,11 @@ begin
   end;
 end;
 
-function TChecker.Run(ShowDangling, ShowUnreachable, WithLogs: Boolean): Integer;
+procedure TChecker.CheckStore(const Store: TObjectStore);
 begin
-  for var Id in FRepo.Objects.LooseIds do
+  for var Id in Store.LooseIds do
     try
-      CheckObject(Id, FRepo.Objects.ReadLoose(Id), False);
+      CheckObject(Id, Store.ReadLoose(Id), False);
     except
       on E: EPit do
       begin
@@ -602,7 +610,7 @@ begin
         FErrors := FErrors or 1;
       end;
     end;
-  for var Pack in FRepo.Objects.Packs do
+  for var Pack in Store.Packs do
     try
       // One pass over the pack, in which every object is made once
       var Rebuilt := IndexPackFile(
@@ -612,7 +620,7 @@ begin
           CheckObject(Id, Item, True);
         end
       );
-      if not SameBytes(Rebuilt.Index, Pack.IndexBytes) then
+      if not Pack.HasIndex(Rebuilt.Index) then
         raise EPit.Create('the index does not match');
     except
       on E: EPit do
@@ -621,6 +629,16 @@ begin
         FErrors := FErrors or 1;
       end;
     end;
+end;
+
+function TChecker.Run(ShowDangling, ShowUnreachable, WithLogs: Boolean): Integer;
+begin
+  CheckStore(FRepo.Objects);
+  for var Store in FRepo.Objects.Alternates do
+    CheckStore(Store);
+  var Promised: THashSet<TOid> := nil;
+  if IsPartial(FRepo) then
+    Promised := PromisedObjects(FRepo, True);
 
   if FRepo.HeadCommit.IsZero then
     if FRepo.Refs.HeadBranch <> '' then
@@ -632,12 +650,18 @@ begin
   var Missing := THashSet<TOid>.Create;
   var Referred := THashSet<TOid>.Create;
   try
+    // Whether a promisor has the object that is not here
+    var IsPromised: TFunc<TOid, Boolean> :=
+        function(Id: TOid): Boolean
+        begin
+          Result := (Promised <> nil) and Promised.Contains(Id);
+        end;
     var AddRoot: TProc<TOid, string> :=
         procedure(Id: TOid; Name: string)
         begin
           if FKinds.ContainsKey(Id) then
             Pending.Add(Id)
-          else
+          else if not IsPromised(Id) then
           begin
             Note('error: ' + Name + ': invalid sha1 pointer ' + Id.ToHex);
             FErrors := FErrors or 2;
@@ -665,7 +689,7 @@ begin
         if (Entry.Mode <> ModeSubmodule) and not Entry.IntentToAdd then
           if FKinds.ContainsKey(Entry.Id) then
             Pending.Add(Entry.Id)
-          else
+          else if not IsPromised(Entry.Id) then
             Missing.Add(Entry.Id);
     while Pending.Count > 0 do
     begin
@@ -678,7 +702,7 @@ begin
       for var Link in Links do
         if FKinds.ContainsKey(Link) then
           Pending.Add(Link)
-        else if (Link <> EmptyTree) and Missing.Add(Link) then
+        else if (Link <> EmptyTree) and not IsPromised(Link) and Missing.Add(Link) then
         begin
           EmitLine('broken link from ' + KindNames[FKinds[Id]].PadLeft(7) + ' ' + Id.ToHex);
           EmitLine('              to unknown ' + Link.ToHex);
@@ -705,6 +729,8 @@ begin
     Reached.Free;
     Missing.Free;
     Referred.Free;
+    if Promised <> nil then
+      Promised.Free;
   end;
   Result := FErrors;
 end;

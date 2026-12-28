@@ -242,6 +242,47 @@ begin
 end;
 
 [Test]
+procedure GoesBackToASparseCheckout;
+begin
+  var Pair := TPair.Create;
+  Pair.Script(Files);
+  Pair.Script(
+    '''
+    write x/.gitignore *.log\n
+    write x/gone gone\n
+    git add .
+    git commit -q -m ignore
+    git switch -q -c side
+    git rm -q x/gone
+    write x/f one\n2\n3\n4\n5\n
+    write z/f one\n2\n3\n4\n5\n
+    write z/new new\n
+    git add .
+    git commit -q -m side
+    git switch -q main
+    write x/f eins\n2\n3\n4\n5\n
+    git commit -q -a -m main
+    '''
+  );
+  Run(
+    Pair,
+    '''
+    git sparse-checkout set a
+    git? merge side
+    git merge --abort
+    git status --short
+    git sparse-checkout reapply
+    write x/a.log log
+    write x/y/b.log log
+    write x/c.txt text
+    git status --short
+    git status --short --ignored
+    git check-ignore x/a.log x/y/b.log
+    '''
+  );
+end;
+
+[Test]
 procedure ClonesSparsely;
 begin
   var Pair := TPair.Create;

@@ -40,6 +40,8 @@ type
     // The commit of HEAD, or zero before the first commit
     function HeadCommit: TOid;
     function HeadTree: TOid;
+    // Where relative URLs of the configuration start
+    function StartDirectory: string;
     property GitDir: string read FGitDir;
     property WorkTree: string read FWorkTree;
     property Prefix: string read FPrefix;
@@ -49,6 +51,12 @@ type
     property Refs: TRefStore read FRefs;
   end;
 
+var
+  // Set by the unit for partial clones, which depends on this one
+  OnOpen: procedure(const Repo: TRepo);
+
+// The settings of `-c name=value`
+procedure ApplyOverrides(const Config: TConfig; const Overrides: TArray<string>);
 // Looks for the repository from the directory upwards
 function FindRepo(const Directory: string; const Overrides: TArray<string>): TRepo;
 // Makes the files of a new repository, whose objects have the names of UseObjectFormat. Existing ones are kept. Returns whether it is new.
@@ -98,6 +106,18 @@ begin
       Exit(True);
 end;
 
+procedure ApplyOverrides(const Config: TConfig; const Overrides: TArray<string>);
+begin
+  for var Item in Overrides do
+  begin
+    var Equal := Pos('=', Item);
+    if Equal = 0 then
+      Config.Override(Item, 'true')
+    else
+      Config.Override(Copy(Item, 1, Equal - 1), Copy(Item, Equal + 1, Length(Item)));
+  end;
+end;
+
 { TRepo }
 
 constructor TRepo.Create(
@@ -113,14 +133,7 @@ begin
   FConfig.LoadAll(AGitDir + '/config');
   if FConfig.GetBool('extensions.worktreeconfig', False) then
     FConfig.LoadFile(AGitDir + '/config.worktree');
-  for var Item in Overrides do
-  begin
-    var Equal := Pos('=', Item);
-    if Equal = 0 then
-      FConfig.Override(Item, 'true')
-    else
-      FConfig.Override(Copy(Item, 1, Equal - 1), Copy(Item, Equal + 1, Length(Item)));
-  end;
+  ApplyOverrides(FConfig, Overrides);
   FBare := FConfig.GetBool('core.bare', AWorkTree = '');
   var Version := FConfig.GetInt('core.repositoryformatversion', 0);
   if Version > 1 then
@@ -140,6 +153,9 @@ begin
         Result := Settings.GetBool('core.commitgraph', True) and
             not IsFile(AGitDir + '/shallow') and not HasReplacements(AGitDir);
       end;
+  FObjects.ShallowPath := AGitDir + '/shallow';
+  if Assigned(OnOpen) then
+    OnOpen(Self);
   // The repository has the references: a strong reference back would keep both alive
   var Config := FConfig;
   FRefs := TRefStore.Create(
@@ -199,6 +215,13 @@ end;
 function TRepo.CommitterIdent: string;
 begin
   Result := IdentOf(FConfig, 'COMMITTER', True);
+end;
+
+function TRepo.StartDirectory: string;
+begin
+  Result := FWorkTree;
+  if Result = '' then
+    Result := FGitDir;
 end;
 
 procedure TRepo.NeedWorkTree;
@@ -298,7 +321,7 @@ begin
     Text := Text + #9'bare = true'#10
   else
     Text := Text + #9'bare = false'#10#9'logallrefupdates = true'#10;
-  if IsWindows and not Bare then
+  if IsWindows then
     Text := Text + #9'symlinks = false'#10;
   if IsWindows or IsMacOS then
     Text := Text + #9'ignorecase = true'#10;

@@ -49,6 +49,8 @@ type
     // Read when it is needed: a multi-pack-index may do instead
     FIndex: TBytes;
     FCount: Integer;
+    // An index of version 1 has no checksums of the entries
+    FHasCrcs: Boolean;
     FNames: TOidTable;
     // All of a pack that has no file
     FBytes: TBytes;
@@ -95,6 +97,8 @@ type
     function EndOf(const Offset: Int64): Int64;
     // Positions in the index by the place in the pack
     function Order: TArray<Integer>;
+    // Whether the index is the same as one that was made from the pack
+    function HasIndex(const Rebuilt: TBytes): Boolean;
     function CrcAt(Position: Integer): Int64;
     // The position in the index, or -1
     function Find(const Id: TOid): Integer;
@@ -330,11 +334,43 @@ begin
   Result := FSize;
 end;
 
+// The same in the form of version 2, without checksums
+function FromVersion1(const Data: TBytes; const Path: string): TBytes;
+begin
+  var Count := Integer(BE32(Data, 255 * 4));
+  if Length(Data) <> 1024 + Count * (OidSize + 4) + 2 * OidSize then
+    raise EPit.CreateFmt('index file %s.idx is corrupt', [Path]);
+  var Target := TByteBuilder.Create;
+  Target.AddBE32($FF744F63);
+  Target.AddBE32(2);
+  Target.Add(Data, 0, 1024);
+  for var I := 0 to Count - 1 do
+    Target.Add(Data, 1024 + I * (OidSize + 4) + 4, OidSize);
+  var Zeros: TBytes;
+  SetLength(Zeros, 4 * Count);
+  Target.Add(Zeros);
+  for var I := 0 to Count - 1 do
+  begin
+    // The offsets have all 32 bits, while version 2 uses the highest one for larger numbers
+    if Data[1024 + I * (OidSize + 4)] >= $80 then
+      raise EPit.CreateFmt('index file %s.idx of version 1 is for a pack above 2 GiB', [Path]);
+    Target.Add(Data, 1024 + I * (OidSize + 4), 4);
+  end;
+  Target.Add(Data, Length(Data) - 2 * OidSize, 2 * OidSize);
+  Result := Target.ToBytes;
+end;
+
 procedure TPack.LoadIndex;
 begin
   if (FIndex <> nil) or (FPath = '') then
     Exit;
   FIndex := ReadFile(FPath + '.idx');
+  FHasCrcs := True;
+  if (Length(FIndex) >= 1024 + 2 * OidSize) and (BE32(FIndex, 0) <> $FF744F63) then
+  begin
+    FIndex := FromVersion1(FIndex, FPath);
+    FHasCrcs := False;
+  end;
   if (Length(FIndex) < 1032 + 2 * OidSize) or (BE32(FIndex, 0) <> $FF744F63) or
       (BE32(FIndex, 4) <> 2) then
     raise EPit.CreateFmt('index file %s.idx is not version 2', [FPath]);
@@ -417,6 +453,18 @@ function TPack.IdAt(Position: Integer): TOid;
 begin
   LoadIndex;
   Result := FNames.At(Position);
+end;
+
+function TPack.HasIndex(const Rebuilt: TBytes): Boolean;
+begin
+  LoadIndex;
+  if FHasCrcs then
+    Exit(SameBytes(Rebuilt, FIndex));
+  // All but the checksums of the entries and of the index
+  var Names := 1032 + FCount * OidSize;
+  var Offsets := Names + 4 * FCount;
+  Result := (Length(Rebuilt) = Length(FIndex)) and BytesEqual(Rebuilt, 0, FIndex, 0, Names) and
+      BytesEqual(Rebuilt, Offsets, FIndex, Offsets, 4 * FCount + OidSize);
 end;
 
 function TPack.CrcAt(Position: Integer): Int64;

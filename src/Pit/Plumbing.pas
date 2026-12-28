@@ -196,7 +196,10 @@ begin
   end;
   if Args.Has('e') then
   begin
-    if not Repo.Objects.Exists(Id) then
+    // In a partial clone this gets it
+    var Kind: TObjectKind;
+    var Size: Integer;
+    if not Repo.Objects.TryHead(Id, Kind, Size) then
       Exit(1);
     Exit;
   end;
@@ -587,7 +590,8 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'verify q|quiet short=? abbrev-ref symbolic-full-name git-dir show-toplevel ' +
-        'is-bare-repository is-inside-work-tree show-prefix absolute-git-dir all'
+        'is-bare-repository is-inside-work-tree show-prefix absolute-git-dir all ' +
+        'is-shallow-repository'
   );
   var Repo := Context.Repo;
   Result := 0;
@@ -607,6 +611,8 @@ begin
     EmitLine(Repo.Prefix);
   if Args.Has('is-bare-repository') then
     EmitLine(LowerCase(Repo.Bare.ToString));
+  if Args.Has('is-shallow-repository') then
+    EmitLine(LowerCase((Length(Repo.Objects.ShallowIds) > 0).ToString));
   if Args.Has('is-inside-work-tree') then
     EmitLine(LowerCase((not Repo.Bare).ToString));
   if Args.Has('all') then

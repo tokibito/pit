@@ -16,7 +16,9 @@ uses
   Pit.Base,
   Pit.Basic,
   Pit.Branches,
+  Pit.Bundles,
   Pit.Command,
+  Pit.Credentials,
   Pit.Files,
   Pit.GraphWriter,
   Pit.Maintenance,
@@ -25,8 +27,11 @@ uses
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.Promisors,
+  Pit.RemoteCommands,
   Pit.Remotes,
   Pit.Repacking,
+  Pit.Serving,
   Pit.SparseCheckout,
   System.SysUtils;
 
@@ -36,6 +41,11 @@ begin
   RegisterBranches;
   RegisterMerging;
   RegisterRemotes;
+  RegisterRemoteCommands;
+  RegisterPromisors;
+  RegisterCredentials;
+  RegisterServing;
+  RegisterBundles;
   RegisterMaintenance;
   RegisterPlumbing;
   RegisterGraph;
