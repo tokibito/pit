@@ -348,6 +348,11 @@ begin
             Exit;
           if IsShown then
             Add(Id, Path);
+          // Nothing below a directory that is left out as a whole
+          if HasSpec and IsShown and (Path <> '') then
+            for var Item in FSpec.Items do
+              if Item.Excluded and (Item.Attributes = '') and Item.Matches(Path) then
+                Exit;
           var Prefix := Path;
           if Path <> '' then
             Prefix := Path + '/';

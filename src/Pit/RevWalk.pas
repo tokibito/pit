@@ -613,7 +613,12 @@ begin
     begin
       var Parents := Commit.Parents;
       if FKnown.Contains(Commit.Id) then
-        Hide(Commit.Id)
+      begin
+        Hide(Commit.Id);
+        // The parents are read now, so that theirs are known too
+        for var Parent in Parents do
+          Hide(Parent);
+      end
       else
       begin
         // It looks like the others until its child is reached
