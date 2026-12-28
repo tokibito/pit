@@ -37,6 +37,8 @@ type
     // The commit of HEAD, or zero before the first commit
     function HeadCommit: TOid;
     function HeadTree: TOid;
+    // Where relative URLs of the configuration start
+    function StartDirectory: string;
     property GitDir: string read FGitDir;
     property WorkTree: string read FWorkTree;
     property Prefix: string read FPrefix;
@@ -164,6 +166,13 @@ end;
 function TRepo.CommitterIdent: string;
 begin
   Result := IdentOf(FConfig, 'COMMITTER', True);
+end;
+
+function TRepo.StartDirectory: string;
+begin
+  Result := FWorkTree;
+  if Result = '' then
+    Result := FGitDir;
 end;
 
 procedure TRepo.NeedWorkTree;

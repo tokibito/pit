@@ -24,6 +24,8 @@ uses
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.Promisors,
+  Pit.RemoteCommands,
   Pit.Remotes,
   Pit.Serving,
   System.SysUtils;
@@ -34,6 +36,8 @@ begin
   RegisterBranches;
   RegisterMerging;
   RegisterRemotes;
+  RegisterRemoteCommands;
+  RegisterPromisors;
   RegisterCredentials;
   RegisterServing;
   RegisterMaintenance;
