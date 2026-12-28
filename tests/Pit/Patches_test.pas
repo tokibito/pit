@@ -8,6 +8,7 @@ implementation
 
 uses
   Pit.Harness,
+  Pit.Platform,
   Puy.Testing,
   System.SysUtils;
 
@@ -105,10 +106,16 @@ procedure RefusesToLeaveTheTree;
 begin
   var Pair := TPair.Create;
   Pair.Write('a', 'a'#10);
-  Pair.Link('..', 'up');
+  var Names: TArray<string> := ['../x', '.git/x', 'd/../../x'];
+  // `ln -s` copies on Windows
+  if not IsWindows then
+  begin
+    Pair.Link('..', 'up');
+    Names := Names + ['up/x'];
+  end;
   Pair.Ok('add .');
   Pair.CompareOutput := True;
-  for var Name in ['../x', '.git/x', 'up/x', 'd/../../x'] do
+  for var Name in Names do
   begin
     var Patch := 'diff --git a/' + Name + ' b/' + Name +
         #10'new file mode 100644'#10'--- /dev/null'#10'+++ b/' + Name +
