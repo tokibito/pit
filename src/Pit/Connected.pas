@@ -28,14 +28,33 @@ function CheckConnected(
   NeedsFiles: Boolean = True
 ): TConnection;
 
-// Saves a pack that came from another repository: as loose objects when it has fewer than
-// NAME.unpackLimit or transfer.unpackLimit
+type
+  // A pack from another repository, whose objects can be read but may still be thrown away
+  TIncoming = record
+    // Without the extension. Empty when there is nothing to do
+    Path: string;
+    Count: Integer;
+    // It was here before
+    IsOld: Boolean;
+  end;
+
+function KeepIncoming(const Repo: TRepo; const Contents: TBytes): TIncoming;
+// Removes it, or stores loose objects in place of it when it has fewer than NAME.unpackLimit or
+// transfer.unpackLimit
+procedure FinishIncoming(
+  const Repo: TRepo;
+  const Pack: TIncoming;
+  IsNeeded: Boolean;
+  const Name: string
+);
+// Both together
 procedure StorePack(const Repo: TRepo; const Contents: TBytes; const Name: string);
 
 implementation
 
 uses
   Pit.Base,
+  Pit.Files,
   Pit.History,
   Pit.Pack,
   Pit.PackWriter,
@@ -197,36 +216,58 @@ begin
   Result.IsComplete := True;
 end;
 
-procedure StorePack(const Repo: TRepo; const Contents: TBytes; const Name: string);
+function KeepIncoming(const Repo: TRepo; const Contents: TBytes): TIncoming;
+begin
+  Result := Default(TIncoming);
+  var Pack := IndexPack(Repo.Objects, Contents);
+  // Without the bases that were added to a thin pack
+  Result.Count := Integer(BE32(Contents, 8));
+  Result.Path := Repo.Objects.Directory + '/pack/pack-' + Pack.Name;
+  Result.IsOld := IsFile(Result.Path + '.idx');
+  SavePack(Repo.Objects, Pack);
+end;
+
+procedure FinishIncoming(
+  const Repo: TRepo;
+  const Pack: TIncoming;
+  IsNeeded: Boolean;
+  const Name: string
+);
 const
   DefaultLimit = 100;
 begin
-  var Limit := Repo.Config.GetInt(
-    Name + '.unpacklimit',
-    Repo.Config.GetInt('transfer.unpacklimit', DefaultLimit)
-  );
-  var Count := 0;
-  if Length(Contents) > 12 then
-    Count := Integer(BE32(Contents, 8));
-  if Count >= Limit then
-  begin
-    SavePack(Repo.Objects, IndexPack(Repo.Objects, Contents));
+  if (Pack.Path = '') or Pack.IsOld then
     Exit;
-  end;
-  // First all of them, so that nothing is written of a pack that is wrong
-  var Ids := TVec<TOid>.Create;
-  var Items := TVec<TRawObject>.Create;
-  IndexPack(
-    Repo.Objects,
-    Contents,
-    procedure(const Id: TOid; const Item: TRawObject)
+  if IsNeeded then
+  begin
+    var Limit := Repo.Config.GetInt(
+      Name + '.unpacklimit',
+      Repo.Config.GetInt('transfer.unpacklimit', DefaultLimit)
+    );
+    if Pack.Count >= Limit then
+      Exit;
+    var Source := TPack.Create(Pack.Path, Repo.Objects);
+    for var I := 0 to Source.Count - 1 do
     begin
-      Ids.Add(Id);
-      Items.Add(Item);
-    end
-  );
-  for var I := Items.Count - 1 downto 0 do
-    Repo.Objects.Write(Items[I].Kind, Items[I].Data);
+      var IsElsewhere := FileExists(Repo.Objects.PathOfLoose(Source.IdAt(I)));
+      for var Other in Repo.Objects.Packs do
+        IsElsewhere := IsElsewhere or
+            (Other.Path <> Pack.Path) and (Other.Find(Source.IdAt(I)) >= 0);
+      if IsElsewhere then
+        Continue;
+      var Item := Source.ReadAt(Source.OffsetAt(I));
+      Repo.Objects.WriteLoose(Item.Kind, Item.Data);
+    end;
+  end;
+  // The index first, so that no reader looks for a pack that is gone
+  RemoveFile(Pack.Path + '.idx');
+  RemoveFile(Pack.Path + '.pack');
+  Repo.Objects.Reload;
+end;
+
+procedure StorePack(const Repo: TRepo; const Contents: TBytes; const Name: string);
+begin
+  FinishIncoming(Repo, KeepIncoming(Repo, Contents), True, Name);
 end;
 
 end.

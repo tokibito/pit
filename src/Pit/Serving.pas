@@ -7,6 +7,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.Connected,
   Pit.Filters,
   Pit.Oid,
   Pit.Packets,
@@ -78,6 +79,8 @@ type
     FHasBand: Boolean;
     FClientShallow: TArray<TOid>;
     FAtomic: Boolean;
+    // What has come, until it is checked
+    FPack: TIncoming;
     // To the user on the other side
     procedure Tell(const Text: string);
     // The reason why a command is refused, or an empty string
@@ -110,7 +113,6 @@ uses
   Pit.Checkout,
   Pit.Command,
   Pit.Config,
-  Pit.Connected,
   Pit.Files,
   Pit.History,
   Pit.Index,
@@ -490,7 +492,7 @@ begin
         var Id: TOid;
         var Full := FullRefName(FRepo, Name);
         if (Full = '') or not FRepo.Refs.TryRead(Full, Id) then
-          raise EPit.CreateFmt('git upload-pack: deepen-not is not a ref: %s', [Name]);
+          raise EPit.CreateFmt('git upload-pack: ambiguous deepen-not: deepen-not %s', [Name]);
         Excluded := Excluded + [FRepo.Objects.Peel(Id, TObjectKind.Commit)];
       end;
       var Below := Reachable(FRepo.Objects, Excluded);
@@ -1086,6 +1088,11 @@ begin
       else
         Commands[I].Failure := 'shallow update not allowed';
   end;
+  // The objects stay when one of the references needs them
+  var IsNeeded := False;
+  for var Item in Commands do
+    IsNeeded := IsNeeded or not Item.NewId.IsZero and (Item.Failure = '');
+  FinishIncoming(FRepo, FPack, IsNeeded, 'receive');
   var HasFailed := False;
   for var I := 0 to High(Commands) do
   begin
@@ -1169,7 +1176,7 @@ begin
     try
       var Pack := Source.ReadPack;
       if (Length(Pack) < 12) or (BE32(Pack, 8) > 0) then
-        StorePack(FRepo, Pack, 'receive');
+        FPack := KeepIncoming(FRepo, Pack);
     except
       on E: EPit do
       begin

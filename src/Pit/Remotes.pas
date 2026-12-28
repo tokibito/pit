@@ -585,6 +585,14 @@ procedure TFetcher.Update(const Pair: TFetchPair);
 begin
   var Source := Pair.Source;
   var Target := Pair.Target;
+  if TArray.Contains<TOid>(FRefused, Source.Id) then
+  begin
+    Note(
+      'warning: rejected ' + IfThen(Target = '', Source.Name, Target) +
+          ' because shallow roots are not allowed to be updated'
+    );
+    Exit;
+  end;
   var Line := LineOf(' ', '', ShortRefName(Source.Name), ShortRefName(Target), '');
   Line.NewId := Source.Id;
   Line.Name := Target;
@@ -621,11 +629,6 @@ begin
       Line.Summary := '[up to date]';
       FLines.Add(Line);
     end;
-    Exit;
-  end;
-  if TArray.Contains<TOid>(FRefused, Source.Id) then
-  begin
-    Refuse('shallow update not allowed');
     Exit;
   end;
   var Reason := '';
@@ -930,6 +933,36 @@ begin
   Result := TFetcher.Create(Repo, Remote, Options).Run;
 end;
 
+// git starts itself for each of several remotes, which the logs show
+function ActionForMany(const Args: TArgs; const Arguments: TArray<string>): string;
+begin
+  Result := 'fetch --append --no-auto-gc --no-write-commit-graph';
+  if Args.Has('prune') then
+    Result := Result + ' --prune'
+  else if LastOption(Arguments, 'prune') <> '' then
+    Result := Result + ' --no-prune';
+  if Args.Has('prune-tags') then
+    Result := Result + ' --prune-tags';
+  if Args.Has('force') then
+    Result := Result + ' --force';
+  if Args.Has('n') or (LastOption(Arguments, 'tags') = '--no-tags') then
+    Result := Result + ' --no-tags'
+  else if Args.Has('tags') then
+    Result := Result + ' --tags';
+  if Args.Has('keep') then
+    Result := Result + ' --keep';
+  if Args.Has('update-head-ok') then
+    Result := Result + ' --update-head-ok';
+  for var Item in Args.GetAll('verbose') do
+    Result := Result + ' -v';
+  if Args.Has('quiet') then
+    Result := Result + ' -q';
+  if Args.Has('ipv4') then
+    Result := Result + ' --ipv4'
+  else if Args.Has('ipv6') then
+    Result := Result + ' --ipv6';
+end;
+
 function RunFetch(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, FetchFlags);
@@ -977,6 +1010,11 @@ begin
       end;
     end;
   end;
+  if IsMany and not Args.Has('multiple') and (Length(Names) = 1) then
+  begin
+    Words := Names;
+    IsMany := False;
+  end;
   if not IsMany then
   begin
     var Name := DefaultRemote(Repo);
@@ -995,12 +1033,12 @@ begin
     if TArray.Contains<string>(Done, Name) then
       Continue;
     Done := Done + [Name];
-    if (Length(Names) > 1) and not Args.Has('quiet') and not Args.Has('porcelain') then
+    if not Args.Has('quiet') and not Args.Has('porcelain') then
       EmitLine('Fetching ' + Name);
     try
       var Options := FetchOptionsOf(Repo, Args, Context.Arguments, Name, 'fetch');
       Options.Append := True;
-      Options.Action := 'fetch --append --no-auto-gc --no-write-commit-graph ' + Name;
+      Options.Action := ActionForMany(Args, Context.Arguments) + ' ' + Name;
       if DoFetch(Context, Args, Options) <> 0 then
         Result := 1;
     except

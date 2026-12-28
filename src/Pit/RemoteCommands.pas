@@ -53,6 +53,20 @@ begin
     SetConfigValue(Path, Key, Value, True);
 end;
 
+// Lets refs/remotes/NAME/HEAD stand for a branch
+procedure LinkHead(const Repo: TRepo; const Name, Branch, Reason: string);
+begin
+  var Head := 'refs/remotes/' + Name + '/HEAD';
+  var Target := 'refs/remotes/' + Name + '/' + Branch;
+  var OldId: TOid;
+  var NewId: TOid;
+  if not Repo.Refs.TryRead(Head, OldId) then
+    OldId := TOid.Zero;
+  Repo.Refs.SetSymbolic(Head, Target);
+  if Repo.Refs.TryRead(Target, NewId) then
+    Repo.Refs.LogOnly(Head, OldId, NewId, Reason);
+end;
+
 { add, rename, remove }
 
 procedure AddRemote(const Context: TContext; const Arguments: TArray<string>);
@@ -78,7 +92,7 @@ begin
       end;
       'fetch', 'push': ;
     else
-      raise EPit.CreateError('unknown --mirror argument: ' + Mirror, 129);
+      raise EPit.CreateError('unknown mirror argument: ' + Mirror, 129);
     end;
   end;
   if (Mirror <> '') and Args.Has('master') then
@@ -129,10 +143,7 @@ begin
     Context.Reopen;
   end;
   if Args.Has('master') then
-    Context.Repo.Refs.SetSymbolic(
-      'refs/remotes/' + Name + '/HEAD',
-      'refs/remotes/' + Name + '/' + Args.Get('master')
-    );
+    LinkHead(Context.Repo, Name, Args.Get('master'), 'remote add');
 end;
 
 procedure RenameRemote(const Context: TContext; const Arguments: TArray<string>);
@@ -214,7 +225,7 @@ begin
     if Repo.Refs.TryRead(Target, Id) then
       Repo.Refs.LogOnly(
         Name,
-        Id,
+        TOid.Zero,
         Id,
         'remote: renamed ' + Links[2 * I] + ' to ' + Name
       );
@@ -413,9 +424,8 @@ begin
   var Head := 'refs/remotes/' + Name + '/HEAD';
   if Args.Has('delete') then
   begin
-    if Repo.Refs.SymbolicTarget(Head) = '' then
-      raise EPit.CreateError('Could not delete ' + Head);
-    Repo.Refs.Delete(Head);
+    if Repo.Refs.SymbolicTarget(Head) <> '' then
+      Repo.Refs.Delete(Head);
     Exit;
   end;
   var Branch := '';
@@ -439,7 +449,7 @@ begin
   var Target := 'refs/remotes/' + Name + '/' + Branch;
   if not Repo.Refs.Exists(Target) then
     raise EPit.CreateError('Not a valid ref: ' + Target);
-  Repo.Refs.SetSymbolic(Head, Target);
+  LinkHead(Repo, Name, Branch, 'remote set-head');
   if Args.Has('auto') then
     EmitLine(Name + '/HEAD set to ' + Branch);
 end;
@@ -509,7 +519,7 @@ type
   public
     constructor Create;
     procedure Add(const Cells: TArray<string>);
-    // Sorted by the first column. The last one is not padded
+    // Sorted. The last column is not padded
     procedure Print(const Title: string);
     function Count: Integer;
   end;
@@ -544,7 +554,20 @@ begin
       Widths[I] := Max(Widths[I], Length(Row[I]));
     end;
   var Lines: TArray<string> := [];
-  for var Row in FRows.ToArray do
+  var Rows := FRows.ToArray;
+  TArray.Sort<TArray<string>>(
+    Rows,
+    TComparer<TArray<string>>.Construct(
+      function(const X, Y: TArray<string>): Integer
+      begin
+        Result := CompareStr(X[0], Y[0]);
+        // The names of the other side
+        if (Result = 0) and (Length(X) > 2) then
+          Result := CompareStr(X[2], Y[2]);
+      end
+    )
+  );
+  for var Row in Rows do
   begin
     var Line := '   ';
     for var I := 0 to High(Row) do
@@ -554,7 +577,6 @@ begin
         Line := Line + ' ' + Row[I];
     Lines := Lines + [Line];
   end;
-  TArray.Sort<string>(Lines);
   for var Line in Lines do
     EmitLine(Line);
 end;
@@ -931,7 +953,13 @@ begin
     Name := Names[0]
   else
   begin
-    var Repo := Context.Repo;
+    var Repo: TRepo := nil;
+    try
+      Repo := Context.Repo;
+    except
+      on EPit do
+        raise EPit.Create('No remote configured to list refs from.');
+    end;
     Name := DefaultRemote(Repo);
     if not RemoteSettings(Config, Name).IsConfigured then
       raise EPit.Create('No remote configured to list refs from.');
