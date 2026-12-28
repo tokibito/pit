@@ -246,6 +246,8 @@ type
     FLines: TVec<TReportLine>;
     FRefused: TArray<TOid>;
     FHasFailed: Boolean;
+    // A name is in the way of another one
+    FHasConflict: Boolean;
     // By target, the name of the source
     FTargets: TDictionary<string, string>;
     FHeadNames: THashSet<string>;
@@ -346,7 +348,7 @@ begin
         if not Spec.Matches(Item.Name) or IsExcluded(Specs, Item.Name) then
           Continue;
         AddPair(Item, Spec.Map(Item.Name), Spec.Force);
-        AddHead(Item, not Spec.HasTarget);
+        AddHead(Item, True);
         Sources.Add(Item);
       end;
       Continue;
@@ -354,6 +356,8 @@ begin
     var Source := Spec.Source;
     if Source = '' then
       Source := 'HEAD';
+    if Source.IndexOfAny([':', '~', '^', '?', '[', '\']) >= 0 then
+      raise EPit.CreateFmt('invalid refspec ''%s''', [Spec.ToString]);
     var Found: TRemoteRef;
     if not FindRemoteRef(FRefs, Source, Found) then
     begin
@@ -369,8 +373,6 @@ begin
       if Target.StartsWith('heads/') or Target.StartsWith('tags/') or
           Target.StartsWith('remotes/') then
         Target := 'refs/' + Target
-      else if Found.Name.StartsWith('refs/tags/') then
-        Target := 'refs/tags/' + Target
       else
         Target := 'refs/heads/' + Target;
     if (Target <> '') and not IsValidRefName(Target) then
@@ -432,13 +434,31 @@ begin
     AddHead(Item, True);
   end;
   for var Spec in Specs do
+  begin
+    if Spec.IsNegative then
+      Continue;
+    if not Spec.IsPattern then
+    begin
+      var Found: TRemoteRef;
+      if not FindRemoteRef(FRefs, Spec.Source, Found) then
+        raise EPit.CreateFmt('couldn''t find remote ref %s', [Spec.Source]);
+      if IsExcluded(Specs, Found.Name) then
+        Continue;
+      var Target := Spec.Target;
+      if (Target <> '') and not Target.StartsWith('refs/') then
+        Target := 'refs/heads/' + Target;
+      AddPair(Found, Target, Spec.Force);
+      AddHead(Found, False);
+      Continue;
+    end;
     for var Item in ForMerge.ToArray + Others.ToArray do
     begin
-      if Spec.IsNegative or not Spec.Matches(Item.Name) or IsExcluded(Specs, Item.Name) then
+      if not Spec.Matches(Item.Name) or IsExcluded(Specs, Item.Name) then
         Continue;
       AddPair(Item, Spec.Map(Item.Name), Spec.Force);
       AddHead(Item, False);
     end;
+  end;
 end;
 
 procedure TFetcher.Load(const Wanted: TArray<TRemoteRef>; const Limit: TDepthLimit);
@@ -498,6 +518,16 @@ procedure TFetcher.Store(const Name: string; const OldId, NewId: TOid; const Rea
 begin
   if FOptions.DryRun then
     Exit;
+  if Name.StartsWith('refs/heads/') and not NewId.IsZero then
+  begin
+    var Kind: TObjectKind;
+    var Size: Integer;
+    if not FRepo.Objects.TryHead(NewId, Kind, Size) or (Kind <> TObjectKind.Commit) then
+      raise EPit.CreateFmt(
+        'cannot update ref ''%s'': trying to write non-commit object %s to branch ''%s''',
+        [Name, NewId.ToHex, Name]
+      );
+  end;
   var Repo := FRepo;
   var Message := FOptions.Action + ': ' + Reason;
   var Change: TProc :=
@@ -663,6 +693,7 @@ begin
       Line.Mark := '!';
       Line.Extra := 'unable to update local ref';
       FHasFailed := True;
+      FHasConflict := FHasConflict or E.Message.Contains('cannot create');
     end;
   end;
   FLines.Add(Line);
@@ -731,6 +762,9 @@ begin
   var Specs := Given;
   if Length(Given) = 0 then
   begin
+    if FOptions.PruneTags and FOptions.Prune then
+      FOptions.Settings.FetchSpecs := FOptions.Settings.FetchSpecs +
+          [TRefSpec.Parse('refs/tags/*:refs/tags/*')];
     Specs := FOptions.Settings.FetchSpecs;
     if FRepo.Refs.HeadBranch <> '' then
       for var Name in FRepo.Config.GetAll(
@@ -760,11 +794,7 @@ begin
   begin
     var Pruned := Given;
     if Length(Given) = 0 then
-    begin
       Pruned := FOptions.Settings.FetchSpecs;
-      if FOptions.PruneTags then
-        Pruned := Pruned + [TRefSpec.Parse('refs/tags/*:refs/tags/*')];
-    end;
     PruneRefs(Pruned);
   end;
   var Wanted: TArray<TRemoteRef> := [];
@@ -792,6 +822,11 @@ begin
     for var Line in FormatLines(FLines.ToArray) do
       Note(Line);
   end;
+  if FHasConflict then
+    Note(
+      'error: some local refs could not be updated; try running'#10' ''git remote prune ' +
+          FOptions.Settings.Name + ''' to remove any old, conflicting branches'
+    );
   if FOptions.WritesHead and not FOptions.DryRun then
     WriteHeads;
   if FOptions.SetsUpstream then
@@ -965,6 +1000,7 @@ begin
     try
       var Options := FetchOptionsOf(Repo, Args, Context.Arguments, Name, 'fetch');
       Options.Append := True;
+      Options.Action := 'fetch --append --no-auto-gc --no-write-commit-graph ' + Name;
       if DoFetch(Context, Args, Options) <> 0 then
         Result := 1;
     except
@@ -1219,6 +1255,12 @@ const
       'reference-if-able= dissociate separate-git-dir= template= filter= server-option= ' +
       'reject-shallow j|jobs= 4|ipv4 6|ipv6 ' + DepthOptions;
 
+function UsageError(const Message: string): EPit;
+begin
+  Result := EPit.Create(Message);
+  Result.ExitCode := 129;
+end;
+
 function RunClone(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, CloneFlags);
@@ -1226,9 +1268,9 @@ begin
     raise EPit.CreateError('unknown option `deepen''', 129);
   var Names := Args.All;
   if Length(Names) = 0 then
-    raise EPit.CreateError('You must specify a repository to clone.', 129);
+    raise UsageError('You must specify a repository to clone.');
   if Length(Names) > 2 then
-    raise EPit.CreateError('Too many arguments.', 129);
+    raise UsageError('Too many arguments.');
   var IsMirror := Args.Has('mirror');
   var IsBare := Args.Has('bare') or IsMirror;
   if IsBare and Args.Has('separate-git-dir') then
@@ -1301,6 +1343,9 @@ begin
   // Only a path is taken without the protocol
   var IsLocal := IsPath and (LocalObjects <> '') and
       (LastOption(Context.Arguments, 'local') <> '--no-local');
+  // A limited history is one of a single branch, even when the limit is ignored after that
+  var IsSingle := Args.Has('single-branch') or
+      Limit.IsSet and (LastOption(Context.Arguments, 'single-branch') = '');
   if IsLocal then
   begin
     var Ignored: TArray<string> := ['depth', 'shallow-since', 'shallow-exclude', 'filter'];
@@ -1317,6 +1362,8 @@ begin
     end;
   end;
   try
+    // Settings for the new repository already count for getting it
+    ApplyOverrides(Global, Args.GetAll('config'));
     var Settings := RemoteSettings(Global, OriginName);
     Settings.Urls := [RewriteUrl(Global, Url, False)];
     var Options := DefaultOptions;
@@ -1325,19 +1372,18 @@ begin
     Options.ServerOptions := Args.GetAll('server-option');
     Options.Quiet := IsQuiet;
     Options.ShowProgress := WantsProgress(Args, Context.Arguments);
-    // Settings for the new repository already count for getting it
-    ApplyOverrides(Global, Args.GetAll('config'));
     var Remote := OpenRemote(Settings.Url, Context.Directory, Global, Options);
     var RefPrefixes: TArray<string> := ['HEAD', 'refs/heads/', 'refs/tags/'];
-    if IsMirror then
+    if IsMirror or (Length(Settings.FetchSpecs) > 0) then
       RefPrefixes := ['HEAD', 'refs/'];
     var Refs := Remote.ListRefs(False, RefPrefixes);
-    if Args.Has('reject-shallow') or
+    var RejectsShallow := Args.Has('reject-shallow') or
         (LastOption(Context.Arguments, 'reject-shallow') = '') and
-        Global.GetBool('clone.rejectshallow', False) then
-      if (Length(Remote.ServerShallow) > 0) or
-          (LocalObjects <> '') and IsFile(ParentOf(LocalObjects) + '/shallow') then
-        raise EPit.Create('source repository is shallow, reject to clone.');
+        Global.GetBool('clone.rejectshallow', False);
+    if RejectsShallow and
+        ((Length(Remote.ServerShallow) > 0) or
+        (LocalObjects <> '') and IsFile(ParentOf(LocalObjects) + '/shallow')) then
+      raise EPit.Create('source repository is shallow, reject to clone.');
     var HeadId := TOid.Zero;
     for var Item in Refs do
       if Item.Name = 'HEAD' then
@@ -1395,8 +1441,6 @@ begin
         SetConfigValue(ConfigPath, Text, 'true', True);
 
     // Which references the new repository has, now and after later fetches
-    var IsSingle := Args.Has('single-branch') or
-        Limit.IsSet and (LastOption(Context.Arguments, 'single-branch') = '');
     var Specs: TArray<TRefSpec> := [];
     var Prefix := 'refs/remotes/' + OriginName + '/';
     if IsBare then
@@ -1413,14 +1457,16 @@ begin
       Specs := [TRefSpec.Parse('+' + HeadBranch + ':' + HeadBranch)];
     var Key := 'remote.' + OriginName;
     SetConfigValue(ConfigPath, Key + '.url', Url);
-    if IsMirror or not IsBare then
-      for var Spec in Specs do
-        SetConfigValue(ConfigPath, Key + '.fetch', Spec.ToString);
-    if IsMirror then
-      SetConfigValue(ConfigPath, Key + '.mirror', 'true');
     var NoTags := LastOption(Context.Arguments, 'tags') = '--no-tags';
     if NoTags then
       SetConfigValue(ConfigPath, Key + '.tagOpt', '--no-tags');
+    if IsMirror or not IsBare then
+      for var Spec in Specs do
+        SetConfigValue(ConfigPath, Key + '.fetch', Spec.ToString, True);
+    if IsMirror then
+      SetConfigValue(ConfigPath, Key + '.mirror', 'true');
+    // With `-c remote.origin.fetch=...`
+    Specs := Specs + Settings.FetchSpecs;
     if Filter <> '' then
     begin
       SetConfigValue(ConfigPath, 'core.repositoryformatversion', '1');
@@ -1472,6 +1518,8 @@ begin
       var Ref := Default(TRef);
       Ref.Id := Item.Id;
       Ref.Name := MapRef(Specs, Item.Name);
+      if IsMirror and IsSingle and (Item.Name <> HeadBranch) then
+        Ref.Name := '';
       if Ref.Name = '' then
       begin
         if not Item.Name.StartsWith('refs/tags/') or NoTags then
@@ -1499,6 +1547,8 @@ begin
           'refs/heads/' + DefaultBranch
         );
       end;
+      if IsLocal and not IsQuiet then
+        Note('done.');
       Exit;
     end;
     var Download := Default(TDownload);
@@ -1510,6 +1560,7 @@ begin
     Download.IsPromisor := Filter <> '';
     Download.KeepsPack := True;
     Download.TakesShallow := True;
+    Download.RejectsShallow := RejectsShallow;
     // A copy of the files is complete when the source is
     if not IsLocal then
       Pit.Fetching.Run(Repo, Download);
@@ -1528,6 +1579,7 @@ begin
     Remote.Close;
     if IsLocal and not IsQuiet then
       Note('done.');
+    Repo.Refs.StorePacked(Local.ToArray);
     if Args.Has('dissociate') then
     begin
       Repack(Repo, TPackSettings.Default, False, True);
@@ -1535,7 +1587,6 @@ begin
       Context.Reopen;
       Repo := Context.Repo;
     end;
-    Repo.Refs.StorePacked(Local.ToArray);
     var Reason := 'clone: from ' + PublicUrl(Url);
     if IsBare then
     begin
@@ -1755,17 +1806,7 @@ begin
     if Target.StartsWith('refs/') and (MapRef(FOptions.Settings.PushSpecs, Target) <> '') then
       Target := MapRef(FOptions.Settings.PushSpecs, Target)
     else if not Target.StartsWith('refs/') then
-      if Spec.Source = 'HEAD' then
-        Fail(
-          'unable to push to unqualified destination: HEAD'#10 +
-              'The destination refspec neither matches an existing ref on the remote nor'#10 +
-              'begins with refs/, and we are unable to guess a prefix based on the source ref.'
-        )
-      else
-        Fail(
-          'The destination refspec neither matches an existing ref on the remote nor'#10 +
-              'begins with refs/: ' + Spec.Source
-        );
+      Target := Spec.Source;
   end;
   var Found: TRemoteRef;
   if FindRemoteRef(FRefs, Target, Found) and (Found.Name <> 'HEAD') then
@@ -1804,6 +1845,12 @@ begin
               'hint: The <src> part of the refspec is a tag object.'#10 +
                   'hint: Did you mean to create a new tag by pushing to'#10'hint: ''' +
                   Spec.Source + ':refs/tags/' + Target + '''?'
+            );
+          TObjectKind.Tree, TObjectKind.Blob:
+            Note(
+              'hint: The <src> part of the refspec is a ' + KindNames[Kind] +
+                  ' object.'#10'hint: Did you mean to tag a new ' + KindNames[Kind] +
+                  ' by pushing to'#10'hint: ''' + Spec.Source + ':refs/tags/' + Target + '''?'
             );
         end;
       Fail('');
@@ -2180,7 +2227,7 @@ begin
   var NeedsForce := False;
   var IsStale := False;
   for var Item in FItems.ToArray do
-    if Item.IsRejected then
+    if Item.IsRejected and (Item.Summary = '[rejected]') then
       case Item.Extra of
         'non-fast-forward':
           if FRepo.Refs.HeadBranch = FRepo.Refs.FinalName(Item.SourceName) then
@@ -2194,7 +2241,7 @@ begin
         'remote ref updated since checkout': IsStale := True;
       end;
   for var Item in FItems.ToArray do
-    if Item.IsRejected and (Item.Extra = 'non-fast-forward') and not IsCurrent then
+    if (Item.Summary = '[rejected]') and (Item.Extra = 'non-fast-forward') and not IsCurrent then
       IsOther := True;
   var Text := '';
   if IsCurrent then
@@ -2354,10 +2401,10 @@ begin
   if (Mode = 'tracking') then
     Mode := 'upstream';
   if (Mode <> 'simple') and (Mode <> 'current') and (Mode <> 'upstream') then
-    raise EPit.CreateFmt(
-      'malformed value for push.default: %s'#10 +
-          'error: must be one of nothing, matching, simple, upstream or current',
-      [Mode]
+    raise EPit.CreateError(
+      'malformed value for push.default: ' + Mode +
+          #10'error: must be one of nothing, matching, simple, upstream or current',
+      128
     );
   var Branch := Repo.Refs.HeadBranch;
   if Branch = '' then
@@ -2368,7 +2415,8 @@ begin
     );
   var Short := ShortRefName(Branch);
   // Pushing to another remote than one fetches from
-  var IsTriangular := DefaultRemote(Repo) <> RemoteName;
+  var IsTriangular := (DefaultRemote(Repo) <> RemoteName) and
+      RemoteSettings(Repo.Config, DefaultRemote(Repo)).IsConfigured;
   var Merges := Repo.Config.GetAll('branch.' + Short + '.merge');
   var Upstream := '';
   if Length(Merges) > 0 then

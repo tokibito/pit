@@ -565,8 +565,7 @@ begin
         end
       );
       for var Id in Queue.ToArray do
-        if (Depth <> InfiniteDepth) and (Level[Id] >= Depth) and
-            (Length(FRepo.Objects.ReadCommit(Id).Parents) > 0) or
+        if (Depth <> InfiniteDepth) and (Level[Id] >= Depth) or
             FRepo.Objects.IsShallow(Id) then
           Boundary := Boundary + [Id]
         else if Known.Contains(Id) then
@@ -971,6 +970,21 @@ begin
       'warn': Tell('warning: updating the current branch');
     else
       Tell('error: refusing to update checked out branch: ' + Item.Name);
+      var Setting: string;
+      if not FRepo.Config.TryGet('receive.denycurrentbranch', Setting) then
+        Tell(
+          'error: By default, updating the current branch in a non-bare repository'#10 +
+              'is denied, because it will make the index and work tree inconsistent'#10 +
+              'with what you pushed, and will require ''git reset --hard'' to match'#10 +
+              'the work tree to HEAD.'#10#10 +
+              'You can set the ''receive.denyCurrentBranch'' configuration variable'#10 +
+              'to ''ignore'' or ''warn'' in the remote repository to allow pushing into'#10 +
+              'its current branch; however, this is not recommended unless you'#10 +
+              'arranged to update its work tree to match what you pushed in some'#10 +
+              'other way.'#10#10 +
+              'To squelch this message and still keep the default behaviour, set'#10 +
+              '''receive.denyCurrentBranch'' configuration variable to ''refuse''.'
+        );
       Exit('branch is currently checked out');
     end;
   if Item.NewId.IsZero then
@@ -1004,7 +1018,7 @@ function TReceivePack.UpdateWorkTree(const Item: TPushCommand): string;
 begin
   Result := '';
   try
-    var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree, True);
+    var Index := TIndex.Create(FRepo.GitPath('index'), FRepo.WorkTree, True);
     var Checkout := TCheckout.Create(FRepo, Index);
     for var Listed in Index.Entries do
     begin

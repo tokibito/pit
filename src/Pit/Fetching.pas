@@ -39,6 +39,8 @@ type
     KeepsPack: Boolean;
     // Take over the boundary of the other side, as a clone does
     TakesShallow: Boolean;
+    // --reject-shallow
+    RejectsShallow: Boolean;
     // Commits or patterns of references to negotiate with, instead of all
     Tips: TArray<string>;
     // Wanted objects whose history would need a new boundary, which is not taken over
@@ -284,6 +286,9 @@ begin
     Request.Filter := Download.Filter;
     Request.WantsTags := True;
     var Pack := Download.Remote.Fetch(Request);
+    if Download.RejectsShallow and not Download.Limit.IsSet and
+        (Length(Request.NewShallow) > 0) then
+      raise EPit.Create('source repository is shallow, reject to clone.');
     if Download.IsPromisor then
       SavePromisorPack(Repo, IndexPack(Repo.Objects, Pack), Lines)
     else if Download.KeepsPack then
