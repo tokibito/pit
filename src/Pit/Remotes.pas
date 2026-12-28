@@ -490,7 +490,17 @@ begin
       end;
     end;
     if not Options.DryRun then
-      Repo.Refs.Update(Target, Source.Id, Options.Action + ': ' + Reason);
+      try
+        Repo.Refs.UpdateFrom(Target, OldId, Source.Id, Options.Action + ': ' + Reason);
+      except
+        on EPit do
+        begin
+          // Another process may have fetched the same
+          var Current: TOid;
+          if not Repo.Refs.TryRead(Target, Current) or (Current <> Source.Id) then
+            raise;
+        end;
+      end;
     Lines := Lines + [RefLine(Mark, Summary, Name, ShortRefName(Target), Extra, Width)];
   end;
   if (Length(Lines) > 0) and not Options.Quiet then
@@ -826,7 +836,7 @@ begin
       Repo.Refs.UpdateDirect('HEAD', Commit, Reason);
     if not Args.Has('no-checkout') then
     begin
-      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
       TCheckout.Create(Repo, Index).Force(Repo.Objects.ReadCommit(Commit).Tree);
       Index.Save;
     end;

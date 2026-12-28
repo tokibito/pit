@@ -103,7 +103,7 @@ end;
 
 procedure SwitchTo(const Repo: TRepo; const Id: TOid; const Branch, Given: string; Force: Boolean);
 begin
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   if not Force then
     CheckNoConflicts(Index);
   var OldName := HeadName(Repo);
@@ -195,7 +195,7 @@ begin
   if Exists then
     Repo.Refs.Update(Full, Id, 'branch: Reset to ' + Start)
   else
-    Repo.Refs.Update(Full, Id, 'branch: Created from ' + Start);
+    Repo.Refs.UpdateFrom(Full, TOid.Zero, Id, 'branch: Created from ' + Start);
   var Source := FullRefName(Repo, Start);
   var Wanted := Repo.Config.Get('branch.autosetupmerge', 'true');
   if Track = 'no' then
@@ -244,9 +244,9 @@ begin
     if not IsValidRefName(Full) or Name.StartsWith('-') then
       raise EPit.CreateFmt('''%s'' is not a valid branch name', [Name]);
     // The files first: nothing is made when they cannot be changed
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
     // Without a starting point the files and their conflicts stay as they are
     var Moves := (Given <> '') or Force;
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, Moves);
     if Moves then
       CheckNoConflicts(Index);
     var Checkout := TCheckout.Create(Repo, Index);
@@ -348,7 +348,7 @@ begin
     raise EPit.CreateFmt('a branch named ''%s'' already exists', [Name]);
   if not KeepIndex then
   begin
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     TCheckout.Create(Repo, Index).Move(Repo.HeadTree, TOid.Parse(EmptyTreeHex));
     Index.Save;
   end;
@@ -492,7 +492,7 @@ function RestorePaths(
   const Options: TRestoreOptions
 ): Integer;
 begin
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Tree := TWorkTree.Create(Repo);
   var Spec := TPathSpec.Create(Repo, Paths);
   var Wanted := TVec<TIndexEntry>.Create;
@@ -745,7 +745,7 @@ begin
     if (Source = 'HEAD') and not Args.Has('detach') then
     begin
       // Stays on the branch
-      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, Args.Has('force'));
       if Args.Has('force') then
       begin
         TCheckout.Create(Repo, Index).Force(Repo.HeadTree);
@@ -929,7 +929,7 @@ begin
     var Shown := Repo.Objects.Abbreviate(Id);
     if Repo.Refs.SymbolicTarget(Full) <> '' then
       Shown := Repo.Refs.SymbolicTarget(Full);
-    Repo.Refs.Delete(Full);
+    Repo.Refs.DeleteFrom(Full, Id);
     RemoveConfigSection(Repo.GitPath('config'), 'branch.' + Name);
     if not Args.Has('quiet') then
       if Args.Has('remotes') then
@@ -1086,7 +1086,7 @@ begin
         Result := 1;
         Continue;
       end;
-      Repo.Refs.Delete('refs/tags/' + Name);
+      Repo.Refs.DeleteFrom('refs/tags/' + Name, Id);
       EmitLine('Deleted tag ''' + Name + ''' (was ' + Repo.Objects.Abbreviate(Id) + ')');
     end;
     Exit;
@@ -1156,7 +1156,10 @@ begin
       )
     );
   end;
-  Repo.Refs.Update(Full, Id, '');
+  if Args.Has('force') then
+    Repo.Refs.Update(Full, Id, '')
+  else
+    Repo.Refs.UpdateFrom(Full, TOid.Zero, Id, '');
   if Exists and (OldId <> Id) then
     EmitLine('Updated tag ''' + Names[0] + ''' (was ' + Repo.Objects.Abbreviate(OldId) + ')');
 end;
@@ -1203,7 +1206,7 @@ begin
       begin
         var Full := FullRefName(Repo, Name);
         if (Full <> '') and Repo.Refs.HasLog(Full) then
-          Repo.Refs.RewriteLog(Full, []);
+          Repo.Refs.RewriteLog(Full, Repo.Refs.ReadLog(Full), []);
       end;
       Exit;
     end;
@@ -1222,6 +1225,7 @@ begin
         if (At >= 0) and (Number >= 0) then
           Repo.Refs.RewriteLog(
             Full,
+            Entries,
             Copy(Entries, 0, At) + Copy(Entries, At + 1, Length(Entries))
           );
       end;

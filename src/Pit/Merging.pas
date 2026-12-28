@@ -56,7 +56,7 @@ var
 // Brings the index and the files to the result of a merge. Returns whether there are conflicts.
 function ApplyMerge(const Repo: TRepo; const Merged: TTreeMerge): Boolean;
 begin
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Checkout := TCheckout.Create(Repo, Index);
   Checkout.Move(Repo.HeadTree, Merged.Tree, TCheckoutReason.ByMerge);
   for var Path in Merged.Conflicted do
@@ -86,7 +86,7 @@ end;
 // As `git reset --merge`: takes back what a merge has done and keeps other local changes
 procedure ResetMerge(const Repo: TRepo; const Target: TOid);
 begin
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   var Tree := TWorkTree.Create(Repo);
   var Wanted := TDictionary<string, TFileEntry>.Create;
   try
@@ -204,14 +204,14 @@ begin
   if Head.IsZero then
   begin
     // Before the first commit the other one is taken as it is
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     TCheckout.Create(Repo, Index).Move(
       TOid.Parse(EmptyTreeHex),
       Repo.Objects.ReadCommit(Id).Tree,
       TCheckoutReason.ByMerge
     );
     Index.Save;
-    Repo.Refs.Update('HEAD', Id, Settings.Action + ': initial pull');
+    Repo.Refs.UpdateFrom('HEAD', Head, Id, Settings.Action + ': initial pull');
     Exit(0);
   end;
   var Bases := MergeBases(Repo.Objects, Head, Id);
@@ -232,7 +232,7 @@ begin
         'Updating ' + Repo.Objects.Abbreviate(Head) + '..' + Repo.Objects.Abbreviate(Id)
       );
     var NewTree := Repo.Objects.ReadCommit(Id).Tree;
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     TCheckout.Create(Repo, Index).Move(OldTree, NewTree, TCheckoutReason.ByMerge);
     Index.Save;
     if Settings.Squash then
@@ -246,7 +246,7 @@ begin
       SetOrigHead(Repo);
       if not Settings.Quiet then
         EmitLine('Fast-forward');
-      Repo.Refs.Update('HEAD', Id, Settings.Action + ': Fast-forward');
+      Repo.Refs.UpdateFrom('HEAD', Head, Id, Settings.Action + ': Fast-forward');
     end;
     if not Settings.Quiet and not Settings.NoStat then
       ShowMerged(Repo, OldTree, NewTree);
@@ -265,7 +265,7 @@ begin
     ) do
       Names := Names + ' ' + Change.Path;
     // git puts the changes aside and brings them back, which leaves these traces
-    Repo.Refs.Update('HEAD', Head, Settings.Action + ': updating HEAD');
+    Repo.Refs.UpdateFrom('HEAD', Head, Head, Settings.Action + ': updating HEAD');
     for var Change in DiffTreeIndex(
       Repo.Objects,
       OldTree,
@@ -329,8 +329,9 @@ begin
     Repo.CommitterIdent,
     CleanMessage(Message)
   );
-  Repo.Refs.Update(
+  Repo.Refs.UpdateFrom(
     'HEAD',
+    Head,
     Repo.Objects.Write(TObjectKind.Commit, Data),
     Settings.Action + ': Merge made by the ''ort'' strategy.'
   );
@@ -416,9 +417,10 @@ begin
   begin
     if not IsFile(Repo.GitPath('MERGE_HEAD')) then
       raise EPit.Create('There is no merge to abort (MERGE_HEAD missing).');
-    ResetMerge(Repo, Repo.HeadCommit);
-    Repo.Refs.SetDirect('ORIG_HEAD', Repo.HeadCommit);
-    Repo.Refs.Update('HEAD', Repo.HeadCommit, 'reset: moving to HEAD');
+    var Head := Repo.HeadCommit;
+    ResetMerge(Repo, Head);
+    Repo.Refs.SetDirect('ORIG_HEAD', Head);
+    Repo.Refs.UpdateFrom('HEAD', Head, Head, 'reset: moving to HEAD');
     ClearOperation(Repo);
     Exit(0);
   end;
@@ -571,14 +573,18 @@ begin
           ')' + NewLine;
   end;
 
+  var Head := Repo.HeadCommit;
   var OldTree := Repo.HeadTree;
+  var Index: TIndex := nil;
   if Options.NoCommit then
+  begin
     // On top of what is staged
-    OldTree := WriteTreeOf(TIndex.Create(Repo.IndexPath, Repo.WorkTree), Repo.Objects);
+    Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
+    OldTree := WriteTreeOf(Index, Repo.Objects);
+  end;
   var Merged := MergeTrees(Repo.Objects, Base, OldTree, Theirs, MergeSettings);
   if Options.NoCommit then
   begin
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
     TCheckout.Create(Repo, Index).Move(OldTree, Merged.Tree, TCheckoutReason.ByMerge);
     for var Path in Merged.Conflicted do
       Index.Remove(Path);
@@ -627,9 +633,10 @@ begin
   end;
   var Details := Default(TCommitDetails);
   Details.Tree := Merged.Tree;
+  Details.Head := Head;
   Details.Parents := [];
-  if not Repo.HeadCommit.IsZero then
-    Details.Parents := [Repo.HeadCommit];
+  if not Head.IsZero then
+    Details.Parents := [Head];
   Details.Author := Commit.Author;
   if Options.Action = TPickAction.Undo then
     Details.Author := Repo.AuthorIdent;
@@ -786,9 +793,10 @@ begin
   begin
     if Args.Has('skip') then
     begin
-      ResetMerge(Repo, Repo.HeadCommit);
+      var Head := Repo.HeadCommit;
+      ResetMerge(Repo, Head);
       SetOrigHead(Repo);
-      Repo.Refs.Update('HEAD', Repo.HeadCommit, 'reset: moving to ' + Repo.HeadCommit.ToHex);
+      Repo.Refs.UpdateFrom('HEAD', Head, Head, 'reset: moving to ' + Head.ToHex);
       ClearOperation(Repo);
     end
     else if IsFile(HeadPath) then
@@ -854,10 +862,15 @@ begin
   if Args.Has('ff') and (Length(Ids) = 1) and
       (Repo.Objects.ReadCommit(Ids[0]).FirstParent = Repo.HeadCommit) then
   begin
-    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+    var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(Ids[0]).Tree);
     Index.Save;
-    Repo.Refs.Update('HEAD', Ids[0], 'cherry-pick: fast-forward');
+    Repo.Refs.UpdateFrom(
+      'HEAD',
+      Repo.Objects.ReadCommit(Ids[0]).FirstParent,
+      Ids[0],
+      'cherry-pick: fast-forward'
+    );
     Exit(0);
   end;
   if (Length(Ids) > 1) and not Options.NoCommit then
@@ -997,9 +1010,7 @@ begin
   begin
     var OldId := TOid.Parse(LoadState(Repo, 'orig-head').Trim);
     if OldId <> Head then
-      Repo.Refs.SetDirect(Branch, Head);
-    if OldId <> Head then
-      Repo.Refs.LogOnly(
+      Repo.Refs.UpdateDirectFrom(
         Branch,
         OldId,
         Head,
@@ -1049,7 +1060,7 @@ begin
     if Commit.FirstParent = Repo.HeadCommit then
     begin
       // Already where it should be
-      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
       TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Commit.Tree);
       Index.Save;
       Repo.Refs.UpdateDirect('HEAD', Id, RebaseAction + ': fast-forward');
@@ -1125,7 +1136,8 @@ begin
     Message := ReadText(Repo.GitPath('MERGE_MSG'));
   var Details := Default(TCommitDetails);
   Details.Tree := WriteTreeOf(Index, Repo.Objects);
-  Details.Parents := [Repo.HeadCommit];
+  Details.Head := Repo.HeadCommit;
+  Details.Parents := [Details.Head];
   Details.Author := Name + ' <' + Email + '> ' + Date;
   Details.Message := CleanMessage(EditText(Repo, Repo.GitPath('COMMIT_EDITMSG'), Message), True);
   Details.Action := RebaseAction + ' (continue)';
@@ -1164,7 +1176,7 @@ begin
     begin
       var Branch := LoadState(Repo, 'head-name').Trim;
       var OldId := TOid.Parse(LoadState(Repo, 'orig-head').Trim);
-      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
       TCheckout.Create(Repo, Index).Force(Repo.Objects.ReadCommit(OldId).Tree);
       Index.Save;
       var Head := Repo.HeadCommit;
@@ -1186,7 +1198,7 @@ begin
     end;
     if Args.Has('skip') then
     begin
-      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+      var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
       TCheckout.Create(Repo, Index).Force(Repo.HeadTree);
       Index.Save;
     end
@@ -1248,7 +1260,7 @@ begin
     begin
       if Length(Names) > 1 then
       begin
-        var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+        var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
         TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(Head).Tree);
         Index.Save;
         var OldId := Repo.HeadCommit;
@@ -1294,7 +1306,7 @@ begin
     Inc(Skipped);
   end;
   // The files first: nothing has changed when they cannot be written
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(Start).Tree);
   Index.Save;
   MakeDirectories(Repo.GitPath(StateFolder));

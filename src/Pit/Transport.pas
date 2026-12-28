@@ -648,10 +648,17 @@ begin
         not Item.OldId.IsZero and not Item.NewId.IsZero and
         not IsAncestor(FRepo.Objects, Item.OldId, Item.NewId) then
       Updates[I].Failure := 'non-fast-forward'
-    else if Item.NewId.IsZero then
-      FRepo.Refs.Delete(Item.Name)
     else
-      FRepo.Refs.Update(Item.Name, Item.NewId, 'push');
+      try
+        if Item.NewId.IsZero then
+          FRepo.Refs.DeleteFrom(Item.Name, Item.OldId)
+        else
+          FRepo.Refs.UpdateFrom(Item.Name, Item.OldId, Item.NewId, 'push');
+      except
+        // Locked, or changed by another process
+        on EPit do
+          Updates[I].Failure := 'failed to update ref';
+      end;
   end;
 end;
 

@@ -6,6 +6,7 @@ unit Pit.Harness;
 interface
 
 uses
+  Puy.Process,
   System.SysUtils;
 
 type
@@ -25,6 +26,10 @@ type
     FRoot: string;
     FClock: Int64;
     FEnvironment: TArray<string>;
+    function CommandFor(
+      const Name, Directory: string;
+      const Args: TArray<string>
+    ): TCommand;
     function RunProgram(
       const Name, Directory: string;
       const Args: TArray<string>;
@@ -46,6 +51,11 @@ type
       const Args: TArray<string>;
       const Input: string = ''
     ): TRunResult;
+    // Runs a pit for each of the lists of arguments, all at the same time
+    function PitTogether(
+      const Directory: string;
+      const Lists: TArray<TArray<string>>
+    ): TArray<TRunResult>;
     function Tool(const Name, Directory: string; const Args: TArray<string>): TRunResult;
     // A path in the sandbox
     function PathOf(const Name: string): string;
@@ -107,7 +117,6 @@ implementation
 
 uses
   Puy.OS,
-  Puy.Process,
   Puy.Random,
   System.Generics.Collections,
   System.IOUtils;
@@ -185,28 +194,59 @@ begin
   SetVariable('GIT_COMMITTER_DATE', '@' + FClock.ToString + ' +0900');
 end;
 
-function TSandbox.RunProgram(
+function TSandbox.CommandFor(
   const Name, Directory: string;
-  const Args: TArray<string>;
-  const Input: TBytes
-): TRunResult;
+  const Args: TArray<string>
+): TCommand;
 begin
-  var Command := TCommand.Create(Name).Args(Args).Dir(PathOf(Directory));
-  Command.EnvClear;
-  Command.Env('PATH', GetEnvironmentVariable('PATH'));
+  Result := TCommand.Create(Name).Args(Args).Dir(PathOf(Directory));
+  Result.EnvClear;
+  Result.Env('PATH', GetEnvironmentVariable('PATH'));
   for var Item in FEnvironment do
     if not Item.EndsWith('=') then
-      Command.Env(
+      Result.Env(
         Item.Substring(0, Item.IndexOf('=')),
         Item.Substring(Item.IndexOf('=') + 1)
       );
-  var Output := Command.Input(Input).Output(False);
+end;
+
+function ResultOf(const Output: TProcessOutput): TRunResult;
+begin
   Result := Default(TRunResult);
   Result.Code := Integer(Output.Status.Code);
   if not Output.Status.Success and (Result.Code = 0) then
     Result.Code := -1;
   Result.Output := Output.StdoutText;
   Result.Error := Output.StderrText;
+end;
+
+function TSandbox.RunProgram(
+  const Name, Directory: string;
+  const Args: TArray<string>;
+  const Input: TBytes
+): TRunResult;
+begin
+  Result := ResultOf(CommandFor(Name, Directory, Args).Input(Input).Output(False));
+end;
+
+function TSandbox.PitTogether(
+  const Directory: string;
+  const Lists: TArray<TArray<string>>
+): TArray<TRunResult>;
+begin
+  var Children: TArray<TChildProcess> := [];
+  for var Args in Lists do
+    Children := Children +
+        [
+          CommandFor(PitProgram, Directory, Args)
+              .Stdin(TStdio.Null)
+              .Stdout(TStdio.Pipe)
+              .Stderr(TStdio.Pipe)
+              .Spawn
+        ];
+  Result := [];
+  for var Child in Children do
+    Result := Result + [ResultOf(Child.Communicate)];
 end;
 
 function TSandbox.Git(

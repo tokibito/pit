@@ -42,18 +42,28 @@ type
     FMap: TDictionary<string, TIndexEntry>;
     FSorted: TArray<TIndexEntry>;
     FIsSorted: Boolean;
-    FModified: Int64;
+    // Of the file when it was read or written
+    FState: TFileState;
+    // Until the index is saved, when it was read to be changed
+    FLock: TLockFile;
     FConflicts: Integer;
     function GetEntries: TArray<TIndexEntry>;
     procedure Parse(const Data: TBytes);
     procedure PutKey(const Key: string; const Entry: TIndexEntry);
     procedure RemoveKey(const Key: string);
+    function ToBytes: TBytes;
     function MayHideChange(const Entry: TIndexEntry): Boolean;
   public
-    // WorkTree is where the files are, or empty when there are none
-    constructor Create(const APath, AWorkTree: string);
+    // WorkTree is where the files are, or empty when there are none. Only an index that was read
+    // with Lock can be saved. No other process can change the file from then on until it is saved
+    // or the object goes away.
+    constructor Create(const APath, AWorkTree: string; Lock: Boolean = False);
     destructor Destroy; override;
+    // Writes the file and gives the lock back
     procedure Save;
+    // For an index without a lock in which only the states of files were refreshed. Does nothing
+    // when the file is locked or has changed since it was read.
+    procedure SaveRefreshed;
     function TryGet(const Path: string; out Entry: TIndexEntry): Boolean;
     function TryGetStage(const Path: string; Stage: Integer; out Entry: TIndexEntry): Boolean;
     // Whether the path has an entry of any stage
@@ -136,16 +146,19 @@ begin
   Result := Path + #0 + Stage.ToString;
 end;
 
-constructor TIndex.Create(const APath, AWorkTree: string);
+constructor TIndex.Create(const APath, AWorkTree: string; Lock: Boolean);
 begin
   inherited Create;
   FPath := APath;
   FWorkTree := AWorkTree;
   FMap := TDictionary<string, TIndexEntry>.Create;
   FIsSorted := True;
+  // Before the file is read
+  if Lock then
+    FLock := TLockFile.Create(APath);
   if FileExists(APath) then
   begin
-    FModified := StateOf(APath).Modified;
+    FState := StateOf(APath);
     Parse(ReadFile(APath));
   end;
 end;
@@ -221,7 +234,7 @@ end;
 // (Documentation/technical/racy-git), its size is then written as 0.
 function TIndex.MayHideChange(const Entry: TIndexEntry): Boolean;
 begin
-  if Entry.Fresh or (Entry.Stage > 0) or (Entry.Size = 0) or (FModified = 0) or
+  if Entry.Fresh or (Entry.Stage > 0) or (Entry.Size = 0) or (FState.Modified = 0) or
       (FWorkTree = '') or not IsRacy(Entry) then
     Exit(False);
   var State := StateOf(JoinPath(FWorkTree, Entry.Path));
@@ -231,7 +244,7 @@ begin
   Result := HashObject(TObjectKind.Blob, ReadFile(JoinPath(FWorkTree, Entry.Path))) <> Entry.Id;
 end;
 
-procedure TIndex.Save;
+function TIndex.ToBytes: TBytes;
 begin
   var Target := TByteBuilder.Create;
   var Items := Entries;
@@ -284,8 +297,35 @@ begin
   var Hash := THashSHA1.Create;
   Hash.Update(Target.ToBytes);
   Target.Add(Hash.HashAsBytes);
-  TLockFile.Create(FPath).Commit(Target.ToBytes);
-  FModified := StateOf(FPath).Modified;
+  Result := Target.ToBytes;
+end;
+
+procedure TIndex.Save;
+begin
+  if FLock = nil then
+    raise EPit.Create('BUG: the index is saved without the lock it was read with');
+  FState := FLock.Commit(ToBytes);
+  FLock := nil;
+end;
+
+procedure TIndex.SaveRefreshed;
+begin
+  // The owner of the lock saves it, or has a reason not to
+  if FLock <> nil then
+    Exit;
+  try
+    var Lock := TLockFile.Create(FPath);
+    var State := StateOf(FPath);
+    if (State.Exists = FState.Exists) and (State.Inode = FState.Inode) and
+        (State.Size = FState.Size) and (State.Modified = FState.Modified) then
+      FState := Lock.Commit(ToBytes);
+  except
+    // Only a cache: another process may hold the lock, or the directory may be read-only
+    on EPit do
+      Exit;
+    on EInOutError do
+      Exit;
+  end;
 end;
 
 function TIndex.GetEntries: TArray<TIndexEntry>;
@@ -451,7 +491,7 @@ end;
 
 function TIndex.IsRacy(const Entry: TIndexEntry): Boolean;
 begin
-  var Written := FModified div Second;
+  var Written := FState.Modified div Second;
   Result := (Entry.Modified div Second >= Written) or (Int64(Entry.ChangedSeconds) >= Written);
 end;
 
