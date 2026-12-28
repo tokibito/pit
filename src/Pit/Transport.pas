@@ -11,6 +11,7 @@ uses
   Pit.Negotiation,
   Pit.Oid,
   Pit.Packets,
+  Pit.Repo,
   System.SysUtils;
 
 type
@@ -97,6 +98,8 @@ type
     // As the user gave it
     Url: string;
     Options: TRemoteOptions;
+    // Where fetched objects go to, for bundles
+    Repo: TRepo;
     // The branch HEAD stands for, also when it has no commit yet
     HeadTarget: string;
     // The boundary of the history on the other side, when it has one
@@ -104,11 +107,14 @@ type
     function HasCapability(const Name: string): Boolean;
     function SupportsFilter: Boolean;
     // Prefixes tells which ones are of interest; the others can be missing. Nil for all
-    function ListRefs(ForPush: Boolean; const Prefixes: TArray<string>): TArray<TRemoteRef>;
+    function ListRefs(
+      ForPush: Boolean;
+      const Prefixes: TArray<string>
+    ): TArray<TRemoteRef>; virtual;
     // A pack with what is reachable from Wants
-    function Fetch(var Request: TFetchRequest): TBytes;
+    function Fetch(var Request: TFetchRequest): TBytes; virtual;
     // Fills in the failures
-    procedure Push(var Request: TPushRequest);
+    procedure Push(var Request: TPushRequest); virtual;
     // Ends the connection
     procedure Close; virtual;
   end;
@@ -124,12 +130,12 @@ function OpenRemote(
 implementation
 
 uses
+  Pit.Bundles,
   Pit.Credentials,
   Pit.Files,
   Pit.Objects,
   Pit.Output,
   Pit.Platform,
-  Pit.Repo,
   Pit.Serving,
   Pit.Urls,
   Puy.Console,
@@ -1484,6 +1490,65 @@ begin
   Result := TPacketReader.CreateFromBytes(Target.ToBytes);
 end;
 
+{ A bundle }
+
+type
+  TBundleRemote = class(TRemote)
+  private
+    FBundle: TBundle;
+  protected
+    function Open(const Service: string): TPacketReader; override;
+    function Exchange(const Service: string; const Body: TBytes): TPacketReader; override;
+  public
+    function ListRefs(
+      ForPush: Boolean;
+      const Prefixes: TArray<string>
+    ): TArray<TRemoteRef>; override;
+    function Fetch(var Request: TFetchRequest): TBytes; override;
+  end;
+
+function TBundleRemote.Open(const Service: string): TPacketReader;
+begin
+  raise EPit.CreateError('failed to push some refs to ''' + PublicUrl(Url) + '''');
+end;
+
+function TBundleRemote.Exchange(const Service: string; const Body: TBytes): TPacketReader;
+begin
+  Result := Open(Service);
+end;
+
+function TBundleRemote.ListRefs(
+  ForPush: Boolean;
+  const Prefixes: TArray<string>
+): TArray<TRemoteRef>;
+begin
+  if ForPush then
+    Open('');
+  Result := [];
+  // git has the last one first
+  for var I := High(FBundle.Refs) downto 0 do
+  begin
+    var Item := Default(TRemoteRef);
+    Item.Name := FBundle.Refs[I].Name;
+    Item.Id := FBundle.Refs[I].Id;
+    Result := Result + [Item];
+  end;
+end;
+
+function TBundleRemote.Fetch(var Request: TFetchRequest): TBytes;
+begin
+  if Length(FBundle.Prerequisites) > 0 then
+  begin
+    var Missing := FBundle.Missing(Repo);
+    if Length(Missing) > 0 then
+    begin
+      FBundle.TellMissing(Missing);
+      raise EPit.Create('remote transport reported error');
+    end;
+  end;
+  Result := FBundle.Pack;
+end;
+
 // protocol.allow and GIT_ALLOW_PROTOCOL
 procedure CheckAllowed(const Config: TConfig; const Name: string);
 begin
@@ -1546,7 +1611,14 @@ begin
   end;
   CheckAllowed(Config, 'file');
   var Path := JoinPath(Directory, Location.Path);
-  // Commands of other programs would be asked for the same directory
+  if TBundle.IsBundle(Path) then
+  begin
+    var Bundle := TBundleRemote.Create;
+    Bundle.Url := Url;
+    Bundle.Options := Options;
+    Bundle.FBundle := TBundle.Create(ReadFile(Path), Location.Path);
+    Exit(Bundle);
+  end;
   var Repo: TRepo := nil;
   try
     Repo := OpenServed(Path, False);

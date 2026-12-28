@@ -16,6 +16,7 @@ uses
   Pit.Base,
   Pit.Basic,
   Pit.Branches,
+  Pit.Bundles,
   Pit.Command,
   Pit.Credentials,
   Pit.Files,
@@ -40,6 +41,7 @@ begin
   RegisterPromisors;
   RegisterCredentials;
   RegisterServing;
+  RegisterBundles;
   RegisterMaintenance;
   RegisterPlumbing;
 end;

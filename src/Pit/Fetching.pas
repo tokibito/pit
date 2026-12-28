@@ -116,10 +116,7 @@ begin
     if not TryStrToInt(Args.Get('depth'), Result.Depth) or (Result.Depth < 1) then
       raise EPit.CreateFmt('depth %s is not a positive number', [Args.Get('depth')]);
   if Args.Has('shallow-since') then
-  begin
-    var Words := ParseDate(Args.Get('shallow-since')).Split([' ']);
-    Result.Since := StrToInt64Def(Words[0], 0);
-  end;
+    Result.Since := SecondsAgo(Args.Get('shallow-since'));
   Result.ExcludedRefs := Args.GetAll('shallow-exclude');
 end;
 
@@ -285,6 +282,7 @@ begin
     Request.ExcludedRefs := Download.Limit.ExcludedRefs;
     Request.Filter := Download.Filter;
     Request.WantsTags := True;
+    Download.Remote.Repo := Repo;
     var Pack := Download.Remote.Fetch(Request);
     if Download.RejectsShallow and not Download.Limit.IsSet and
         (Length(Request.NewShallow) > 0) then
@@ -315,12 +313,14 @@ begin
     for var Id in Request.Wants do
       if not TArray.Contains<TOid>(Download.Refused, Id) then
         Taken := Taken + [Id];
+    // Into an empty repository the pack was made for exactly this. Looking at all of its trees
+    // would take as long as half of the clone.
     var Connection := CheckConnected(
       Repo.Objects,
       Taken,
       Tips.ToArray,
       [],
-      not Download.IsPromisor
+      not Download.IsPromisor and (Tips.Count > 0)
     );
     if not Connection.IsComplete then
       raise EPit.CreateFmt(

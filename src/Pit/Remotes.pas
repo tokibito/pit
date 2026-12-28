@@ -1434,6 +1434,15 @@ begin
       Global.Get('init.defaultbranch', 'master')
     );
     var RemoteHead := HeadBranch;
+    // The other side has no HEAD at all, as a bundle of one branch
+    if HeadBranch = '' then
+      for var Item in Refs do
+        if HeadId.IsZero and
+            (Item.Name = 'refs/heads/' + Global.Get('init.defaultbranch', 'master')) then
+        begin
+          HeadBranch := Item.Name;
+          HeadId := Item.Id;
+        end;
     if Args.Has('branch') then
     begin
       var Found := False;
@@ -1646,7 +1655,13 @@ begin
     end;
     if HeadId.IsZero then
     begin
-      Note('warning: remote HEAD refers to nonexistent ref, unable to checkout.');
+      Note('warning: remote HEAD refers to nonexistent ref, unable to checkout');
+      SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.remote', OriginName);
+      SetConfigValue(
+        ConfigPath,
+        'branch.' + DefaultBranch + '.merge',
+        'refs/heads/' + DefaultBranch
+      );
       Exit;
     end;
     var Commit := Repo.Objects.Peel(HeadId, TObjectKind.Commit);
