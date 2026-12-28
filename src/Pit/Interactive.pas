@@ -68,6 +68,21 @@ function RunResetPatch(
 // A line of the standard input. Returns False at its end
 function ReadAnswer(out Line: string): Boolean;
 
+const
+  ChoiceHelp = 'Prompt help:'#10'1          - select a single item'#10 +
+      '3-5        - select a range of items'#10'2-3,6-9    - select multiple ranges'#10 +
+      'foo        - select item based on unique prefix'#10 +
+      '-...       - unselect specified items'#10'*          - choose all items'#10 +
+      '           - (empty) finish selecting'#10;
+
+// Changes what is chosen from a list by an answer such as `1-3 5 -2` or `*`. Returns whether it
+// was all of them.
+function MarkChosen(
+  const Line: string;
+  const Names: TArray<string>;
+  var Chosen: TArray<Boolean>
+): Boolean;
+
 implementation
 
 uses
@@ -1256,6 +1271,62 @@ begin
   end;
 end;
 
+function MarkChosen(
+  const Line: string;
+  const Names: TArray<string>;
+  var Chosen: TArray<Boolean>
+): Boolean;
+begin
+  Result := False;
+  for var Item in Line.Split([' ', ',', #9]) do
+  begin
+    var Word := Item;
+    if Word = '' then
+      Continue;
+    var Wanted := not Word.StartsWith('-');
+    if not Wanted then
+      Word := Word.Substring(1);
+    var First := -1;
+    var Last := -1;
+    if Word = '*' then
+    begin
+      First := 0;
+      Last := High(Names);
+      Result := Wanted;
+    end
+    else
+    begin
+      var Ends := Word.Split(['-']);
+      if IsDigits(Ends[0]) and (Ends[0] <> '') and
+          ((Length(Ends) = 1) or
+          (Length(Ends) = 2) and ((Ends[1] = '') or IsDigits(Ends[1]))) then
+      begin
+        First := StrToIntDef(Ends[0], 0) - 1;
+        Last := First;
+        if Length(Ends) = 2 then
+          Last := StrToIntDef(Ends[1], Length(Names)) - 1;
+        if Last > High(Names) then
+          Last := High(Names);
+      end
+      else
+        for var I := 0 to High(Names) do
+          if (KeyLength(Names, I) > 0) and (Length(Word) >= KeyLength(Names, I)) and
+              Names[I].StartsWith(Word) then
+          begin
+            First := I;
+            Last := I;
+          end;
+    end;
+    if (First < 0) or (First > High(Names)) or (Last < First) then
+    begin
+      Note('Huh (' + Word + ')?');
+      Continue;
+    end;
+    for var I := First to Last do
+      Chosen[I] := Wanted;
+  end;
+end;
+
 function TMenu.Choose(
   const Items: TArray<TMenuItem>;
   const Prompt: string;
@@ -1283,64 +1354,10 @@ begin
       Break;
     if Line = '?' then
     begin
-      Emit(
-        'Prompt help:'#10'1          - select a single item'#10 +
-            '3-5        - select a range of items'#10 +
-            '2-3,6-9    - select multiple ranges'#10 +
-            'foo        - select item based on unique prefix'#10 +
-            '-...       - unselect specified items'#10 +
-            '*          - choose all items'#10'           - (empty) finish selecting'#10
-      );
+      Emit(ChoiceHelp);
       Continue;
     end;
-    var IsAll := False;
-    for var Item in Line.Split([' ', ',', #9]) do
-    begin
-      var Word := Item;
-      if Word = '' then
-        Continue;
-      var Wanted := not Word.StartsWith('-');
-      if not Wanted then
-        Word := Word.Substring(1);
-      var First := -1;
-      var Last := -1;
-      if Word = '*' then
-      begin
-        First := 0;
-        Last := High(Items);
-        IsAll := Wanted;
-      end
-      else
-      begin
-        var Ends := Word.Split(['-']);
-        if IsDigits(Ends[0]) and (Ends[0] <> '') and
-            ((Length(Ends) = 1) or
-            (Length(Ends) = 2) and ((Ends[1] = '') or IsDigits(Ends[1]))) then
-        begin
-          First := StrToIntDef(Ends[0], 0) - 1;
-          Last := First;
-          if Length(Ends) = 2 then
-            Last := StrToIntDef(Ends[1], Length(Items)) - 1;
-          if Last > High(Items) then
-            Last := High(Items);
-        end
-        else
-          for var I := 0 to High(Names) do
-            if (KeyLength(Names, I) > 0) and (Length(Word) >= KeyLength(Names, I)) and
-                Names[I].StartsWith(Word) then
-            begin
-              First := I;
-              Last := I;
-            end;
-      end;
-      if (First < 0) or (First > High(Items)) or (Last < First) then
-      begin
-        Note('Huh (' + Word + ')?');
-        Continue;
-      end;
-      for var I := First to Last do
-        Chosen[I] := Wanted;
-    end;
+    var IsAll := MarkChosen(Line, Names, Chosen);
     if IsAll or AtOnce then
       Break;
   end;

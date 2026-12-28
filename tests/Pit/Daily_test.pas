@@ -224,6 +224,28 @@ begin
   end;
 end;
 
+[Test]
+procedure AsksWhatToClean;
+begin
+  var Inputs: TArray<string> := [
+    'c'#10,
+    'z'#10#10'h'#10'q'#10,
+    '4'#10'y'#10'n'#10#10'yes'#10,
+    '2'#10'u long*'#10#10'1'#10,
+    '3'#10'?'#10'1-3 -2'#10#10'c'#10,
+    'f'#10'*'#10
+  ];
+  for var Input in Inputs do
+  begin
+    var Pair := TPair.Create;
+    Pair.Script('write a a'#10'git add a'#10'git commit -m one');
+    var Names: TArray<string> := ['u', 'v', 'd/x', 'a long name'];
+    for var Name in Names do
+      Pair.Write(Name, 'x');
+    Answer(Pair, ['clean', '-d', '-i'], Input);
+  end;
+end;
+
 { Hunks }
 
 [Test]

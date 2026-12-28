@@ -1968,6 +1968,8 @@ begin
     if not Repo.Refs.Exists(Start.Branch) then
       Start.Branch := '';
   end;
+  if Start.Head.IsZero then
+    raise EPit.Create('Could not resolve HEAD to a commit');
   Start.Todo.CurrentBranch := Start.Branch;
 
   Start.OntoName := Args.Get('onto', UpstreamName);

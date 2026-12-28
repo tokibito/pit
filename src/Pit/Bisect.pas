@@ -348,6 +348,8 @@ begin
       Break;
   end;
 
+  if FRepo.HeadCommit.IsZero then
+    raise EPit.CreateError('bad HEAD - I need a HEAD');
   // Where to go back to: the first start counts when there was one
   var Place := '';
   if IsActive then
@@ -359,8 +361,6 @@ begin
   end
   else if FRepo.Refs.HeadBranch <> '' then
     Place := ShortRefName(FRepo.Refs.HeadBranch)
-  else if FRepo.HeadCommit.IsZero then
-    raise EPit.CreateError('bad HEAD - I need a HEAD')
   else
     Place := FRepo.HeadCommit.ToHex;
   CheckTerm(Good);

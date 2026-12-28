@@ -14,11 +14,13 @@ uses
   Pit.Files,
   Pit.Ignore,
   Pit.Index,
+  Pit.Interactive,
   Pit.Objects,
   Pit.Output,
   Pit.PathSpec,
   Pit.Repo,
   System.Generics.Collections,
+  System.Math,
   System.SysUtils;
 
 type
@@ -49,6 +51,7 @@ type
       const Paths: TArray<string>;
       const Excluded: TArray<string>
     );
+    function HasTracked(const Directory: string): Boolean;
     // Directories have a `/` at the end
     procedure Collect(const Directory: string; const Found: TVec<string>);
     // Returns False when something could not be deleted
@@ -142,6 +145,11 @@ begin
       AnyKept := True;
   end;
   Result := not AnyKept and (AnyGone or not OnlyIgnored);
+end;
+
+function TCleaner.HasTracked(const Directory: string): Boolean;
+begin
+  Result := FIndex.HasBelow(Directory);
 end;
 
 procedure TCleaner.Collect(const Directory: string; const Found: TVec<string>);
@@ -279,18 +287,220 @@ begin
   Report('Would remove', 'Removing', Path);
 end;
 
+{ The menu of -i }
+
+const
+  ScreenWidth = 80;
+
+// Shows short texts next to each other. ByRows is the order of a menu
+procedure ShowColumns(const Items: TArray<string>; ByRows: Boolean);
+begin
+  var Width := 0;
+  for var Item in Items do
+    Width := Max(Width, Length(Item) + 2);
+  if Width = 0 then
+    Exit;
+  var Columns := Max(1, (ScreenWidth - 2) div Width);
+  var Rows := (Length(Items) + Columns - 1) div Columns;
+  for var Row := 0 to Rows - 1 do
+  begin
+    var Line := '  ';
+    for var Column := 0 to Columns - 1 do
+    begin
+      var At := Column * Rows + Row;
+      if ByRows then
+        At := Row * Columns + Column;
+      if At <= High(Items) then
+        Line := Line + Items[At].PadRight(Width);
+    end;
+    EmitLine(Line.TrimRight([' ']));
+  end;
+end;
+
+procedure ShowChoices(const Names: TArray<string>; const Chosen: TArray<Boolean>);
+begin
+  var Items: TArray<string> := [];
+  for var I := 0 to High(Names) do
+  begin
+    var Mark := ' ';
+    if Chosen[I] then
+      Mark := '*';
+    Items := Items + [Mark + (I + 1).ToString.PadLeft(2) + ': ' + Names[I]];
+  end;
+  ShowColumns(Items, True);
+end;
+
+// Lets the user choose what goes. Returns False when nothing is to be done
+function AskWhat(const Repo: TRepo; var Paths: TArray<string>): Boolean;
+const
+  Commands: array[0..5] of string = (
+    'clean',
+    'filter by pattern',
+    'select by numbers',
+    'ask each',
+    'quit',
+    'help'
+  );
+begin
+  var Left := Paths;
+  var Shown: TFunc<TArray<string>> :=
+      function: TArray<string>
+      begin
+        Result := [];
+        for var Path in Left do
+          Result := Result + [QuotePath(RelativeTo(Repo.Prefix, Path))];
+      end;
+  var ShowsList := True;
+  while True do
+  begin
+    if Length(Left) = 0 then
+    begin
+      EmitLine('No more files to clean, exiting.');
+      Exit(False);
+    end;
+    if ShowsList then
+    begin
+      if Length(Left) = 1 then
+        EmitLine('Would remove the following item:')
+      else
+        EmitLine('Would remove the following items:');
+      ShowColumns(Shown(), False);
+    end;
+    ShowsList := True;
+    EmitLine('*** Commands ***');
+    var Names: TArray<string> := [];
+    for var Name in Commands do
+      Names := Names + [Name];
+    var None: TArray<Boolean>;
+    SetLength(None, Length(Names));
+    ShowChoices(Names, None);
+    Emit('What now> ');
+    var Line := '';
+    if not ReadAnswer(Line) then
+      Line := 'quit';
+    Line := Line.Trim;
+    if Line = '' then
+    begin
+      ShowsList := False;
+      Continue;
+    end;
+    var Choice := StrToIntDef(Line, 0) - 1;
+    if not IsDigits(Line) then
+      for var I := 0 to High(Names) do
+        if Names[I].StartsWith(Line) then
+          Choice := I;
+    case Choice of
+      0:
+      begin
+        Paths := Left;
+        Exit(True);
+      end;
+      1:
+        while Length(Left) > 0 do
+        begin
+          ShowColumns(Shown(), False);
+          Emit('Input ignore patterns>> ');
+          if not ReadAnswer(Line) or (Line.Trim = '') then
+            Break;
+          var Rules: TArray<TIgnoreRule> := [];
+          for var Word in Line.Split([' ', #9]) do
+            Rules := Rules + ParseIgnoreRules(Word);
+          var Rest: TArray<string> := [];
+          for var Path in Left do
+          begin
+            var Name := Path.TrimRight(['/']);
+            var IsOut := False;
+            for var Rule in Rules do
+              if Rule.Matches(Name, NameOf(Name), Path.EndsWith('/')) then
+                IsOut := not Rule.Negated;
+            if not IsOut then
+              Rest := Rest + [Path];
+          end;
+          Left := Rest;
+        end;
+      2:
+      begin
+        var Chosen: TArray<Boolean>;
+        SetLength(Chosen, Length(Left));
+        while True do
+        begin
+          ShowChoices(Shown(), Chosen);
+          Emit('Select items to delete>> ');
+          if not ReadAnswer(Line) then
+          begin
+            // Nothing is chosen without an end
+            for var I := 0 to High(Chosen) do
+              Chosen[I] := False;
+            Break;
+          end;
+          if Line.Trim = '' then
+            Break;
+          if Line.Trim = '?' then
+            Emit(ChoiceHelp)
+          else
+            MarkChosen(Line, Shown(), Chosen);
+        end;
+        var Rest: TArray<string> := [];
+        for var I := 0 to High(Left) do
+          if Chosen[I] then
+            Rest := Rest + [Left[I]];
+        Left := Rest;
+      end;
+      3:
+      begin
+        var Rest: TArray<string> := [];
+        var IsOver := False;
+        for var Path in Left do
+        begin
+          if IsOver then
+            Break;
+          Emit('Remove ' + QuotePath(RelativeTo(Repo.Prefix, Path)) + ' [y/N]? ');
+          if not ReadAnswer(Line) then
+          begin
+            EmitLine('');
+            IsOver := True;
+          end
+          else if (Line.Trim <> '') and 'yes'.StartsWith(Line.Trim.ToLower) then
+            Rest := Rest + [Path];
+        end;
+        Paths := Rest;
+        Exit(True);
+      end;
+      4:
+      begin
+        EmitLine('Bye.');
+        Exit(False);
+      end;
+      5:
+        Emit(
+          'clean               - start cleaning'#10 +
+              'filter by pattern   - exclude items from deletion'#10 +
+              'select by numbers   - select items to be deleted by numbers'#10 +
+              'ask each            - confirm each deletion (like "rm -i")'#10 +
+              'quit                - stop cleaning'#10'help                - this screen'#10 +
+              '?                   - help for prompt selection'#10
+        );
+    else
+      Note('Huh (' + Line + ')?');
+      ShowsList := False;
+    end;
+  end;
+  Result := False;
+end;
+
 function RunClean(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'n|dry-run f|force d x X e|exclude= q|quiet'
+    'n|dry-run f|force d x X e|exclude= q|quiet i|interactive'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var DryRun := Args.Has('dry-run');
   if Args.Has('x') and Args.Has('X') then
     raise EPit.Create('-x and -X cannot be used together');
-  if not DryRun and not Args.Has('force') and Repo.Config.GetBool('clean.requireforce', True) then
+  if not DryRun and not Args.Has('force') and not Args.Has('interactive') and
+      Repo.Config.GetBool('clean.requireforce', True) then
     if Repo.Config.Get('clean.requireforce') <> '' then
       raise EPit.Create(
         'clean.requireForce set to true and neither -i, -n, nor -f given; refusing to clean'
@@ -309,10 +519,14 @@ begin
   var Start := Repo.Prefix.TrimRight(['/']);
   if Length(Args.All) > 0 then
     Start := '';
-  Cleaner.Collect(Start, Found);
+  // A directory without tracked files is itself one that only goes with -d
+  if (Start = '') or Cleaner.Directories or Cleaner.HasTracked(Start) then
+    Cleaner.Collect(Start, Found);
   var Paths := Found.ToArray;
   TArray.Sort<string>(Paths);
   Result := 0;
+  if Args.Has('interactive') and (Length(Paths) > 0) and not AskWhat(Repo, Paths) then
+    Exit;
   for var Path in Paths do
     if not Cleaner.Delete(Path, DryRun, Args.Has('quiet')) then
       Result := 1;
