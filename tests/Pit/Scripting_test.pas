@@ -158,6 +158,9 @@ begin
         'ls-tree --name-only -z HEAD'#10'ls-tree HEAD a/'#10'-C a ls-tree HEAD'#10 +
         '-C a ls-tree --full-tree HEAD'#10'ls-tree --format=%(path):%(objectsize:padded) HEAD'
   );
+  // A directory in the place of a file, and the other way round
+  Pair.Script('rm top'#10'mkdir top'#10'write top/new n\n'#10'rm a'#10'write a file\n');
+  Look(Pair, 'ls-files -o -m -d -t'#10'ls-files -k'#10'ls-files -o --directory');
 end;
 
 [Test]

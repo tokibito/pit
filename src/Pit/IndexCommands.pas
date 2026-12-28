@@ -306,7 +306,10 @@ begin
       Walk(Path, IsIgnored);
       Continue;
     end;
-    if FIndex.Contains(Path) then
+    // A submodule. A directory in the place of a tracked file is looked into, but it has no entry
+    // of its own
+    var Tracked: TIndexEntry;
+    if FIndex.TryGet(Path, Tracked) and (AsDirectories or (Tracked.Mode = ModeSubmodule)) then
       Continue;
     if IsIgnored and not ShowIgnored then
       Continue;
