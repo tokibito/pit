@@ -754,7 +754,11 @@ begin
   if Host.Contains(':') and not Host.EndsWith(']') then
     Host := Host.Substring(0, Host.LastIndexOf(':'));
   var Words: TArray<string> := [];
-  for var Word in ReadText(Path).Replace(#13, ' ').Replace(NewLine, ' ').Replace(#9, ' ').Split([' ']) do
+  for var Word in ReadText(Path)
+      .Replace(#13, ' ')
+      .Replace(NewLine, ' ')
+      .Replace(#9, ' ')
+      .Split([' ']) do
     if Word <> '' then
       Words := Words + [Word];
   var IsHere := False;
@@ -1335,7 +1339,12 @@ begin
       var Probe: TArray<string> := ['-G', Location.Host];
       Variant := 'simple';
       try
-        if Make(Probe).Stdin(TStdio.Null).Stdout(TStdio.Null).Stderr(TStdio.Null).Status.Success then
+        if Make(Probe)
+            .Stdin(TStdio.Null)
+            .Stdout(TStdio.Null)
+            .Stderr(TStdio.Null)
+            .Status
+            .Success then
           Variant := 'ssh';
       except
         on E: EInOutError do

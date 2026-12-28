@@ -118,8 +118,8 @@ type
     procedure Prefetch(const Ids: TArray<TOid>);
     function IsShallow(const Id: TOid): Boolean;
     function ShallowIds: TArray<TOid>;
-    // Writes the file `shallow`, or removes it when there are none
-    procedure SetShallow(const Ids: TArray<TOid>);
+    // Changes the file `shallow`, which goes away when nothing is left
+    procedure UpdateShallow(const Added, Removed: TArray<TOid>);
     function PathOfLoose(const Id: TOid): string;
     property Directory: string read FDirectory;
     // Without those of the alternates
@@ -510,13 +510,25 @@ begin
   TArray.Sort<TOid>(Result);
 end;
 
-procedure TObjectStore.SetShallow(const Ids: TArray<TOid>);
+procedure TObjectStore.UpdateShallow(const Added, Removed: TArray<TOid>);
+const
+  Timeout = 1000;
 begin
-  var Lock := TLockFile.Create(FShallowPath, 1000);
+  if (Length(Added) = 0) and (Length(Removed) = 0) then
+    Exit;
+  var Lock := TLockFile.Create(FShallowPath, Timeout);
+  // Another process may have changed it
+  if FShallow <> nil then
+    FShallow.Free;
+  FShallow := nil;
+  var Kept := GetShallow;
+  for var Id in Removed do
+    Kept.Remove(Id);
+  for var Id in Added do
+    Kept.Add(Id);
   var Lines: TArray<string> := [];
-  for var Id in Ids do
+  for var Id in ShallowIds do
     Lines := Lines + [Id.ToHex];
-  TArray.Sort<string>(Lines);
   if Length(Lines) = 0 then
   begin
     RemoveFile(FShallowPath);
@@ -524,9 +536,6 @@ begin
   end
   else
     Lock.Commit(BytesOf(string.Join(NewLine, Lines) + NewLine));
-  if FShallow <> nil then
-    FShallow.Free;
-  FShallow := nil;
   // They have other parents now
   FCommits.Clear;
 end;

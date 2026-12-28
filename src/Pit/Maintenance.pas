@@ -202,12 +202,11 @@ begin
     Exit;
   DropCaches(Repo);
   // The boundary of a shallow history only has commits that are here
-  var Boundary: TArray<TOid> := [];
+  var Gone: TArray<TOid> := [];
   for var Id in Repo.Objects.ShallowIds do
-    if Repo.Objects.Exists(Id) then
-      Boundary := Boundary + [Id];
-  if Length(Boundary) < Length(Repo.Objects.ShallowIds) then
-    Repo.Objects.SetShallow(Boundary);
+    if not Repo.Objects.Exists(Id) then
+      Gone := Gone + [Id];
+  Repo.Objects.UpdateShallow([], Gone);
 end;
 
 procedure Repack(

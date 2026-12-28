@@ -1753,7 +1753,12 @@ type
     FItems: TVec<TPushItem>;
     FUrl: string;
     procedure Fail(const Message: string);
-    procedure Add(const SourceText, SourceName: string; const NewId: TOid; const Target: string; Force: Boolean);
+    procedure Add(
+      const SourceText, SourceName: string;
+      const NewId: TOid;
+      const Target: string;
+      Force: Boolean
+    );
     procedure AddSpec(const Spec: TRefSpec);
     procedure AddMatching(const Spec: TRefSpec);
     procedure AddFollowingTags;
@@ -2427,8 +2432,10 @@ begin
       var Merge := ShortRefName(Item.Update.Name);
       if FOptions.DryRun then
       begin
-        EmitLine('Would set upstream of ''' + Name + ''' to ''' + Merge + ''' of ''' +
-            FOptions.Settings.Name + '''');
+        EmitLine(
+          'Would set upstream of ''' + Name + ''' to ''' + Merge + ''' of ''' +
+              FOptions.Settings.Name + ''''
+        );
         Continue;
       end;
       SetConfigValue(

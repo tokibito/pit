@@ -196,7 +196,10 @@ begin
   end;
   if Args.Has('e') then
   begin
-    if not Repo.Objects.Exists(Id) then
+    // In a partial clone this gets it
+    var Kind: TObjectKind;
+    var Size: Integer;
+    if not Repo.Objects.TryHead(Id, Kind, Size) then
       Exit(1);
     Exit;
   end;

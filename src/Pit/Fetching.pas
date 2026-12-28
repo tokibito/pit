@@ -80,6 +80,7 @@ uses
   Pit.Refs,
   Pit.Revisions,
   Pit.Serving,
+  Pit.Urls,
   Pit.Wild,
   Puy.Console,
   System.Generics.Collections,
@@ -172,7 +173,7 @@ begin
   for var Id in Ids do
     if Tips.Contains(Id) then
       Result.Add(Id)
-    // It may be left over from something that is gone, and lack what it refers to
+      // It may be left over from something that is gone, and lack what it refers to
     else if Repo.Objects.Exists(Id) then
       Doubtful := Doubtful + [Id];
   if Length(Doubtful) = 0 then
@@ -226,18 +227,6 @@ begin
     if Repo.Objects.TryPeel(Tip, TObjectKind.Commit, Id) then
       Result.AddTip(Id);
   end;
-end;
-
-procedure UpdateShallow(const Repo: TRepo; const Request: TFetchRequest);
-begin
-  if (Length(Request.NewShallow) = 0) and (Length(Request.Unshallow) = 0) then
-    Exit;
-  var Kept: TArray<TOid> := [];
-  for var Id in Repo.Objects.ShallowIds do
-    if not TArray.Contains<TOid>(Request.Unshallow, Id) and
-        not TArray.Contains<TOid>(Request.NewShallow, Id) then
-      Kept := Kept + [Id];
-  Repo.Objects.SetShallow(Kept + Request.NewShallow);
 end;
 
 function Run(const Repo: TRepo; var Download: TDownload): Boolean;
@@ -294,7 +283,7 @@ begin
     else if BE32(Pack, 8) > 0 then
       StorePack(Repo, Pack, 'fetch');
     if Download.Limit.IsSet or Download.TakesShallow then
-      UpdateShallow(Repo, Request)
+      Repo.Objects.UpdateShallow(Request.NewShallow, Request.Unshallow)
     else if Length(Request.NewShallow) > 0 then
       // The other side is shallow itself: only what does not need its boundary is taken
       for var Id in Request.Wants do
@@ -325,7 +314,7 @@ begin
     if not Connection.IsComplete then
       raise EPit.CreateFmt(
         '%s did not send all necessary objects'#10'fatal: missing %s',
-        [Download.Remote.Url, Connection.Missing.ToHex]
+        [PublicUrl(Download.Remote.Url), Connection.Missing.ToHex]
       );
   finally
     Tips.Free;

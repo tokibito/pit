@@ -397,9 +397,13 @@ begin
           Result := Result + [ShortRefName(Item.Name)];
 end;
 
-function Ask(const Context: TContext; const Settings: TRemoteSettings; out Refs: TArray<
-  TRemoteRef
->): TRemote;
+function Ask(
+  const Context: TContext;
+  const Settings: TRemoteSettings;
+  out Refs: TArray<
+    TRemoteRef
+  >
+): TRemote;
 begin
   Result := OpenForFetch(
     Context.Repo,
@@ -623,14 +627,12 @@ begin
               Status := '(fast-forwardable)'
             else
               Status := '(local out of date)';
-        Table.Add(
-          [
-            ShortRefName(Local.Name),
-            IfThen(Force, 'forces to', 'pushes to'),
-            ShortRefName(Target),
-            Status
-          ]
-        );
+        Table.Add([
+          ShortRefName(Local.Name),
+          IfThen(Force, 'forces to', 'pushes to'),
+          ShortRefName(Target),
+          Status
+        ]);
       end;
   if Length(Specs) = 0 then
     Specs := [TRefSpec.Parse(':')];
@@ -702,12 +704,10 @@ begin
       if Repo.Refs.Exists(Target) then
         Branches.Add([ShortRefName(Item.Name), 'tracked'])
       else
-        Branches.Add(
-          [
-            ShortRefName(Item.Name),
-            'new (next fetch will store in remotes/' + Name + ')'
-          ]
-        );
+        Branches.Add([
+          ShortRefName(Item.Name),
+          'new (next fetch will store in remotes/' + Name + ')'
+        ]);
     end;
     for var Item in StaleRefs(Repo, Settings, Refs) do
       Branches.Add([Item.Name, 'stale (use ''git remote prune'' to remove)']);
@@ -989,7 +989,7 @@ begin
   var Refs := Remote.ListRefs(False, Prefixes);
   Remote.Close;
   if (Length(Names) = 0) and not Args.Has('quiet') then
-    Note('From ' + Settings.Url);
+    Note('From ' + PublicUrl(Settings.Url));
 
   var Lines := TVec<TRemoteRef>.Create;
   for var Item in Refs do

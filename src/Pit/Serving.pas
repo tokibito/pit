@@ -1084,7 +1084,7 @@ begin
       Commands[I].Failure := 'missing necessary objects'
     else if Length(Connection.NewShallow) > 0 then
       if FRepo.Config.GetBool('receive.shallowupdate', False) then
-        FRepo.Objects.SetShallow(FRepo.Objects.ShallowIds + Connection.NewShallow)
+        FRepo.Objects.UpdateShallow(Connection.NewShallow, [])
       else
         Commands[I].Failure := 'shallow update not allowed';
   end;

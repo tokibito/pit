@@ -141,8 +141,14 @@ begin
   var Give := 'credential.helper=!f() { echo password=X; }; f';
   Same(Box, ['-c', Give, '-c', 'credential.username=bob', 'credential', 'fill'], Request);
   Same(Box, ['-c', Give, 'credential', 'fill'], Request);
-  for var Pattern in ['https://e.com', 'https://e.com/a', 'https://*.com', 'e.com',
-      'http://e.com', 'https://joe@e.com'] do
+  for var Pattern in [
+    'https://e.com',
+    'https://e.com/a',
+    'https://*.com',
+    'e.com',
+    'http://e.com',
+    'https://joe@e.com'
+  ] do
     Same(
       Box,
       [
@@ -169,7 +175,7 @@ begin
   Same(Box, ['-c', 'credential.helper=nosuch', 'credential', 'fill'], Request);
   var Full := Request +
       'username=u'#10'password=p w%'#10'password_expiry_utc=99999999999'#10 +
-          'oauth_refresh_token=t'#10'wwwauth[]=Basic realm="x"'#10;
+      'oauth_refresh_token=t'#10'wwwauth[]=Basic realm="x"'#10;
   for var Action in ['fill', 'approve', 'reject'] do
     for var KeepPath in ['true', 'false'] do
       Same(

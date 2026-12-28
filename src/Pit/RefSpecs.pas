@@ -124,7 +124,8 @@ begin
   if Star < 0 then
     Exit(Pattern = Name);
   var Tail := Pattern.Substring(Star + 1);
-  Result := (Length(Name) >= Length(Pattern) - 1) and Name.StartsWith(Pattern.Substring(0, Star)) and
+  Result := (Length(Name) >= Length(Pattern) - 1) and
+      Name.StartsWith(Pattern.Substring(0, Star)) and
       Name.EndsWith(Tail);
   if Result then
     Middle := Name.Substring(Star, Length(Name) - Star - Length(Tail));

@@ -105,25 +105,13 @@ begin
     Result := Text.Split([NewLine]);
 end;
 
-// Only the owner may read the file
-procedure WritePrivate(const Path: string; const Lines: TArray<string>);
-begin
-  MakeDirectories(ParentOf(Path));
-  var Lock := TLockFile.Create(Path, 1000);
-  var Contents: TBytes := [];
-  if Length(Lines) > 0 then
-    Contents := BytesOf(string.Join(NewLine, Lines) + NewLine);
-  if not IsWindows then
-    TFile.SetPermissions(
-      Path + '.lock',
-      [TFilePermission.fpOwnerRead, TFilePermission.fpOwnerWrite]
-    );
-  Lock.Commit(Contents);
-end;
-
 // Lines that match are replaced by Line, which goes to the start; empty to remove only
 procedure RewriteStore(const Path: string; const Wanted: TCredential; const Line: string);
+const
+  Timeout = 1000;
 begin
+  MakeDirectories(ParentOf(Path));
+  var Lock := TLockFile.Create(Path, Timeout);
   var Kept: TArray<string> := [];
   if Line <> '' then
     Kept := [Line];
@@ -133,8 +121,20 @@ begin
     if not MatchesStored(Wanted, Item, Url) then
       Kept := Kept + [Item];
   if (Line = '') and (Length(Kept) = Length(Lines)) then
+  begin
+    Lock.Release;
     Exit;
-  WritePrivate(Path, Kept);
+  end;
+  var Contents: TBytes := [];
+  if Length(Kept) > 0 then
+    Contents := BytesOf(string.Join(NewLine, Kept) + NewLine);
+  // Only the owner may read the file, already before anything is in it
+  if not IsWindows then
+    TFile.SetPermissions(
+      Path + '.lock',
+      [TFilePermission.fpOwnerRead, TFilePermission.fpOwnerWrite]
+    );
+  Lock.Commit(Contents);
 end;
 
 procedure RunStore(const Item: TCredential; const Action, Given: string);

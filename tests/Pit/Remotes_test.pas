@@ -320,8 +320,10 @@ begin
   Net.MakeSource;
   Net.Server.Password := 'me:p@ss';
   var Url := Net.Server.Url + '/p.git';
-  var Stored := Url.Replace('http://', 'http://me:p%40ss@').Replace(':' + Url.Split([':'])[2],
-    '%3a' + Url.Split([':'])[2]);
+  var Stored := Url.Replace('http://', 'http://me:p%40ss@').Replace(
+    ':' + Url.Split([':'])[2],
+    '%3a' + Url.Split([':'])[2]
+  );
   Net.Box.WriteFile('home/.git-credentials', Stored.Replace('/p.git', '') + #10);
   Must(
     Net.Box.Pit('', ['-c', 'credential.helper=store', 'clone', '-q', Url, 'p']),

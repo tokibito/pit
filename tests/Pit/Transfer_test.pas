@@ -489,7 +489,7 @@ begin
     x clone -q --depth 1 src lo
     state lo
     '''.Replace('x fetch', 'x -c protocol.version=' + Version + ' fetch')
-      .Replace('x clone', 'x -c protocol.version=' + Version + ' clone')
+        .Replace('x clone', 'x -c protocol.version=' + Version + ' clone')
   );
 end;
 
@@ -622,7 +622,7 @@ begin
     x -c protocol.allow=never ls-remote h:x
     x clone -q --depth 1 -u 'false' src up
     '''.Replace('x fetch', 'x -c protocol.version=' + Version + ' fetch')
-      .Replace('x clone', 'x -c protocol.version=' + Version + ' clone')
+        .Replace('x clone', 'x -c protocol.version=' + Version + ' clone')
   );
 end;
 
