@@ -7,6 +7,7 @@ implementation
 uses
   Pit.Harness,
   Puy.Testing,
+  System.IOUtils,
   System.SysUtils;
 
 [Test]
@@ -565,6 +566,76 @@ begin
     '''
   );
   Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
+end;
+
+[Test]
+procedure KeepsWhatStatSays;
+begin
+  // The times and numbers that git writes for the same files, so that it need not read them again
+  var Pair := TPair.Create;
+  Pair.Script(
+    '''
+    write a 1
+    write b/c 2
+    write run.sh 3
+    chmod 755 run.sh
+    '''
+  );
+  Pair.Link('a', 'link');
+  Pair.Ok('add .');
+  var Debug: TArray<string> := ['ls-files', '--debug'];
+  var Stat := Pair.Sandbox.Git('p', Debug).Output;
+  TFile.Delete(Pair.Sandbox.PathOf('p/.git/index'));
+  Pair.Sandbox.Git('p', ['add', '.']);
+  Assert(Pair.Sandbox.Git('p', Debug).Output = Stat);
+
+  // Also for files that pit has written
+  Pair.Ok('commit -m one');
+  Pair.Sandbox.Tool('rm', 'p', ['-rf', 'a', 'b', 'run.sh', 'link']);
+  Assert(Pair.Sandbox.Pit('p', ['reset', '--hard']).Code = 0);
+  Stat := Pair.Sandbox.Git('p', Debug).Output;
+  TFile.Delete(Pair.Sandbox.PathOf('p/.git/index'));
+  Pair.Sandbox.Git('p', ['add', '.']);
+  Assert(Pair.Sandbox.Git('p', Debug).Output = Stat);
+end;
+
+[Test]
+procedure NeedsNoOtherPrograms;
+begin
+  var Box := TSandbox.Create;
+  var Run: TProc<TArray<string>> :=
+      procedure(Args: TArray<string>)
+      begin
+        var Outcome := Box.Pit('r', Args);
+        Assert(Outcome.Code = 0, Outcome.Error);
+      end;
+  Box.Git('', ['init', '-q', 'r']);
+  Box.WriteFile('r/run.sh', '1');
+  Box.Tool('chmod', 'r', ['+x', 'run.sh']);
+  TFile.CreateSymLink(Box.PathOf('r/link'), 'run.sh');
+  Box.SetVariable('PATH', '/nonexistent');
+  Run(['add', '.']);
+  Run(['commit', '-m', 'one']);
+  TFile.Delete(Box.PathOf('r/run.sh'));
+  TFile.Delete(Box.PathOf('r/link'));
+  Run(['reset', '--hard']);
+  Assert('' = Box.Pit('r', ['status', '--porcelain']).Output);
+  Assert(TFilePermission.fpOwnerExecute in TFile.GetPermissions(Box.PathOf('r/run.sh')));
+  Assert('run.sh' = TFile.GetSymLinkTarget(Box.PathOf('r/link')));
+end;
+
+[Test]
+procedure RespectsTheLockOfTheIndex;
+begin
+  var Box := TSandbox.Create;
+  Box.Git('', ['init', '-q', 'r']);
+  Box.WriteFile('r/a', '1');
+  Box.WriteFile('r/.git/index.lock', 'other');
+  var Outcome := Box.Pit('r', ['add', 'a']);
+  Assert(Outcome.Code = 128);
+  Assert(Outcome.Error.Contains('index.lock'': File exists.'), Outcome.Error);
+  // The lock belongs to the other process
+  Assert('other' = Box.ReadFile('r/.git/index.lock'));
 end;
 
 end.

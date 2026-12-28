@@ -238,7 +238,6 @@ begin
     FTree.ClearWay(Change.Path);
     FIndex.Put(FTree.WriteEntry(Change.Path, Change.NewMode, Change.NewId));
   end;
-  FTree.FinishWrites;
 end;
 
 procedure TCheckout.Force(const NewTree: TOid);
@@ -275,7 +274,6 @@ begin
     FTree.ClearWay(Item.Path);
     FIndex.Put(FTree.WriteEntry(Item.Path, Item.Mode, Item.Id));
   end;
-  FTree.FinishWrites;
 end;
 
 procedure TCheckout.ResetIndex(const NewTree: TOid);

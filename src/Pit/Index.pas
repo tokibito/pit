@@ -22,14 +22,17 @@ type
     Size: Int64;
     // Nanoseconds since 1970
     Modified: Int64;
-    // Kept for git, which compares them; the library does not provide them (FRICTION.md F-01)
+    // When the attributes last changed (ctime) and which file it was, as stat gives them. They
+    // tell of a change that keeps the size and the time of the file.
     ChangedSeconds, ChangedNanos, Device, Inode, User, Group: Cardinal;
     AssumeValid: Boolean;
     IntentToAdd: Boolean;
     // Compared with the file by this process
     Fresh: Boolean;
-    // Copies size and time, and forgets the numbers only git knows
     procedure SetState(const State: TFileState);
+    // Whether the file is as it was at SetState. The device is left out: it can be another one
+    // each time a file system is mounted.
+    function HasState(const State: TFileState): Boolean;
   end;
 
   TIndex = class(TRefObject)
@@ -41,8 +44,6 @@ type
     FIsSorted: Boolean;
     FModified: Int64;
     FConflicts: Integer;
-    // The files that were changed after the index was written; nil before it is needed
-    FTouched: THashSet<string>;
     function GetEntries: TArray<TIndexEntry>;
     procedure Parse(const Data: TBytes);
     procedure PutKey(const Key: string; const Entry: TIndexEntry);
@@ -70,8 +71,6 @@ type
     procedure Clear;
     // Whether there is an entry below the directory
     function HasBelow(const Directory: string): Boolean;
-    // Whether the file was changed after the index was written, even when its time tells nothing
-    function IsTouched(const Path: string): Boolean;
     function UnmergedPaths: TArray<string>;
     function HasConflicts: Boolean;
     // Whether the file may have changed after the entry was made without a different time
@@ -104,12 +103,20 @@ begin
   Size := State.Size;
   Modified := State.Modified;
   Fresh := True;
-  ChangedSeconds := 0;
-  ChangedNanos := 0;
-  Device := 0;
-  Inode := 0;
-  User := 0;
-  Group := 0;
+  ChangedSeconds := Cardinal(State.Changed div Second and $FFFFFFFF);
+  ChangedNanos := Cardinal(State.Changed mod Second);
+  Device := State.Device;
+  Inode := State.Inode;
+  User := State.User;
+  Group := State.Group;
+end;
+
+function TIndexEntry.HasState(const State: TFileState): Boolean;
+begin
+  Result := (Size = State.Size) and (Modified = State.Modified) and
+      (ChangedSeconds = Cardinal(State.Changed div Second and $FFFFFFFF)) and
+      (ChangedNanos = Cardinal(State.Changed mod Second)) and (Inode = State.Inode) and
+      (User = State.User) and (Group = State.Group);
 end;
 
 function MakeEntry(const Path: string; Mode: Integer; const Id: TOid; Stage: Integer): TIndexEntry;
@@ -145,7 +152,6 @@ end;
 
 destructor TIndex.Destroy;
 begin
-  FTouched.Free;
   FMap.Free;
   inherited Destroy;
 end;
@@ -280,8 +286,6 @@ begin
   Target.Add(Hash.HashAsBytes);
   TLockFile.Create(FPath).Commit(Target.ToBytes);
   FModified := StateOf(FPath).Modified;
-  FTouched.Free;
-  FTouched := nil;
 end;
 
 function TIndex.GetEntries: TArray<TIndexEntry>;
@@ -447,20 +451,8 @@ end;
 
 function TIndex.IsRacy(const Entry: TIndexEntry): Boolean;
 begin
-  Result := (Entry.Modified div Second >= FModified div Second) or IsTouched(Entry.Path);
-end;
-
-function TIndex.IsTouched(const Path: string): Boolean;
-begin
-  if (FWorkTree = '') or (FModified = 0) then
-    Exit(False);
-  if FTouched = nil then
-  begin
-    FTouched := THashSet<string>.Create;
-    for var Name in ChangedSince(FWorkTree, FPath) do
-      FTouched.Add(Name);
-  end;
-  Result := FTouched.Contains(Path);
+  var Written := FModified div Second;
+  Result := (Entry.Modified div Second >= Written) or (Int64(Entry.ChangedSeconds) >= Written);
 end;
 
 function WriteTreeOf(const Index: TIndex; const Objects: TObjectStore): TOid;

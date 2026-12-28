@@ -604,7 +604,6 @@ begin
       Inc(Result);
     end;
   end;
-  Tree.FinishWrites;
   Index.Save;
 end;
 

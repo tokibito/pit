@@ -72,9 +72,9 @@ begin
         end;
     if IsFile(Repo.GitPath('rebase-merge/git-rebase-todo')) then
       for var Name in RebaseFiles do
-        for var Word in ReadText(Repo.GitPath('rebase-merge/' + Name)).Replace(NewLine, ' ').Split(
-          [' ']
-        ) do
+        for var Word in ReadText(Repo.GitPath('rebase-merge/' + Name))
+            .Replace(NewLine, ' ')
+            .Split([' ']) do
         begin
           var Id: TOid;
           if TOid.TryParse(Word, Id) then

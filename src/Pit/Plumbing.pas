@@ -411,7 +411,7 @@ begin
         if not State.Exists then
           Status := 'D'
         else if (State.Kind = TFileKind.fkDirectory) or
-            (Tree.ModeOf(Entry.Path, State) <> Entry.Mode) or
+            (Tree.ModeOf(State) <> Entry.Mode) or
             (HashObject(TObjectKind.Blob, Tree.ReadContents(Entry.Path, State)) <> Entry.Id) then
           Status := 'M';
       end;

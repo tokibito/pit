@@ -23,6 +23,9 @@ function InflateSized(const Source: TStream; Size: Integer): TBytes;
 // it ends at the latest.
 function InflateAt(const Source: TBytes; var Offset: Integer; Limit, Size: Integer): TBytes;
 
+// As InflateAt, when it does not matter where the stream ends
+function InflateFrom(const Source: TBytes; Offset, Limit, Size: Integer): TBytes;
+
 // The whole contents of a zlib stream
 function Inflate(const Data: TBytes): TBytes;
 
@@ -33,6 +36,7 @@ implementation
 
 uses
   Pit.Base,
+  System.Generics.Collections,
   System.Math;
 
 function Deflate(const Data: TBytes; Level: TZCompressionLevel): TBytes;
@@ -64,7 +68,7 @@ end;
 
 { Small streams }
 
-// The library takes about 20 microseconds to set up a decoder (FRICTION.md F-05), which is more than
+// The streams of the library take about 20 microseconds to set up (FRICTION.md F-05), which is more than
 // everything else that is done with a small delta. Most of them only have blocks without
 // compression or with the fixed codes of RFC 1951, 3.2.6, which need no setup: those are read here.
 
@@ -295,8 +299,7 @@ begin
       Inc(At, 4);
       if (At + Stored > Limit) or (Used + Stored > Size) then
         Exit;
-      for var I := 0 to Stored - 1 do
-        Target[Used + I] := Source[At + I];
+      TArray.Copy<Byte>(Source, Target, At, Used, Stored);
       Inc(At, Stored);
       Inc(Used, Stored);
       Continue;
@@ -406,6 +409,25 @@ begin
     end;
     Part := Limit - Offset;
   end;
+end;
+
+function InflateFrom(const Source: TBytes; Offset, Limit, Size: Integer): TBytes;
+begin
+  Result := nil;
+  var Start := Offset;
+  if (Size <= MaxSmallSize) and TryInflateSmall(Source, Start, Limit, Size, Result) then
+    Exit;
+  // Many times faster than a stream for small data. It does not mind what follows the zlib stream.
+  try
+    ZDecompress(Copy(Source, Offset, Min(Limit - Offset, Size + Size div 1000 + 128)), Result);
+    if Length(Result) = Size then
+      Exit;
+  except
+    // The part was too short, or the data is damaged: InflateAt tells
+    on EZLibError do
+      Result := nil;
+  end;
+  Result := InflateAt(Source, Start, Limit, Size);
 end;
 
 function Inflate(const Data: TBytes): TBytes;

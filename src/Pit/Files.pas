@@ -1,13 +1,11 @@
 unit Pit.Files;
 
-// Files and what the standard library has no API for: the executable bit and the target of a
-// symbolic link. Those go through find, chmod and ln (FRICTION.md F-01).
+// Files, their state as the index keeps it, and lock files.
 
 interface
 
 uses
   Pit.Base,
-  System.Generics.Collections,
   System.SysUtils;
 
 type
@@ -17,18 +15,12 @@ type
     Size: Int64;
     // Nanoseconds since 1970
     Modified: Int64;
-  end;
-
-  // What find says about the files below some directories
-  THostModes = class(TRefObject)
-  private
-    FExecutable: THashSet<string>;
-    FLinks: TDictionary<string, string>;
-  public
-    constructor Create;
-    destructor Destroy; override;
-    function IsExecutable(const Path: string): Boolean;
-    function LinkTarget(const Path: string): string;
+    // When the contents or the attributes last changed (ctime). No program can set it.
+    Changed: Int64;
+    // The low 32 bits, which is what the index has room for
+    Device, Inode, User, Group: Cardinal;
+    // The bit of the owner, which is the one git looks at
+    Executable: Boolean;
   end;
 
 function JoinPath(const Directory, Name: string): string;
@@ -56,14 +48,11 @@ procedure RemoveEmptyTree(const Path: string);
 // Removes Directory and its parents as long as they are empty, up to but without Top
 procedure RemoveEmptyDirectories(const Directory, Top: string);
 
-// The executable files and the links below the given paths of Root (all when there are none).
-// The keys are paths from Root.
-function ReadModes(const Root: string; const Paths: TArray<string>): THostModes;
-// The files below Root whose contents, mode or time was changed (their ctime) after the file
-// Reference was written
-function ChangedSince(const Root, Reference: string): TArray<string>;
-procedure SetExecutable(const Root: string; const Paths: TArray<string>; Executable: Boolean);
+// Lets everyone execute the file who can read it, which respects the umask of its creation
+procedure SetExecutable(const Path: string);
 procedure MakeLink(const Target, Path: string);
+// What a link points to, as it is stored
+function ReadLink(const Path: string): string;
 
 type
   // Holds PATH.lock while a file is replaced, as git does
@@ -82,43 +71,11 @@ implementation
 
 uses
   Puy.OS,
-  Puy.Process,
   System.Classes,
   System.IOUtils;
 
-const
-  // Arguments handed to one command
-  BatchSize = 500;
-
 var
   TempCounter: Integer;
-
-{ THostModes }
-
-constructor THostModes.Create;
-begin
-  inherited Create;
-  FExecutable := THashSet<string>.Create;
-  FLinks := TDictionary<string, string>.Create;
-end;
-
-destructor THostModes.Destroy;
-begin
-  FExecutable.Free;
-  FLinks.Free;
-  inherited Destroy;
-end;
-
-function THostModes.IsExecutable(const Path: string): Boolean;
-begin
-  Result := FExecutable.Contains(Path);
-end;
-
-function THostModes.LinkTarget(const Path: string): string;
-begin
-  if not FLinks.TryGetValue(Path, Result) then
-    Result := '';
-end;
 
 function JoinPath(const Directory, Name: string): string;
 begin
@@ -151,6 +108,20 @@ begin
     Result.Kind := Info.Kind;
     Result.Size := Info.Size;
     Result.Modified := Info.Modified;
+    if Info.HasStatusChanged then
+      Result.Changed := Info.StatusChanged;
+    if Info.HasIdentity then
+    begin
+      Result.Device := Cardinal(Info.Device and $FFFFFFFF);
+      Result.Inode := Cardinal(Info.Inode and $FFFFFFFF);
+    end;
+    if Info.HasOwner then
+    begin
+      Result.User := Info.UserId;
+      Result.Group := Info.GroupId;
+    end;
+    Result.Executable := Info.HasPermissions and
+        (TFilePermission.fpOwnerExecute in Info.Permissions);
   except
     // Also a parent that is a file
     on EInOutError do
@@ -249,107 +220,26 @@ begin
   end;
 end;
 
-function RunTool(const Name, Directory: string; const Args: TArray<string>): TProcessOutput;
+procedure SetExecutable(const Path: string);
 begin
-  try
-    var Command := TCommand.Create(Name).Args(Args);
-    if Directory <> '' then
-      Command := Command.Dir(Directory);
-    Result := Command.Output(False);
-  except
-    on E: Exception do
-      raise EPit.CreateFmt('cannot run ''%s'': %s', [Name, E.Message]);
-  end;
-end;
-
-function ReadModes(const Root: string; const Paths: TArray<string>): THostModes;
-begin
-  Result := THostModes.Create;
-  var Start := 0;
-  repeat
-    var Args: TArray<string> := ['.'];
-    if Length(Paths) > 0 then
-    begin
-      Args := [];
-      for var Path in Copy(Paths, Start, BatchSize) do
-        Args := Args + [JoinPath('.', Path)];
-    end;
-    Args := Args +
-        [
-          '-name',
-          '.git',
-          '-prune',
-          '-o',
-          '-type',
-          'f',
-          '-perm',
-          '-u+x',
-          '-printf',
-          'x%p\0\0',
-          '-o',
-          '-type',
-          'l',
-          '-printf',
-          'l%p\0%l\0'
-        ];
-    // A path that is gone is not an error
-    var Parts := TextOf(RunTool('find', Root, Args).Stdout).Split([#0]);
-    var I := 0;
-    while I + 1 < Length(Parts) do
-    begin
-      var Path := Parts[I].Substring(1);
-      if Path.StartsWith('./') then
-        Path := Path.Substring(2);
-      if Parts[I].StartsWith('x') then
-        Result.FExecutable.Add(Path)
-      else
-        Result.FLinks.AddOrSetValue(Path, Parts[I + 1]);
-      Inc(I, 2);
-    end;
-    Inc(Start, BatchSize);
-  until Start >= Length(Paths);
-end;
-
-function ChangedSince(const Root, Reference: string): TArray<string>;
-begin
-  var Args: TArray<string> := [
-    '.',
-    '-name',
-    '.git',
-    '-prune',
-    '-o',
-    '-not',
-    '-type',
-    'd',
-    '-cnewer',
-    Reference,
-    '-printf',
-    '%P\0'
-  ];
-  Result := TextOf(RunTool('find', Root, Args).Stdout).Split([#0]);
-end;
-
-procedure SetExecutable(const Root: string; const Paths: TArray<string>; Executable: Boolean);
-begin
-  var Mode := '-x';
-  if Executable then
-    Mode := '+x';
-  var Start := 0;
-  while Start < Length(Paths) do
-  begin
-    var Args: TArray<string> := [Mode, '--'];
-    var Output := RunTool('chmod', Root, Args + Copy(Paths, Start, BatchSize));
-    if not Output.Status.Success then
-      raise EPit.Create(Output.StderrText.Trim);
-    Inc(Start, BatchSize);
-  end;
+  var Permissions := TFile.GetPermissions(Path);
+  if TFilePermission.fpOwnerRead in Permissions then
+    Include(Permissions, TFilePermission.fpOwnerExecute);
+  if TFilePermission.fpGroupRead in Permissions then
+    Include(Permissions, TFilePermission.fpGroupExecute);
+  if TFilePermission.fpOtherRead in Permissions then
+    Include(Permissions, TFilePermission.fpOtherExecute);
+  TFile.SetPermissions(Path, Permissions);
 end;
 
 procedure MakeLink(const Target, Path: string);
 begin
-  var Output := RunTool('ln', '', ['-s', '--', Target, Path]);
-  if not Output.Status.Success then
-    raise EPit.Create(Output.StderrText.Trim);
+  TFile.CreateSymLink(Path, Target);
+end;
+
+function ReadLink(const Path: string): string;
+begin
+  Result := TFile.GetSymLinkTarget(Path);
 end;
 
 { TLockFile }
@@ -359,10 +249,17 @@ begin
   inherited Create;
   FPath := Path;
   MakeDirectories(ParentOf(Path));
-  if FileExists(Path + '.lock') then
-    raise EPit.CreateFmt('Unable to create ''%s.lock'': File exists.', [Path]);
-  // Not atomic: the library has no exclusive creation (FRICTION.md F-02)
-  TFile.Open(Path + '.lock', TFileMode.fmCreateNew).Close;
+  try
+    // One step with the check, so that only one process gets the lock
+    TFile.Open(Path + '.lock', TFileMode.fmCreateNew).Close;
+  except
+    on E: EInOutError do
+    begin
+      if E.ErrorKind = TIOErrorKind.ekAlreadyExists then
+        raise EPit.CreateFmt('Unable to create ''%s.lock'': File exists.', [Path]);
+      raise;
+    end;
+  end;
   FHeld := True;
 end;
 

@@ -20,7 +20,7 @@ jobs:
         shell: bash
         env:
           # Keep in step with `toolchain` in puy.toml
-          PUY_VERSION: 0.3.0
+          PUY_VERSION: 0.4.0
         run: |
           curl -fsSL "https://github.com/puy-lang/puy/releases/download/v${PUY_VERSION}/install.sh" | sh
           echo "$HOME/.puy/bin" >> "$GITHUB_PATH"
@@ -41,7 +41,7 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          # pit works only on Linux (it needs GNU find, chmod and ln)
+          # pit has only been tested on Linux
           for target in linux-x64 linux-arm64; do
             puy build --target "$target"
             zip -j "dist/pit-$TAG-$target.zip" "dist/$target/pit" README.md

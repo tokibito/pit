@@ -190,7 +190,7 @@ begin
     if Args.Has('intent-to-add') then
     begin
       var Entry := MakeEntry(Path, ModeFile, Repo.Objects.Write(TObjectKind.Blob, []));
-      Entry.Mode := Tree.ModeOf(Path, StateOf(Repo.FullPath(Path)));
+      Entry.Mode := Tree.ModeOf(StateOf(Repo.FullPath(Path)));
       Entry.IntentToAdd := True;
       Index.Put(Entry);
     end
@@ -1041,7 +1041,7 @@ begin
         if (Files.Count > 0) and (Files.Last.Path = Entry.Path) or not State.Exists or
             (State.Kind = TFileKind.fkDirectory) then
           Continue;
-        Item.Mode := Tree.ModeOf(Entry.Path, State);
+        Item.Mode := Tree.ModeOf(State);
         Item.Id := HashObject(TObjectKind.Blob, Tree.ReadContents(Entry.Path, State));
         Files.Add(Item);
         Continue;
@@ -1078,7 +1078,7 @@ begin
   var State := StateOf(Repo.FullPath(Path));
   var IsThere := State.Exists and (State.Kind <> TFileKind.fkDirectory);
   if IsThere then
-    Change.NewMode := Tree.ModeOf(Path, State);
+    Change.NewMode := Tree.ModeOf(State);
   Result := [Change];
   var Ours: TIndexEntry;
   if not Index.TryGetStage(Path, 2, Ours) then
@@ -1091,7 +1091,7 @@ begin
     Change.Status := 'D'
   else
   begin
-    Change.NewMode := Tree.ModeOf(Path, State, Ours.Mode);
+    Change.NewMode := Tree.ModeOf(State, Ours.Mode);
     Change.NewId := HashObject(TObjectKind.Blob, Tree.ReadContents(Path, State));
     if (Change.NewId = Ours.Id) and (Change.NewMode = Ours.Mode) then
       Exit;
@@ -1131,7 +1131,7 @@ begin
     Repo,
     Path,
     Parents,
-    Tree.ModeOf(Path, State),
+    Tree.ModeOf(State),
     TOid.Zero,
     Tree.ReadContents(Path, State)
   );

@@ -113,7 +113,6 @@ begin
   finally
     Wanted.Free;
   end;
-  Tree.FinishWrites;
   Index.Save;
 end;
 

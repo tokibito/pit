@@ -45,7 +45,36 @@ PUY_PROFILE=1 dist/linux-x64/pit log --oneline   # ビルドした実行ファ�
 書く操作の比が小さいのは、時間の多くがファイルの読み書きだから。履歴を大量に読む操作ほど、
 Pascal で書いた処理と小さな zlib の展開の割合が増える。
 
+## Puy 0.4.0 への移行
+
+外部コマンドの呼び出しをなくし、`ZDecompress` と `TArray.Copy` を使うようにした後の比較。上の表とは別の機械
+(Xeon 2.60 GHz 4 コア)なので、同じ機械で 0.3.0 の版も測り直した。リポジトリの条件は同じ。
+
+| 操作 | git | pit(0.3.0) | pit(0.4.0) |
+| --- | ---: | ---: | ---: |
+| `status` | 5 ms | 97 ms | 79 ms |
+| `log --oneline`(1 万件) | 57 ms | 967 ms | 511 ms |
+| `log -n 10 -p` | 10 ms | 119 ms | 85 ms |
+| `log --oneline -- ファイル` | 56 ms | 1793 ms | 1296 ms |
+| `rev-list --count HEAD` | 11 ms | 835 ms | 387 ms |
+| `diff HEAD~100 HEAD` | 31 ms | 353 ms | 231 ms |
+| `ls-tree -r HEAD` | 6 ms | 82 ms | 73 ms |
+| `ls-files -s` | 3 ms | 38 ms | 34 ms |
+| `merge-base HEAD HEAD~9000` | 9 ms | 734 ms | 326 ms |
+| `switch --detach HEAD~5000` | 98 ms | 994 ms | 543 ms |
+| `add`(1 ファイル) | 4 ms | 90 ms | 41 ms |
+| `commit`(1 ファイル) | 106 ms | 71 ms | 73 ms |
+| `add`(新しい 1000 ファイル) | 69 ms | 217 ms | 209 ms |
+| `commit`(新しい 1000 ファイル) | 103 ms | 99 ms | 93 ms |
+| `repack -a -d` | 0.68 s | 8.4 s | 6.3 s |
+| `clone`(ローカル) | 1.8 s | 11.1 s | 8.5 s |
+| `fsck` | 測っていない | 10.8 s | 9.5 s |
+
+書く操作は 1 回だけの計測なので、数割は揺れる。
+
 ## プロファイルから分かったこと
+
+この節の数字は 0.3.0 のときのもの。
 
 `puy run --profile` と、ビルドした実行ファイルの `PUY_PROFILE=1` を使った。関数ごとの自己時間、
 累計、呼び出し回数がすぐに出るので、原因はどれも数分で見つかった。

@@ -37,7 +37,7 @@ begin
   end;
 end;
 
-// Replaces Count items at the index. Delete and Insert are not used: FRICTION.md F-17
+// Replaces Count items at the index
 function Splice(
   const Items: TArray<string>;
   At, Count: Integer;
@@ -105,9 +105,11 @@ begin
     var B := Edit(Random, A, Kind);
     TFile.WriteAllText(Folder + '/a', Join(A));
     TFile.WriteAllText(Folder + '/b', Join(B));
-    var Output := TCommand.Create('git').Args(
-      ['diff', '--no-index', '--diff-algorithm=' + Name, '-U0', 'a', 'b']
-    ).Dir(Folder).Output(False).StdoutText;
+    var Output := TCommand.Create('git')
+        .Args(['diff', '--no-index', '--diff-algorithm=' + Name, '-U0', 'a', 'b'])
+        .Dir(Folder)
+        .Output(False)
+        .StdoutText;
     var Expected := '';
     var Size := 0;
     for var Line in Output.Split([#10]) do

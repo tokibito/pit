@@ -19,7 +19,7 @@
 ## 動かし方
 
 ```
-curl -fsSL https://github.com/puy-lang/puy/releases/download/v0.3.0/install.sh | PUY_VERSION=0.3.0 sh
+curl -fsSL https://github.com/puy-lang/puy/releases/download/v0.4.0/install.sh | PUY_VERSION=0.4.0 sh
 export PATH="$HOME/.puy/bin:$PATH"
 puy build && puy test
 ```

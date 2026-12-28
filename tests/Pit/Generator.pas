@@ -114,7 +114,7 @@ begin
     Result := Result + 'no line break';
 end;
 
-// Replaces Count items at the index. Delete and Insert are not used: FRICTION.md F-17
+// Replaces Count items at the index
 function Splice(
   const Items: TArray<string>;
   At, Count: Integer;

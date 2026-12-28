@@ -11,14 +11,15 @@ Object Pascal([Puy](https://github.com/puy-lang/puy))だけで書いた、Git �
 ソースからビルドするには次のようにする。
 
 ```
-curl -fsSL https://github.com/puy-lang/puy/releases/download/v0.3.0/install.sh | PUY_VERSION=0.3.0 sh
+curl -fsSL https://github.com/puy-lang/puy/releases/download/v0.4.0/install.sh | PUY_VERSION=0.4.0 sh
 export PATH="$HOME/.puy/bin:$PATH"
 puy build
 dist/linux-x64/pit init demo
 ```
 
 引数は `git` と同じ。対応するコマンドと、対応しないものは REPORT.md にある。
-動くのは Linux だけで、`find`(GNU)、`chmod`、`ln` を使う。`git` は要らない。
+`git` も含めて、ほかのコマンドは要らない(メッセージの編集だけは、`git` と同じく `sh` からエディターを呼ぶ)。
+動作を確認したのは Linux だけ。
 
 ## 開発
 
