@@ -16,6 +16,7 @@ uses
   Pit.Base,
   Pit.Basic,
   Pit.Branches,
+  Pit.Clean,
   Pit.Command,
   Pit.Files,
   Pit.Maintenance,
@@ -24,6 +25,7 @@ uses
   Pit.Platform,
   Pit.Plumbing,
   Pit.Remotes,
+  Pit.Stash,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -34,6 +36,8 @@ begin
   RegisterRemotes;
   RegisterMaintenance;
   RegisterPlumbing;
+  RegisterStash;
+  RegisterClean;
 end;
 
 function UsageText: string;

@@ -35,6 +35,7 @@ uses
   Pit.Format,
   Pit.History,
   Pit.Index,
+  Pit.Interactive,
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
@@ -611,10 +612,23 @@ function RunRestore(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'S|staged W|worktree s|source= ours theirs q|quiet ignore-unmerged overlay no-overlay'
+    'S|staged W|worktree s|source= ours theirs q|quiet ignore-unmerged overlay no-overlay p|patch'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
+  var SourceId: TOid;
+  if Args.Has('source') and not TryResolve(Repo, Args.Get('source'), SourceId) then
+    raise EPit.CreateFmt('could not resolve %s', [Args.Get('source')]);
+  if Args.Has('patch') then
+    Exit(
+      RunRestorePatch(
+        Repo,
+        Args.Get('source'),
+        Args.Has('staged'),
+        Args.Has('worktree') or not Args.Has('staged'),
+        Args.All
+      )
+    );
   if Length(Args.All) = 0 then
     raise EPit.Create('you must specify path(s) to restore');
   var Options := Default(TRestoreOptions);
@@ -627,12 +641,7 @@ begin
   else if Args.Has('theirs') then
     Options.Stage := 3;
   if Args.Has('source') then
-  begin
-    var Id: TOid;
-    if not TryResolve(Repo, Args.Get('source'), Id) then
-      raise EPit.CreateFmt('could not resolve %s', [Args.Get('source')]);
-    Options.Tree := Repo.Objects.Peel(Id, TObjectKind.Tree);
-  end
+    Options.Tree := Repo.Objects.Peel(SourceId, TObjectKind.Tree)
   else if Options.Staged then
   begin
     if Repo.HeadCommit.IsZero then
@@ -648,7 +657,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'b= B= d|detach f|force q|quiet t|track no-track orphan= ours theirs guess no-guess ' +
-        'overlay no-overlay'
+        'overlay no-overlay p|patch'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -727,6 +736,8 @@ begin
       raise EPit.CreateFmt('invalid reference: %s', [Names[0]]);
     Paths := Names + Paths;
   end;
+  if Args.Has('patch') then
+    Exit(RunCheckoutPatch(Repo, Source, Paths));
   if (Length(Paths) = 0) and not Args.HasDashes then
   begin
     if Source = '' then

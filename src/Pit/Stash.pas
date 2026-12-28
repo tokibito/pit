@@ -1,0 +1,1054 @@
+unit Pit.Stash;
+
+// Puts local changes aside and brings them back: the command stash, and what --autostash of
+// merge, pull and rebase does.
+//
+// A stash is a commit with the files of the work tree. Its parents are HEAD, a commit with the
+// index, and one with the untracked files if there are any (see git-stash, "DISCUSSION"). The
+// log of refs/stash is the list of them.
+
+interface
+
+uses
+  Pit.Oid,
+  Pit.Repo;
+
+procedure RegisterStash;
+
+// Puts the changes of tracked files aside and tells about it. Returns zero when there are none
+function CreateAutoStash(const Repo: TRepo): TOid;
+// Brings them back, or keeps them in the list when they do not fit any more
+procedure ApplyAutoStash(const Repo: TRepo; const Id: TOid);
+// Adds it to the list without applying it
+procedure SaveAutoStash(const Repo: TRepo; const Id: TOid);
+
+const
+  MergeAutoStash = 'MERGE_AUTOSTASH';
+
+// Ends the autostash of a merge: applies it, or only keeps it in the list
+procedure EndMergeAutoStash(const Repo: TRepo; Apply: Boolean);
+
+implementation
+
+uses
+  Pit.Base,
+  Pit.Changes,
+  Pit.Checkout,
+  Pit.Command,
+  Pit.Dates,
+  Pit.Files,
+  Pit.Format,
+  Pit.Hunks,
+  Pit.Index,
+  Pit.Interactive,
+  Pit.Merge,
+  Pit.Objects,
+  Pit.Output,
+  Pit.Pack,
+  Pit.PathSpec,
+  Pit.Refs,
+  Pit.Revisions,
+  Pit.WorkTree,
+  System.Generics.Collections,
+  System.SysUtils;
+
+const
+  StashRef = 'refs/stash';
+
+type
+  TStash = record
+    // How the user or the list calls it
+    Name: string;
+    // Its place in the list, or -1 for any other commit
+    Number: Integer;
+    Id: TOid;
+    Base, Index: TOid;
+    // Zero when untracked files were left out
+    Untracked: TOid;
+  end;
+
+  TPushOptions = record
+    // Empty for the usual one
+    Message: string;
+    Untracked: Boolean;
+    // Also the ignored files
+    All: Boolean;
+    // Let the user choose
+    Patch: Boolean;
+    StagedOnly: Boolean;
+    KeepIndex: Boolean;
+    Quiet: Boolean;
+    Paths: TArray<string>;
+  end;
+
+{ Making }
+
+function StashIdent(const Repo: TRepo; Author: Boolean): string;
+begin
+  try
+    if Author then
+      Result := Repo.AuthorIdent
+    else
+      Result := Repo.CommitterIdent;
+  except
+    on EPit do
+    begin
+      // Changes can be put aside before the user has a name
+      var Known := EnvVar('GIT_AUTHOR_DATE');
+      Result := 'git stash <git@stash> ' + DateFrom('GIT_COMMITTER_DATE');
+      if Author and (Known <> '') then
+        Result := 'git stash <git@stash> ' + DateFrom('GIT_AUTHOR_DATE');
+    end;
+  end;
+end;
+
+function WriteStashCommit(
+  const Repo: TRepo;
+  const Tree: TOid;
+  const Parents: TArray<TOid>;
+  const Message: string
+): TOid;
+begin
+  Result := Repo.Objects.Write(
+    TObjectKind.Commit,
+    BuildCommit(Tree, Parents, StashIdent(Repo, True), StashIdent(Repo, False), Message)
+  );
+end;
+
+type
+  TMadeStash = record
+    Id: TOid;
+    IndexTree, WorkTree: TOid;
+    Message: string;
+    Untracked: TArray<string>;
+  end;
+
+// Names the paths that are not resolved
+function RefuseConflicts(const Index: TIndex): Boolean;
+begin
+  Result := Index.HasConflicts;
+  for var Path in Index.UnmergedPaths do
+    EmitLine(Path + ': needs merge');
+end;
+
+function CopyOf(const Index: TIndex): TIndex;
+begin
+  Result := TIndex.Create('', '');
+  for var Entry in Index.Entries do
+    Result.Put(Entry);
+end;
+
+function UntrackedFiles(
+  const Index: TIndex;
+  const Files: TWorkTree;
+  const Spec: TPathSpec;
+  WithIgnored: Boolean
+): TArray<string>;
+begin
+  var Ignored: TVec<string> := nil;
+  if WithIgnored then
+    Ignored := TVec<string>.Create;
+  var Found := TVec<string>.Create;
+  Found.AddRange(Files.Untracked(Index, Spec, TUntrackedMode.All, Ignored));
+  if WithIgnored then
+    for var Path in Ignored.ToArray do
+      if Spec.Matches(Path) then
+        Found.Add(Path);
+  Result := [];
+  for var Path in Found.ToArray do
+    // Not another repository
+    if not Path.EndsWith('/') then
+      Result := Result + [Path];
+end;
+
+// Stores a stash. Returns False when there is nothing to put aside
+function MakeStash(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const Options: TPushOptions;
+  out Made: TMadeStash
+): Boolean;
+begin
+  Made := Default(TMadeStash);
+  var Head := Repo.HeadCommit;
+  if Head.IsZero then
+  begin
+    Note('You do not have the initial commit yet');
+    raise EPit.CreateSilent(1);
+  end;
+  if RefuseConflicts(Index) then
+    raise EPit.CreateSilent(1);
+  var Spec := TPathSpec.Create(Repo, Options.Paths);
+  var Files := TWorkTree.Create(Repo);
+  for var Entry in Index.Entries do
+    Spec.Matches(Entry.Path);
+  if Options.Untracked or Options.All then
+    Made.Untracked := UntrackedFiles(Index, Files, Spec, Options.All);
+  var Unmatched := Spec.Unmatched;
+  if Unmatched <> '' then
+  begin
+    Unmatched := RepoPath(Repo, Unmatched);
+    var Common := 0;
+    if Unmatched.StartsWith(Repo.Prefix) then
+      Common := Length(Repo.Prefix);
+    Note(
+      'error: pathspec '':(,prefix:' + Common.ToString + ')' + Unmatched + ''' did not match any file(s) known to git'#10'Did you forget to ''git add''?'
+    );
+    raise EPit.CreateSilent(1);
+  end;
+
+  var Staged := DiffTreeIndex(Repo.Objects, Repo.HeadTree, Index);
+  var Unstaged := Files.Changes(Index, Spec, False);
+  var HasStaged := False;
+  for var Change in Staged do
+    HasStaged := HasStaged or Spec.Matches(Change.Path);
+  if Options.StagedOnly then
+  begin
+    if not HasStaged then
+      Exit(False);
+  end
+  else if not HasStaged and (Length(Unstaged) = 0) and (Length(Made.Untracked) = 0) then
+    Exit(False);
+  for var Entry in Index.Entries do
+    if Entry.IntentToAdd and not Options.Patch then
+    begin
+      Note('error: Entry ''' + Entry.Path + ''' not uptodate. Cannot merge.');
+      Note('Cannot save the current worktree state');
+      raise EPit.CreateSilent(1);
+    end;
+
+  var Branch := '(no branch)';
+  if Repo.Refs.HeadBranch <> '' then
+    Branch := ShortRefName(Repo.Refs.HeadBranch);
+  var Where := Branch + ': ' + Repo.Objects.Abbreviate(Head) + ' ' +
+      Repo.Objects.ReadCommit(Head).Subject;
+  Made.IndexTree := WriteTreeOf(Index, Repo.Objects);
+  var Parents: TArray<TOid> := [
+    Head,
+    WriteStashCommit(Repo, Made.IndexTree, [Head], 'index on ' + Where + NewLine)
+  ];
+  if Options.Untracked or Options.All then
+  begin
+    var Others := TIndex.Create('', '');
+    for var Path in Made.Untracked do
+      Others.Put(Files.StoreFile(Path));
+    Parents := Parents +
+        [
+          WriteStashCommit(
+            Repo,
+            WriteTreeOf(Others, Repo.Objects),
+            [],
+            'untracked files on ' + Where + NewLine
+          )
+        ];
+  end;
+
+  if Options.Patch then
+  begin
+    var Chosen := TIndex.Create('', '');
+    for var Item in FlattenTree(Repo.Objects, Repo.HeadTree) do
+      Chosen.Put(MakeEntry(Item.Path, Item.Mode, Item.Id));
+    ChooseHunks(Repo, TPatchPurpose.Stash, Repo.HeadTree, Options.Paths, Chosen);
+    Made.WorkTree := WriteTreeOf(Chosen, Repo.Objects);
+    if Made.WorkTree = Repo.HeadTree then
+    begin
+      Note('No changes selected');
+      raise EPit.CreateSilent(1);
+    end;
+  end
+  else if Options.StagedOnly then
+    Made.WorkTree := Made.IndexTree
+  else
+  begin
+    var Work := CopyOf(Index);
+    for var Change in Unstaged do
+      if Change.Status = 'D' then
+        Work.Remove(Change.Path)
+      else
+        Work.Put(Files.StoreFile(Change.Path, Change.OldMode));
+    Made.WorkTree := WriteTreeOf(Work, Repo.Objects);
+  end;
+  Made.Message := 'WIP on ' + Where;
+  if Options.Message <> '' then
+    Made.Message := 'On ' + Branch + ': ' + Options.Message;
+  Made.Id := WriteStashCommit(Repo, Made.WorkTree, Parents, Made.Message);
+  Result := True;
+end;
+
+// Adds a commit to the list
+procedure StoreStash(const Repo: TRepo; const Id: TOid; const Message: string);
+begin
+  if not Repo.Refs.HasLog(StashRef) then
+    // References outside of the branches only have a log when there is one
+    WriteText(Repo.GitPath('logs/' + StashRef), '');
+  Repo.Refs.Update(StashRef, Id, Message);
+end;
+
+// What `git reset` leaves behind
+procedure TraceReset(const Repo: TRepo);
+begin
+  var Head := Repo.HeadCommit;
+  Repo.Refs.UpdateDirect('ORIG_HEAD', Head, '');
+  Repo.Refs.UpdateFrom('HEAD', Head, Head, 'reset: moving to HEAD');
+end;
+
+// Removes the directories in which nothing is, and returns whether nothing is in this one
+function RemoveEmptyBelow(const Repo: TRepo; const Directory: string): Boolean;
+begin
+  Result := True;
+  for var Entry in TFileSystem.Host.ListDirectory(Repo.FullPath(Directory)) do
+  begin
+    var Path := JoinPath(Directory, Entry.Name);
+    if (Entry.Kind <> TFileKind.fkDirectory) or (Entry.Name = '.git') then
+      Result := False
+    else if not RemoveEmptyBelow(Repo, Path) then
+      Result := False;
+  end;
+  if Result and (Directory <> '') then
+    RemoveTree(Repo.FullPath(Directory));
+end;
+
+// Takes the change between two trees back in the work tree, also where a file has others too
+function TakeBack(const Repo: TRepo; const OldTree, NewTree: TOid): Boolean;
+type
+  TResult = record
+    Path: string;
+    Mode: Integer;
+    Data: TBytes;
+  end;
+begin
+  Result := True;
+  var Files := TWorkTree.Create(Repo);
+  var Results := TVec<TResult>.Create;
+  for var Change in DiffTrees(Repo.Objects, OldTree, NewTree) do
+  begin
+    var Item := Default(TResult);
+    Item.Path := Change.Path;
+    Item.Mode := Change.OldMode;
+    var State := StateOf(Repo.FullPath(Change.Path));
+    var IsThere := State.Exists and (State.Kind <> TFileKind.fkDirectory);
+    var Old: TBytes := [];
+    if Change.OldMode <> 0 then
+      Old := Repo.Objects.ReadBlob(Change.OldId);
+    if Change.Status = 'D' then
+    begin
+      if IsThere then
+      begin
+        Note('error: ' + Change.Path + ': already exists in working directory');
+        Result := False;
+      end;
+      Item.Data := Old;
+      Results.Add(Item);
+      Continue;
+    end;
+    var FailedAt := 0;
+    if not IsThere then
+    begin
+      Note('error: ' + Change.Path + ': No such file or directory');
+      Result := False;
+      Continue;
+    end;
+    var Current := Files.ReadContents(Change.Path, State);
+    var New := Repo.Objects.ReadBlob(Change.NewId);
+    if (Change.Status = 'A') and not SameBytes(Current, New) then
+      FailedAt := 1
+    else if Change.Status <> 'A' then
+      ApplyChange(Current, New, Old, Item.Data, FailedAt);
+    if FailedAt <> 0 then
+    begin
+      Note('error: patch failed: ' + Change.Path + ':' + FailedAt.ToString);
+      Note('error: ' + Change.Path + ': patch does not apply');
+      Result := False;
+    end;
+    if Change.OldMode = Change.NewMode then
+      Item.Mode := Files.ModeOf(State, Change.OldMode);
+    Results.Add(Item);
+  end;
+  if not Result then
+  begin
+    Note('Cannot remove worktree changes');
+    Exit;
+  end;
+  for var Item in Results.ToArray do
+    if Item.Mode = 0 then
+      Files.Remove(Item.Path)
+    else
+    begin
+      Files.ClearWay(Item.Path);
+      Files.WriteContents(Item.Path, Item.Mode, Item.Data);
+    end;
+end;
+
+// Sets the index, and the files if WithFiles is set, to a tree where the paths match
+procedure RestoreMatching(
+  const Repo: TRepo;
+  const Index: TIndex;
+  const Tree: TOid;
+  const Spec: TPathSpec;
+  WithFiles: Boolean
+);
+begin
+  var Files := TWorkTree.Create(Repo);
+  var Wanted := TDictionary<string, TFileEntry>.Create;
+  try
+    for var Item in FlattenTree(Repo.Objects, Tree) do
+      if Spec.Matches(Item.Path) then
+        Wanted.Add(Item.Path, Item);
+    for var Entry in Index.Entries do
+      if Spec.Matches(Entry.Path) and not Wanted.ContainsKey(Entry.Path) then
+      begin
+        if WithFiles then
+          Files.Remove(Entry.Path);
+        Index.Remove(Entry.Path);
+      end;
+    Index.MakeRoom(Wanted.Keys.ToArray);
+    for var Item in Wanted.Values do
+    begin
+      var Entry: TIndexEntry;
+      var IsKnown := Index.TryGet(Item.Path, Entry) and (Entry.Id = Item.Id) and
+          (Entry.Mode = Item.Mode);
+      if WithFiles then
+      begin
+        var NewMode: Integer;
+        var NewId: TOid;
+        var Refreshed: Boolean;
+        if IsKnown and
+            (Files.Check(Index, Entry, NewMode, NewId, Refreshed) = TWorkState.Same) then
+          Continue;
+        Files.ClearWay(Item.Path);
+        Index.Put(Files.WriteEntry(Item.Path, Item.Mode, Item.Id));
+      end
+      else if not IsKnown then
+        Index.Put(MakeEntry(Item.Path, Item.Mode, Item.Id));
+    end;
+  finally
+    Wanted.Free;
+  end;
+end;
+
+function PushStash(const Repo: TRepo; const Options: TPushOptions): Integer;
+begin
+  Repo.NeedWorkTree;
+  if Options.Patch and (Options.Untracked or Options.All) then
+  begin
+    Note('Can''t use --patch and --include-untracked or --all at the same time');
+    Exit(1);
+  end;
+  if Options.StagedOnly and (Options.Untracked or Options.All) then
+  begin
+    Note('Can''t use --staged and --include-untracked or --all at the same time');
+    Exit(1);
+  end;
+  // While the user chooses others may have the index
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, not Options.Patch);
+  var Made: TMadeStash;
+  if not MakeStash(Repo, Index, Options, Made) then
+  begin
+    if Options.StagedOnly then
+    begin
+      Note('No staged changes');
+      Exit(1);
+    end;
+    if not Options.Quiet then
+      EmitLine('No local changes to save');
+    Exit(0);
+  end;
+  StoreStash(Repo, Made.Id, Made.Message);
+  if not Options.Quiet then
+    EmitLine('Saved working directory and index state ' + Made.Message);
+  Result := 0;
+
+  if Options.Patch then
+  begin
+    if not TakeBack(Repo, Repo.HeadTree, Made.WorkTree) then
+      Exit(1);
+    if not Options.KeepIndex then
+    begin
+      Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
+      TCheckout.Create(Repo, Index).ResetIndex(Repo.HeadTree);
+      Index.Save;
+      TraceReset(Repo);
+    end;
+    Exit;
+  end;
+  if Options.StagedOnly then
+  begin
+    if not TakeBack(Repo, Repo.HeadTree, Made.WorkTree) then
+      Exit(1);
+    if Options.KeepIndex then
+      Exit;
+    TCheckout.Create(Repo, Index).ResetIndex(Repo.HeadTree);
+    Index.Save;
+    TraceReset(Repo);
+    Exit;
+  end;
+  var Files := TWorkTree.Create(Repo);
+  for var Path in Made.Untracked do
+    Files.Remove(Path);
+  if Length(Options.Paths) = 0 then
+  begin
+    if Options.Untracked or Options.All then
+      RemoveEmptyBelow(Repo, '');
+    TCheckout.Create(Repo, Index).Force(Repo.HeadTree);
+    TraceReset(Repo);
+    if Options.KeepIndex then
+      TCheckout.Create(Repo, Index).Force(Made.IndexTree);
+  end
+  else
+  begin
+    var Spec := TPathSpec.Create(Repo, Options.Paths);
+    RestoreMatching(Repo, Index, Repo.HeadTree, Spec, True);
+    if Options.KeepIndex then
+      RestoreMatching(Repo, Index, Made.IndexTree, Spec, True);
+  end;
+  Index.Save;
+end;
+
+{ Applying }
+
+function LooksLikeStash(const Repo: TRepo; const Id: TOid): Boolean;
+begin
+  var Commit: TOid;
+  Result := Repo.Objects.TryPeel(Id, TObjectKind.Commit, Commit) and
+      (Length(Repo.Objects.ReadCommit(Commit).Parents) in [2, 3]);
+end;
+
+function StashOf(const Repo: TRepo; const Name: string; const Id: TOid): TStash;
+begin
+  Result := Default(TStash);
+  Result.Name := Name;
+  Result.Number := -1;
+  Result.Id := Repo.Objects.Peel(Id, TObjectKind.Commit);
+  var Parents := Repo.Objects.ReadCommit(Result.Id).Parents;
+  Result.Base := Parents[0];
+  Result.Index := Parents[1];
+  if Length(Parents) > 2 then
+    Result.Untracked := Parents[2];
+end;
+
+// The stash of the arguments: the last one without any
+function FindStash(const Repo: TRepo; const Names: TArray<string>): TStash;
+begin
+  if Length(Names) > 1 then
+  begin
+    Note('Too many revisions specified:' + ' ''' + string.Join(''' ''', Names) + '''');
+    raise EPit.CreateSilent(1);
+  end;
+  var Name := StashRef + '@{0}';
+  if Length(Names) = 0 then
+  begin
+    if not Repo.Refs.Exists(StashRef) then
+    begin
+      Note('No stash entries found.');
+      raise EPit.CreateSilent(1);
+    end;
+  end
+  else
+  begin
+    Name := Names[0];
+    if IsDigits(Name) and (Name <> '') then
+      Name := StashRef + '@{' + Name + '}';
+  end;
+  var Id: TOid;
+  var Open := Name.IndexOf('@{');
+  var Full := '';
+  if Open >= 0 then
+    Full := FullRefName(Repo, Name.Substring(0, Open))
+  else
+    Full := FullRefName(Repo, Name);
+  if (Open >= 0) and (Full = '') or not TryResolve(Repo, Name, Id) then
+    raise EPit.CreateError(Name + ' is not a valid reference');
+  if not LooksLikeStash(Repo, Id) then
+    raise EPit.CreateFmt('''%s'' is not a stash-like commit', [Name]);
+  Result := StashOf(Repo, Name, Id);
+  var Number := 0;
+  if (Full = StashRef) and
+      ((Open < 0) or Name.EndsWith('}') and
+      TryStrToInt(Name.Substring(Open + 2, Length(Name) - Open - 3), Number)) then
+    Result.Number := Number;
+end;
+
+// Merges the changes of a stash into the index and the work tree. Returns the exit code
+function DoApply(
+  const Repo: TRepo;
+  const Stash: TStash;
+  WithIndex, Quiet: Boolean;
+  const Labels: TMergeLabels
+): Integer;
+begin
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
+  if RefuseConflicts(Index) then
+    Exit(1);
+  var BaseTree := Repo.Objects.ReadCommit(Stash.Base).Tree;
+  var StashTree := Repo.Objects.ReadCommit(Stash.Id).Tree;
+  var IndexTree := Repo.Objects.ReadCommit(Stash.Index).Tree;
+  var Current := WriteTreeOf(Index, Repo.Objects);
+  var Options := Default(TMergeOptions);
+  Options.Labels := Labels;
+  if Repo.Config.Get('merge.conflictstyle') = 'diff3' then
+    Options.Style := TConflictStyle.Diff3;
+  var NewIndex := Current;
+  if WithIndex and (IndexTree <> BaseTree) and (IndexTree <> Current) then
+  begin
+    var Merged := MergeTrees(Repo.Objects, BaseTree, Current, IndexTree, Options);
+    if not Merged.IsClean then
+      raise EPit.CreateError('conflicts in index. Try without --index.');
+    NewIndex := Merged.Tree;
+    // git resets the index in between
+    TraceReset(Repo);
+  end;
+
+  Result := 0;
+  if StashTree = BaseTree then
+    EmitLine('Already up to date.')
+  else
+  begin
+    var Merged := MergeTrees(Repo.Objects, BaseTree, Current, StashTree, Options);
+    TCheckout.Create(Repo, Index).Move(Current, Merged.Tree, TCheckoutReason.ByMerge);
+    if not Quiet then
+      for var Text in Merged.Messages do
+        Emit(Text);
+    if not Merged.IsClean then
+    begin
+      for var Path in Merged.Conflicted do
+        Index.Remove(Path);
+      for var Entry in Merged.Stages do
+        Index.Put(Entry);
+      Index.Save;
+      if WithIndex then
+        Note('Index was not unstashed.');
+      Exit(1);
+    end;
+    if not WithIndex then
+      // What is staged stays so, and new files are added
+      for var Change in DiffTrees(Repo.Objects, Current, Merged.Tree) do
+        if Change.Status <> 'A' then
+          Index.Put(MakeEntry(Change.Path, Change.OldMode, Change.OldId));
+  end;
+  if WithIndex then
+    TCheckout.Create(Repo, Index).ResetIndex(NewIndex);
+  Index.Save;
+
+  if Stash.Untracked.IsZero then
+    Exit;
+  var Files := TWorkTree.Create(Repo);
+  for var Item in FlattenTree(Repo.Objects, Repo.Objects.ReadCommit(Stash.Untracked).Tree) do
+  begin
+    var State := StateOf(Repo.FullPath(Item.Path));
+    if State.Exists then
+    begin
+      Note(Item.Path + ' already exists, no checkout');
+      Result := 1;
+    end
+    else
+      Files.WriteEntry(Item.Path, Item.Mode, Item.Id);
+  end;
+  if Result <> 0 then
+    Note('error: could not restore untracked files from stash');
+end;
+
+function ApplyStash(
+  const Context: TContext;
+  const Stash: TStash;
+  WithIndex, Quiet: Boolean
+): Integer;
+begin
+  var Labels := Default(TMergeLabels);
+  Labels.Base := 'Stash base';
+  Labels.Ours := 'Updated upstream';
+  Labels.Theirs := 'Stashed changes';
+  if RefuseConflicts(TIndex.Create(Context.Repo.IndexPath, '')) then
+    Exit(1);
+  try
+    Result := DoApply(Context.Repo, Stash, WithIndex, Quiet, Labels);
+  except
+    on E: EPit do
+    begin
+      if E.Message <> '' then
+        Note(E.Prefix + E.Message);
+      Result := E.ExitCode;
+      if WithIndex then
+        Note('Index was not unstashed.');
+      if E.Message.StartsWith('conflicts in index') then
+        Exit;
+    end;
+  end;
+  if Quiet then
+    Exit;
+  var Proc: TCommandProc;
+  FindCommand('status', Proc);
+  Context.Arguments := [];
+  Proc(Context);
+end;
+
+procedure DropStash(const Repo: TRepo; const Stash: TStash; Quiet: Boolean);
+begin
+  var Entries := Repo.Refs.ReadLog(StashRef);
+  var At := High(Entries) - Stash.Number;
+  var Rest := Copy(Entries, 0, At) + Copy(Entries, At + 1, Length(Entries));
+  // Each entry says what was there before
+  if At < Length(Rest) then
+    if At = 0 then
+      Rest[At].OldId := TOid.Zero
+    else
+      Rest[At].OldId := Rest[At - 1].NewId;
+  if Length(Rest) = 0 then
+    Repo.Refs.Delete(StashRef)
+  else
+  begin
+    Repo.Refs.RewriteLog(StashRef, Entries, Rest);
+    if Stash.Number = 0 then
+      Repo.Refs.SetDirect(StashRef, Rest[High(Rest)].NewId);
+  end;
+  if not Quiet then
+    EmitLine('Dropped ' + Stash.Name + ' (' + Stash.Id.ToHex + ')');
+end;
+
+procedure NeedEntry(const Stash: TStash);
+begin
+  if Stash.Number < 0 then
+    raise EPit.CreateError('''' + Stash.Name + ''' is not a stash reference');
+end;
+
+{ The commands }
+
+const
+  PushFlags = 'm|message= u|include-untracked a|all k|keep-index no-keep-index S|staged ' +
+      'p|patch q|quiet';
+
+function PushOptionsOf(const Arguments: TArray<string>; const Args: TArgs): TPushOptions;
+begin
+  Result := Default(TPushOptions);
+  Result.Message := Args.Get('message');
+  Result.Untracked := Args.Has('include-untracked');
+  Result.All := Args.Has('all');
+  Result.StagedOnly := Args.Has('staged');
+  Result.Patch := Args.Has('patch');
+  Result.Quiet := Args.Has('quiet');
+  // The later one counts; what is chosen by hunks leaves the index as it is
+  Result.KeepIndex := Result.Patch;
+  for var Text in Arguments do
+  begin
+    if Text = '--' then
+      Break;
+    if (Text = '--keep-index') or (Text = '-k') then
+      Result.KeepIndex := True
+    else if Text = '--no-keep-index' then
+      Result.KeepIndex := False
+    else if Text.StartsWith('-') and not Text.StartsWith('--') and Args.Has('keep-index') and
+        Text.Contains('k') and (Text.IndexOf('m') < 0) then
+      Result.KeepIndex := True;
+  end;
+end;
+
+function RunList(const Repo: TRepo; const Arguments: TArray<string>): Integer;
+begin
+  var Args := TArgs.Create(Arguments, 'n|max-count= # format|pretty= oneline');
+  if Length(Args.All) > 0 then
+  begin
+    Note('fatal: bad revision ''' + Args.All[0] + '''');
+    Exit(1);
+  end;
+  Result := 0;
+  if not Repo.Refs.Exists(StashRef) then
+    Exit;
+  var Template := Args.Get('pretty', '%gd: %gs');
+  if Args.Has('oneline') then
+    Template := '%h %gd: %gs';
+  if Template.StartsWith('format:') then
+    Template := Template.Substring(7)
+  else if Template.StartsWith('tformat:') then
+    Template := Template.Substring(8);
+  var Entries := Repo.Refs.ReadLog(StashRef);
+  var Limit := Args.GetInt('max-count', Args.GetInt('#', MaxInt));
+  for var I := High(Entries) downto 0 do
+  begin
+    var Number := High(Entries) - I;
+    if Number >= Limit then
+      Break;
+    var Text := Template
+        .Replace('%gd', 'stash@{' + Number.ToString + '}')
+        .Replace('%gD', StashRef + '@{' + Number.ToString + '}')
+        .Replace('%gs', Entries[I].Message.Replace('%', '%%'));
+    if Text.Contains('%') then
+      Text := Chomp(
+        TCommitFormat.Create(Repo, 'tformat:' + Text, False, False, False).Show(
+          Repo.Objects.ReadCommit(Entries[I].NewId)
+        )
+      );
+    EmitLine(Text);
+  end;
+end;
+
+function RunShow(const Context: TContext; const Arguments: TArray<string>): Integer;
+begin
+  var Repo := Context.Repo;
+  var Flags: TArray<string> := [];
+  var Names: TArray<string> := [];
+  var WithUntracked := Repo.Config.GetBool('stash.showincludeuntracked', False);
+  var OnlyUntracked := False;
+  for var Text in Arguments do
+    case Text of
+      '-u', '--include-untracked': WithUntracked := True;
+      '--no-include-untracked':
+      begin
+        WithUntracked := False;
+        OnlyUntracked := False;
+      end;
+      '--only-untracked': OnlyUntracked := True;
+      '--': ;
+    else
+      if Text.StartsWith('-') then
+        Flags := Flags + [Text]
+      else
+        Names := Names + [Text];
+    end;
+  var Stash := FindStash(Repo, Names);
+  if Length(Flags) = 0 then
+  begin
+    if Repo.Config.GetBool('stash.showstat', True) then
+      Flags := Flags + ['--stat'];
+    if Repo.Config.GetBool('stash.showpatch', False) then
+      Flags := Flags + ['-p'];
+    if Length(Flags) = 0 then
+      Exit(0);
+  end;
+  var OldTree := Repo.Objects.ReadCommit(Stash.Base).Tree;
+  var NewTree := Repo.Objects.ReadCommit(Stash.Id).Tree;
+  if OnlyUntracked then
+  begin
+    OldTree := EmptyTree;
+    NewTree := EmptyTree;
+    // It is not in the database unless a commit has it
+    Repo.Objects.Write(TObjectKind.Tree, []);
+  end;
+  if (WithUntracked or OnlyUntracked) and not Stash.Untracked.IsZero then
+  begin
+    var Both := TIndex.Create('', '');
+    if not OnlyUntracked then
+      for var Item in FlattenTree(Repo.Objects, NewTree) do
+        Both.Put(MakeEntry(Item.Path, Item.Mode, Item.Id));
+    for var Item in FlattenTree(
+      Repo.Objects,
+      Repo.Objects.ReadCommit(Stash.Untracked).Tree
+    ) do
+    begin
+      if Both.Contains(Item.Path) then
+        raise EPit.Create('worktree and untracked commit have duplicate entries: ' + Item.Path);
+      Both.Put(MakeEntry(Item.Path, Item.Mode, Item.Id));
+    end;
+    NewTree := WriteTreeOf(Both, Repo.Objects);
+  end;
+  var Proc: TCommandProc;
+  FindCommand('diff', Proc);
+  Context.Arguments := Flags + [OldTree.ToHex, NewTree.ToHex];
+  Result := Proc(Context);
+end;
+
+function RunBranchOf(const Context: TContext; const Arguments: TArray<string>): Integer;
+begin
+  var Args := TArgs.Create(Arguments, '');
+  var Names := Args.All;
+  if Length(Names) = 0 then
+  begin
+    Note('No branch name specified');
+    Exit(1);
+  end;
+  var Stash := FindStash(Context.Repo, Copy(Names, 1, Length(Names)));
+  var Proc: TCommandProc;
+  FindCommand('checkout', Proc);
+  Context.Arguments := ['-b', Names[0], Stash.Base.ToHex];
+  Result := Proc(Context);
+  if Result <> 0 then
+    Exit;
+  Result := ApplyStash(Context, Stash, True, False);
+  if (Result = 0) and (Stash.Number >= 0) then
+    DropStash(Context.Repo, Stash, False);
+end;
+
+function RunStash(const Context: TContext): Integer;
+const
+  Verbs: array[0..10] of string = (
+    'push',
+    'save',
+    'list',
+    'show',
+    'pop',
+    'apply',
+    'drop',
+    'clear',
+    'branch',
+    'create',
+    'store'
+  );
+begin
+  var Arguments := Context.Arguments;
+  var Verb := '';
+  if Length(Arguments) > 0 then
+    for var Known in Verbs do
+      if Arguments[0] = Known then
+        Verb := Known;
+  var Repo := Context.Repo;
+  if Verb = '' then
+  begin
+    // Only options may follow when `push` is left out
+    var Args := TArgs.Create(Arguments, PushFlags);
+    if Length(Args.Free) > 0 then
+      raise EPit.CreateFmt(
+        'subcommand wasn''t specified; ''push'' can''t be assumed due to unexpected token ''%s''',
+        [Args.Free[0]]
+      );
+    var Options := PushOptionsOf(Arguments, Args);
+    Options.Paths := Args.AfterDashes;
+    Exit(PushStash(Repo, Options));
+  end;
+  Arguments := Copy(Arguments, 1, Length(Arguments));
+  Result := 0;
+  case Verb of
+    'push':
+    begin
+      var Args := TArgs.Create(Arguments, PushFlags);
+      var Options := PushOptionsOf(Arguments, Args);
+      Options.Paths := Args.All;
+      Result := PushStash(Repo, Options);
+    end;
+    'save':
+    begin
+      var Args := TArgs.Create(Arguments, PushFlags);
+      var Options := PushOptionsOf(Arguments, Args);
+      if Length(Args.All) > 0 then
+        Options.Message := string.Join(' ', Args.All);
+      Result := PushStash(Repo, Options);
+    end;
+    'list': Result := RunList(Repo, Arguments);
+    'show': Result := RunShow(Context, Arguments);
+    'branch': Result := RunBranchOf(Context, Arguments);
+    'clear':
+    begin
+      if Length(TArgs.Create(Arguments, '').All) > 0 then
+        raise EPit.CreateError('git stash clear with arguments is unimplemented');
+      if Repo.Refs.Exists(StashRef) then
+        Repo.Refs.Delete(StashRef);
+    end;
+    'create':
+    begin
+      Repo.NeedWorkTree;
+      var Options := Default(TPushOptions);
+      Options.Message := string.Join(' ', Arguments);
+      var Made: TMadeStash;
+      if MakeStash(Repo, TIndex.Create(Repo.IndexPath, Repo.WorkTree), Options, Made) then
+        EmitLine(Made.Id.ToHex);
+    end;
+    'store':
+    begin
+      var Args := TArgs.Create(Arguments, 'm|message= q|quiet');
+      if Length(Args.All) <> 1 then
+      begin
+        Note('"git stash store" requires one <commit> argument');
+        Exit(1);
+      end;
+      var Id: TOid;
+      if not TryResolveCommit(Repo, Args.All[0], Id) then
+      begin
+        Note('Cannot update ' + StashRef + ' with ' + Args.All[0]);
+        Exit(1);
+      end;
+      if not LooksLikeStash(Repo, Id) then
+        raise EPit.CreateFmt('''%s'' is not a stash-like commit', [Id.ToHex]);
+      StoreStash(Repo, Id, Args.Get('message', 'Created via "git stash store".'));
+    end;
+    'drop':
+    begin
+      var Args := TArgs.Create(Arguments, 'q|quiet');
+      var Stash := FindStash(Repo, Args.All);
+      NeedEntry(Stash);
+      DropStash(Repo, Stash, Args.Has('quiet'));
+    end;
+  else
+    // pop and apply
+    Repo.NeedWorkTree;
+    var Args := TArgs.Create(Arguments, 'index q|quiet');
+    var Stash := FindStash(Repo, Args.All);
+    if Verb = 'pop' then
+      NeedEntry(Stash);
+    Result := ApplyStash(Context, Stash, Args.Has('index'), Args.Has('quiet'));
+    if Verb = 'pop' then
+      if Result = 0 then
+        DropStash(Repo, Stash, Args.Has('quiet'))
+      else
+        EmitLine('The stash entry is kept in case you need it again.');
+  end;
+end;
+
+{ For other commands }
+
+function CreateAutoStash(const Repo: TRepo): TOid;
+begin
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
+  var Options := Default(TPushOptions);
+  Options.Message := 'autostash';
+  var Made: TMadeStash;
+  if Repo.HeadCommit.IsZero or Index.HasConflicts or not MakeStash(Repo, Index, Options, Made) then
+    Exit(TOid.Zero);
+  Result := Made.Id;
+  Note('Created autostash: ' + Repo.Objects.Abbreviate(Result));
+  TCheckout.Create(Repo, Index).Force(Repo.HeadTree);
+  Index.Save;
+end;
+
+procedure SaveAutoStash(const Repo: TRepo; const Id: TOid);
+begin
+  StoreStash(Repo, Id, 'autostash');
+  Note(
+    'Autostash exists; creating a new stash entry.'#10'Your changes are safe in the stash.'#10 +
+        'You can run "git stash pop" or "git stash drop" at any time.'
+  );
+end;
+
+procedure ApplyAutoStash(const Repo: TRepo; const Id: TOid);
+begin
+  var Labels := Default(TMergeLabels);
+  Labels.Base := 'Stash base';
+  Labels.Ours := 'Updated upstream';
+  Labels.Theirs := 'Stashed changes';
+  var Outcome: Integer;
+  try
+    Outcome := DoApply(Repo, StashOf(Repo, '', Id), False, True, Labels);
+  except
+    on E: EPit do
+    begin
+      Note(E.Prefix + E.Message);
+      Outcome := E.ExitCode;
+    end;
+  end;
+  if Outcome = 0 then
+  begin
+    Note('Applied autostash.');
+    Exit;
+  end;
+  StoreStash(Repo, Id, 'autostash');
+  Note(
+    'Applying autostash resulted in conflicts.'#10'Your changes are safe in the stash.'#10 +
+        'You can run "git stash pop" or "git stash drop" at any time.'
+  );
+end;
+
+procedure EndMergeAutoStash(const Repo: TRepo; Apply: Boolean);
+begin
+  var Path := Repo.GitPath(MergeAutoStash);
+  if not IsFile(Path) then
+    Exit;
+  var Id := TOid.Parse(ReadText(Path).Trim);
+  if Apply then
+    ApplyAutoStash(Repo, Id)
+  else
+    SaveAutoStash(Repo, Id);
+  RemoveFile(Path);
+end;
+
+procedure RegisterStash;
+begin
+  RegisterCommand('stash', 'Put local changes aside and bring them back', RunStash);
+end;
+
+end.

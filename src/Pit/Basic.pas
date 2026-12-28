@@ -21,6 +21,7 @@ uses
   Pit.History,
   Pit.Ignore,
   Pit.Index,
+  Pit.Interactive,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,
@@ -83,11 +84,19 @@ function RunAdd(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add'
+    'A|all u|update f|force n|dry-run v|verbose N|intent-to-add p|patch i|interactive'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
   var Names := Args.All;
+  if (Args.Has('patch') or Args.Has('interactive')) and Args.Has('dry-run') then
+    raise EPit.Create(
+      'options ''--dry-run'' and ''--interactive/--patch'' cannot be used together'
+    );
+  if Args.Has('patch') then
+    Exit(RunAddPatch(Context, Names));
+  if Args.Has('interactive') then
+    Exit(RunAddInteractive(Context, Names));
   Result := 0;
   if (Length(Names) = 0) and not Args.Has('all') and not Args.Has('update') then
   begin
@@ -796,7 +805,7 @@ end;
 
 function RunReset(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'soft mixed hard keep q|quiet');
+  var Args := TArgs.Create(Context.Arguments, 'soft mixed hard keep q|quiet p|patch');
   var Repo := Context.Repo;
   var Names := Args.Free;
   var Target := 'HEAD';
@@ -814,6 +823,12 @@ begin
         not TIndex.Create(Repo.IndexPath, Repo.WorkTree).Contains(RepoPath(Repo, Names[0])) then
       raise UnknownRevision(Names[0]);
   var Paths := Names + Args.AfterDashes;
+  if Args.Has('patch') then
+  begin
+    if Args.Has('soft') or Args.Has('mixed') or Args.Has('hard') or Args.Has('keep') then
+      raise EPit.Create('options ''--patch'' and ''--{hard,mixed,soft}'' cannot be used together');
+    Exit(RunResetPatch(Repo, Target, Paths));
+  end;
   Result := 0;
   if Length(Paths) > 0 then
   begin
