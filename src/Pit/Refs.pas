@@ -29,6 +29,10 @@ type
   // The identity written to the reflog
   TWhoAmI = reference to function: string;
 
+  // Told about each change of references: State is `prepared` or `committed`, and Lines are
+  // `OLD NEW NAME`. The change is not made when it returns False for `prepared`.
+  TRefTransaction = reference to function(const State, Lines: string): Boolean;
+
   TRefStore = class(TRefObject)
   private
     FDirectory: string;
@@ -73,7 +77,9 @@ type
     procedure SaveLog(const Name: string; const Entries: TArray<TReflogEntry>);
     function ShouldLog(const Name: string): Boolean;
     procedure WriteLoose(const Name, Contents: string);
+    procedure Announce(const Lines: string);
   public
+    OnTransaction: TRefTransaction;
     constructor Create(const ADirectory: string; const AConfig: TConfig; const AWho: TWhoAmI);
     destructor Destroy; override;
     // The target of a symbolic reference, or an empty string
@@ -405,6 +411,16 @@ begin
   Lock.Commit(BytesOf(Contents + NewLine));
 end;
 
+// Before a change, with the locks taken
+procedure TRefStore.Announce(const Lines: string);
+begin
+  if Assigned(OnTransaction) and not OnTransaction('prepared', Lines) then
+  begin
+    OnTransaction('aborted', Lines);
+    raise EPit.Create('ref updates aborted by hook');
+  end;
+end;
+
 procedure TRefStore.WriteLoose(const Name, Contents: string);
 begin
   CommitRef(LockRef(Name), Name, Contents);
@@ -476,6 +492,15 @@ begin
   var OldId: TOid;
   if not TryRead(Final, OldId) then
     OldId := TOid.Zero;
+  // The old value is only known to those who have asked for it
+  var Lines := NewId.ToHex + ' ' + Final + NewLine;
+  if MustMatch then
+    Lines := OldId.ToHex + ' ' + Lines
+  else
+    Lines := TOid.Zero.ToHex + ' ' + Lines;
+  if (Name = 'HEAD') and (Final <> Name) then
+    Lines := Lines.Replace(' ' + Final, ' HEAD') + Lines;
+  Announce(Lines);
   // The logs first, so that their entries are in the order of the changes
   if OldId <> NewId then
     WriteLog(Final, OldId, NewId, Message);
@@ -488,6 +513,8 @@ begin
     CommitRef(Lock, Final, NewId.ToHex)
   else
     Lock.Release;
+  if Assigned(OnTransaction) then
+    OnTransaction('committed', Lines);
 end;
 
 procedure TRefStore.Update(const Name: string; const NewId: TOid; const Message: string);
@@ -518,9 +545,17 @@ begin
   var OldId: TOid;
   if not TryRead(Name, OldId) then
     OldId := TOid.Zero;
+  var Lines := NewId.ToHex + ' ' + Name + NewLine;
+  if MustMatch or (Name = 'ORIG_HEAD') or (Name = 'HEAD') then
+    Lines := OldId.ToHex + ' ' + Lines
+  else
+    Lines := TOid.Zero.ToHex + ' ' + Lines;
+  Announce(Lines);
   if Message <> '' then
     WriteLog(Name, OldId, NewId, Message);
   CommitRef(Lock, Name, NewId.ToHex);
+  if Assigned(OnTransaction) then
+    OnTransaction('committed', Lines);
 end;
 
 procedure TRefStore.UpdateDirect(const Name: string; const NewId: TOid; const Message: string);
@@ -552,6 +587,8 @@ begin
   var Lock := LockRef(Name);
   if MustMatch then
     Expect(Name, Expected);
+  var Lines := Expected.ToHex + ' ' + TOid.Zero.ToHex + ' ' + Name + NewLine;
+  Announce(Lines);
   // Held until the file is gone too, or `pack-refs` could bring the reference back
   var PackedLock := LockPacked;
   LoadPacked;
@@ -567,6 +604,8 @@ begin
   Lock.Release;
   RemoveEmptyDirectories(ParentOf(FDirectory + '/' + Name), FDirectory + '/refs/heads');
   RemoveEmptyDirectories(ParentOf(FDirectory + '/logs/' + Name), FDirectory + '/logs/refs/heads');
+  if Assigned(OnTransaction) then
+    OnTransaction('committed', Lines);
 end;
 
 procedure TRefStore.Delete(const Name: string);

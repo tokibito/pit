@@ -15,6 +15,8 @@ procedure EmitBytes(const Bytes: TBytes);
 procedure FlushOutput;
 // To the error output, after what was written to the standard output
 procedure Note(const Text: string);
+// What another program has written for the error output
+procedure ErrorBytes(const Bytes: TBytes);
 
 // The standard input as bytes, and split at line breaks or zeros
 function ReadInput: TBytes;
@@ -102,6 +104,13 @@ procedure Note(const Text: string);
 begin
   FlushOutput;
   WriteLn(ErrOutput, Text);
+end;
+
+procedure ErrorBytes(const Bytes: TBytes);
+begin
+  FlushOutput;
+  TConsole.Error.WriteBuffer(Bytes, 0, Length(Bytes));
+  Flush(ErrOutput);
 end;
 
 function ReadInput: TBytes;

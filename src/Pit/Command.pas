@@ -34,7 +34,7 @@ type
 
 var
   // Called with the repository a command works in. Units that need it can not be used from here.
-  RepoOpened: procedure(const Repo: TRepo);
+  RepoOpened: reference to procedure(const Repo: TRepo);
 
 procedure RegisterCommand(const Name, Summary: string; const Proc: TCommandProc);
 function FindCommand(const Name: string; out Proc: TCommandProc): Boolean;

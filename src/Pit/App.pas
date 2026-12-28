@@ -21,12 +21,15 @@ uses
   Pit.Convert,
   Pit.Drivers,
   Pit.Files,
+  Pit.Hooks,
   Pit.Maintenance,
   Pit.Merging,
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
   Pit.Remotes,
+  Pit.Repo,
+  Pit.Trailers,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -38,6 +41,8 @@ begin
   RegisterMaintenance;
   RegisterPlumbing;
   RegisterAttributes;
+  RegisterHooks;
+  RegisterTrailers;
 end;
 
 function UsageText: string;
@@ -123,7 +128,12 @@ end;
 function RunPit(const Arguments: TArray<string>): Integer;
 begin
   RegisterAll;
-  RepoOpened := AttachMergeDrivers;
+  RepoOpened :=
+      procedure(const Repo: TRepo)
+      begin
+        AttachMergeDrivers(Repo);
+        AttachReferenceHook(Repo);
+      end;
   try
     try
       Result := RunCommand(Arguments);
