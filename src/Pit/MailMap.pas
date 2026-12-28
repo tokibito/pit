@@ -141,6 +141,8 @@ end;
 
 function TMailMap.MapIdent(const Ident: string): string;
 begin
+  if FItems.Count = 0 then
+    Exit(Ident);
   var Name: string;
   var Email: string;
   var Time: Int64;

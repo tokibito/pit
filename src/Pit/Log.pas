@@ -629,8 +629,8 @@ begin
   else
     EmitText(BytesOf(Text));
   FinishGraph;
-  FIsMerged := (Length(Commit.Parents) > 1) and Options.HasAny and
-      (Merges in [TMergeStyle.Combined, TMergeStyle.Dense]);
+  FIsMerged := Options.HasAny and (Merges in [TMergeStyle.Combined, TMergeStyle.Dense]) and
+      (Commit.ParentCount > 1);
   if (not FHasChanges or not Options.HasAny) and not FIsMerged then
     Exit;
   if FIsMerged then
@@ -679,7 +679,14 @@ begin
     end;
     Exit(True);
   end;
-  var IsMerge := Length(Commit.Parents) > 1;
+  if not IsLimited and not Options.HasAny then
+  begin
+    // The changes are not looked at
+    FHasChanges := False;
+    ShowOne(Commit, Context, []);
+    Exit(True);
+  end;
+  var IsMerge := Commit.ParentCount > 1;
   if IsMerge and (Merges = TMergeStyle.None) then
   begin
     if IsLimited then
@@ -735,7 +742,7 @@ begin
   Result := #0;
   if Item.IsBoundary then
     Exit('-');
-  if (Args.Has('cherry-mark') or Args.Has('cherry')) and Item.IsCopy then
+  if Item.IsCopy and (Args.Has('cherry-mark') or Args.Has('cherry')) then
     Exit('=');
   if Args.Has('left-right') then
     if Item.IsLeft then
@@ -750,7 +757,7 @@ function SideOf(const Item: TRevItem; const Args: TArgs): Char;
 begin
   if Item.IsBoundary then
     Result := '-'
-  else if (Args.Has('cherry-mark') or Args.Has('cherry')) and Item.IsCopy then
+  else if Item.IsCopy and (Args.Has('cherry-mark') or Args.Has('cherry')) then
     Result := '='
   else if Item.IsLeft then
     Result := '<'
@@ -894,6 +901,14 @@ begin
   end;
 end;
 
+function MoveTo(const Graph: TGraph; const Item: TRevItem; Dot: Char): TProc;
+begin
+  Result := procedure
+  begin
+    Graph.Next(Item.Commit.Id, Item.Drawn, Dot);
+  end;
+end;
+
 function RunLogWith(const Context: TContext; IsRaw: Boolean): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, LogFlags);
@@ -979,13 +994,19 @@ begin
   end;
   if Args.Has('walk-reflogs') and ShowsGraph then
     raise EPit.Create('options ''--walk-reflogs'' and ''--graph'' cannot be used together');
+  var ShowsParents := Args.Has('parents');
+  var ShowsChildren := Args.Has('children');
+  var ShowsSource := Args.Has('source');
+  var HasMarks := Args.Has('left-right') or Args.Has('cherry-mark') or Args.Has('cherry');
   WalkRevisions(
     Repo,
     Walk,
     function(Item: TRevItem): Boolean
     begin
       var Details := TCommitContext.None;
-      var Mark := MarkOf(Item, Args);
+      var Mark := #0;
+      if HasMarks or Item.IsBoundary then
+        Mark := MarkOf(Item, Args);
       if ShowsGraph then
       begin
         var Dot := '*';
@@ -993,21 +1014,17 @@ begin
           Dot := 'o'
         else if Mark <> #0 then
           Dot := Mark;
-        Writer.MoveGraph :=
-            procedure
-            begin
-              Writer.Graph.Next(Item.Commit.Id, Item.Drawn, Dot);
-            end;
+        Writer.MoveGraph := MoveTo(Writer.Graph, Item, Dot);
       end
       else
         Details.Mark := Mark;
       Details.Side := SideOf(Item, Args);
-      if Args.Has('parents') then
+      if ShowsParents then
         Details.Links := Item.Parents;
-      if Args.Has('children') then
+      if ShowsChildren then
         Details.Links := Item.Children;
       Details.Source := Item.Source;
-      Details.ShowsSource := Args.Has('source');
+      Details.ShowsSource := ShowsSource;
       Result := Writer.Show(Item.Commit, Details);
     end
   );

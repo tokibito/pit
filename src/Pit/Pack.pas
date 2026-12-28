@@ -52,6 +52,9 @@ type
     // An index of version 1 has no checksums of the entries
     FHasCrcs: Boolean;
     FNames: TOidTable;
+    // The answer of LowerBound before: a name is often shortened and then read
+    FLastId: TOid;
+    FLastPosition: Integer;
     // All of a pack that has no file
     FBytes: TBytes;
     FFile: TFileStream;
@@ -571,12 +574,16 @@ end;
 
 function TPack.LowerBound(const Id: TOid): Integer;
 begin
+  if (FNames <> nil) and (Id = FLastId) then
+    Exit(FLastPosition);
   LoadIndex;
   var First := Integer(Id.A shr 56);
   var Low := 0;
   if First > 0 then
     Low := Integer(BE32(FIndex, 8 + (First - 1) * 4));
   Result := FNames.LowerBound(Id, Low, Integer(BE32(FIndex, 8 + First * 4)));
+  FLastId := Id;
+  FLastPosition := Result;
 end;
 
 function TPack.HasAlike(Position: Integer; const Id: TOid): Boolean;
@@ -720,16 +727,26 @@ function TPack.ReadAt(const Offset: Int64): TRawObject;
 begin
   if FCache.TryGetValue(Offset, Result) then
     Exit;
+  Result := Default(TRawObject);
+  var Entry := ReadEntry(Offset);
+  if Entry.EntryKind = TPackEntryKind.Whole then
+  begin
+    Result.Kind := Entry.Kind;
+    Result.Data := ReadContents(Entry);
+    Exit;
+  end;
   // The deltas from the wanted object down to its base
   var Deltas := TVec<TBytes>.Create;
   var Offsets := TVec<Int64>.Create;
   var At := Offset;
   var IsOutside := False;
-  Result := Default(TRawObject);
   repeat
-    if FCache.TryGetValue(At, Result) then
-      Break;
-    var Entry := ReadEntry(At);
+    if At <> Offset then
+    begin
+      if FCache.TryGetValue(At, Result) then
+        Break;
+      Entry := ReadEntry(At);
+    end;
     if Entry.EntryKind = TPackEntryKind.Whole then
     begin
       Result.Kind := Entry.Kind;
@@ -755,8 +772,6 @@ begin
       At := OffsetAt(Position);
     end;
   until False;
-  if Deltas.Count = 0 then
-    Exit;
   if not IsOutside then
     Remember(At, Result);
   for var I := Deltas.Count - 1 downto 0 do

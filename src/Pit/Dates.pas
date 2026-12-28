@@ -45,8 +45,15 @@ const
     'Dec'
   );
 
+var
+  // The answer before: mostly the next date is in the same zone
+  LastZone: string;
+  LastMinutes: Integer;
+
 function OffsetMinutes(const Zone: string): Integer;
 begin
+  if Zone = LastZone then
+    Exit(LastMinutes);
   Result := 0;
   var Value: Integer;
   if (Length(Zone) = 5) and TryStrToInt(Zone.Substring(1), Value) then
@@ -55,6 +62,8 @@ begin
     if Zone.StartsWith('-') then
       Result := -Result;
   end;
+  LastZone := Zone;
+  LastMinutes := Result;
 end;
 
 function ZoneText(Minutes: Integer): string;

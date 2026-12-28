@@ -260,4 +260,27 @@ begin
   );
 end;
 
+[Test]
+procedure KeepsTreesOfTheIndex;
+begin
+  // No commit has them yet
+  var Box := TSandbox.Create;
+  Pit(Box, '', 'init -q r');
+  Box.WriteFile('r/a', 'a');
+  Box.WriteFile('r/d/b', 'b');
+  Pit(Box, 'r', 'add .');
+  var Tree := Pit(Box, 'r', 'write-tree');
+  Pit(Box, 'r', 'gc -q --prune=now');
+  Assert(Pit(Box, 'r', 'cat-file -t ' + Tree) = 'tree');
+  Assert(Pit(Box, 'r', 'fsck --strict').IndexOf('dangling') < 0);
+  Pit(Box, 'r', 'commit -q -m one');
+  Assert(Pit(Box, 'r', 'rev-parse HEAD^{tree}') = Tree);
+  // The empty tree too
+  Pit(Box, 'r', 'rm -q -r .');
+  Pit(Box, 'r', 'write-tree');
+  Pit(Box, 'r', 'update-ref -d HEAD');
+  Pit(Box, 'r', 'gc -q --prune=now');
+  Succeeds(Box.Git('r', ['fsck', '--strict']));
+end;
+
 end.

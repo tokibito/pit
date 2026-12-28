@@ -60,6 +60,9 @@ type
     FGlobal, FInfo: TArray<TAttributeRule>;
     FByDirectory: TDictionary<string, TArray<TAttributeRule>>;
     FMacros: TDictionary<string, TArray<TAttribute>>;
+    // The last directory whose files have no rules at all, with a `/` at its end
+    FPlainFolder: string;
+    FHasPlain: Boolean;
     procedure Load;
     procedure AddMacros(const Rules: TArray<TAttributeRule>);
     function ReadWorkTree(const Name: string; out Text: string): Boolean;
@@ -318,6 +321,7 @@ end;
 
 procedure TAttributes.Reset;
 begin
+  FHasPlain := False;
   FByDirectory.Clear;
   FMacros.Clear;
   FLoaded := False;
@@ -452,6 +456,9 @@ end;
 function TAttributes.All(const Path: string; IsDirectory: Boolean): TArray<TAttribute>;
 begin
   Load;
+  var Own := Path.Substring(0, Path.LastIndexOf('/') + 1);
+  if FHasPlain and (Own = FPlainFolder) then
+    Exit([]);
   var Values: TArray<TAttribute>;
   var Known: TArray<Boolean>;
   SetLength(Values, Names.Count);
@@ -497,8 +504,15 @@ begin
     Folders := Folders + [Path.Substring(0, Slash)];
     Slash := Path.IndexOf('/', Slash + 1);
   end;
+  var Count := Length(FInfo) + Length(FGlobal);
   for var Folder in Folders do
-    RulesOf(Folder);
+    Inc(Count, Length(RulesOf(Folder)));
+  if Count = 0 then
+  begin
+    FPlainFolder := Own;
+    FHasPlain := True;
+    Exit([]);
+  end;
   Apply(FInfo, Path);
   for var I := High(Folders) downto 0 do
   begin

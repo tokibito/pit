@@ -78,6 +78,8 @@ type
     FOptions: TFormatOptions;
     FColors: TColors;
     FName: string;
+    FIsUser: Boolean;
+    FIsOneLine: Boolean;
     FTemplate: string;
     FSeparated: Boolean;
     FMailmap: TMailmap;
@@ -90,6 +92,7 @@ type
     function NotesReader: TNotesReader;
     function GetDates: TDateMode;
     function IsDecorated(const Name: string): Boolean;
+    function MessageText(const Commit: TCommit): string;
     function DateText(const Ident: string): string;
     function MapIdent(const Ident: string): string;
     function IdentPart(const Ident: string; Part: Char; out Text: string): Boolean;
@@ -285,6 +288,8 @@ begin
     if not Options.HasDates then
       FOptions.Dates := TDateMode.Parse('short');
   end;
+  FIsUser := FName = 'user';
+  FIsOneLine := FName = 'oneline';
   if (Options.Decorate <> 'no') or FTemplate.Contains('%d') or FTemplate.Contains('%D') or
       FTemplate.Contains('%(decorate') then
     LoadNames;
@@ -402,17 +407,17 @@ end;
 
 function TCommitFormat.IsLong: Boolean;
 begin
-  Result := (FName <> 'oneline') and (FName <> 'user');
+  Result := not FIsOneLine and not FIsUser;
 end;
 
 function TCommitFormat.IsOneLine: Boolean;
 begin
-  Result := FName = 'oneline';
+  Result := FIsOneLine;
 end;
 
 function TCommitFormat.IsUser: Boolean;
 begin
-  Result := FName = 'user';
+  Result := FIsUser;
 end;
 
 function TCommitFormat.ShortId(const Id: TOid): string;
@@ -1094,10 +1099,12 @@ end;
 
 function TCommitFormat.ExpandTabs(const Text: string): string;
 begin
+  if not Text.Contains(#9) then
+    Exit(Text);
   var Size := FOptions.TabSize;
   if Size < 0 then
     Size := 8 * Ord((FName = 'medium') or (FName = 'full') or (FName = 'fuller'));
-  if (Size = 0) or not Text.Contains(#9) then
+  if Size = 0 then
     Exit(Text);
   Result := '';
   for var Line in Text.Split([NewLine]) do
@@ -1142,9 +1149,22 @@ begin
       Result := 'commit ' + Prefix + Result.Substring(7);
 end;
 
+// The message with an indent, and the notes
+function TCommitFormat.MessageText(const Commit: TCommit): string;
+begin
+  var Text := MessageOf(Commit);
+  if (Text <> '') and (Text[Length(Text)] <= ' ') then
+    Text := Text.TrimRight([#10, ' ', #9]);
+  Result := '';
+  if (Text <> '') and ((Text[1] > ' ') or (Text.Trim <> '')) then
+    Result := IndentText(ExpandTabs(Text) + NewLine, '    ');
+  if Length(FOptions.NotesRefs) > 0 then
+    Result := Result + NotesReader.Describe(Commit.Id);
+end;
+
 function TCommitFormat.Show(const Commit: TCommit; const Details: TCommitContext): string;
 begin
-  if FName = 'user' then
+  if FIsUser then
   begin
     Result := SignatureOf(Commit) + Expand(Commit, Details);
     if not FSeparated then
@@ -1156,17 +1176,14 @@ begin
     Names := DecorationText(Commit.Id);
   var Title := IdText(Commit.Id);
   if Details.Mark <> #0 then
-    if FName = 'oneline' then
-      Title := Details.Mark + ' ' + Title
-    else
-      Title := Details.Mark + ' ' + Title;
+    Title := Details.Mark + ' ' + Title;
   for var Link in Details.Links do
     Title := Title + ' ' + IdText(Link);
   if not Details.From.IsZero then
     Title := Title + ' (from ' + IdText(Details.From) + ')';
   if Details.ShowsSource then
     Title := Title + #9 + Details.Source;
-  if FName = 'oneline' then
+  if FIsOneLine then
   begin
     Result := FColors.Paint('diff.commit', Title) + Names + ' ';
     if Details.LogName <> '' then
@@ -1179,6 +1196,16 @@ begin
       if Notes <> '' then
         Result := Result + Notes.Substring(1) + NewLine;
     end;
+    Exit;
+  end;
+  if (FName = 'medium') and (Details.LogName = '') and not FOptions.ShowSignature and
+      (Commit.ParentCount < 2) then
+  begin
+    // The usual case at once
+    var Author := MapIdent(Commit.Author);
+    Result := FColors.Paint('diff.commit', 'commit ' + Title) + Names + NewLine + 'Author: ' +
+        WhoText(Author) + NewLine + 'Date:   ' + DateText(Author) + NewLine + NewLine +
+        MessageText(Commit);
     Exit;
   end;
   Result := FColors.Paint('diff.commit', 'commit ' + Title) + Names + NewLine;
@@ -1204,7 +1231,9 @@ begin
       Result := Result + NewLine;
     end;
     var Author := MapIdent(Commit.Author);
-    var Committer := MapIdent(Commit.Committer);
+    var Committer := '';
+    if (FName = 'full') or (FName = 'fuller') then
+      Committer := MapIdent(Commit.Committer);
     case FName of
       'fuller':
         Result := Result + 'Author:     ' + WhoText(Author) + NewLine + 'AuthorDate: ' +
@@ -1222,9 +1251,11 @@ begin
   Result := Result + NewLine;
   if FName = 'short' then
     Result := Result + '    ' + Commit.Subject + NewLine
-  else if Commit.Message.Trim <> '' then
-    Result := Result +
-        IndentText(ExpandTabs(MessageOf(Commit).TrimRight([#10, ' ', #9])) + NewLine, '    ');
+  else
+  begin
+    Result := Result + MessageText(Commit);
+    Exit;
+  end;
   if Length(FOptions.NotesRefs) > 0 then
     Result := Result + NotesReader.Describe(Commit.Id);
 end;

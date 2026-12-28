@@ -63,6 +63,8 @@ type
     function Find(const AName: string): TCachedTree;
     // As Find, but makes a new one
     function Need(const AName: string): TCachedTree;
+    // The names of the trees that are known, below it too
+    function AllIds: TArray<TOid>;
   end;
 
   // The versions a resolved conflict had, by stage from 1 on. A mode of 0 is for a missing one.
@@ -217,6 +219,15 @@ begin
     if Child.Name = AName then
       Exit(Child);
   Result := nil;
+end;
+
+function TCachedTree.AllIds: TArray<TOid>;
+begin
+  Result := [];
+  if Count >= 0 then
+    Result := [Id];
+  for var Child in Children do
+    Result := Result + Child.AllIds;
 end;
 
 function TCachedTree.Need(const AName: string): TCachedTree;

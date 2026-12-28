@@ -465,11 +465,13 @@ end;
 
 function TArgs.LastOf(const Names: string): string;
 begin
+  Result := '';
+  if FValues.Count = 0 then
+    Exit;
   var Known := Names.Split([' ']);
   for var I := High(FItems) downto 0 do
     if TArray.Contains<string>(Known, FItems[I].Name) and FValues.ContainsKey(FItems[I].Name) then
       Exit(FItems[I].Name);
-  Result := '';
 end;
 
 function TArgs.GetInt(const Name: string; DefaultValue: Integer): Integer;

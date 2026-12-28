@@ -53,8 +53,11 @@ type
   private
     [weak]
     FStore: TObjectStore;
+    // Where Position counts; the store may have forgotten it. Nil for a commit that was read
+    FGraph: TCommitGraph;
     FParents: TArray<TOid>;
     FParentsKnown: Boolean;
+    FTextsKnown: Boolean;
     FAuthor, FCommitter, FExtra, FMessage: string;
     procedure Load;
     function GetParents: TArray<TOid>;
@@ -79,6 +82,8 @@ type
     Generation: Int64;
     function Subject: string;
     function FirstParent: TOid;
+    // The number of the parents, without looking up their names
+    function ParentCount: Integer;
     property Parents: TArray<TOid> read GetParents write SetParents;
     // `Name <email> seconds zone`
     property Author: string read GetAuthor write FAuthor;
@@ -167,7 +172,6 @@ type
     function GetGraph: TCommitGraph;
     function UsualDigits: Integer;
     function CommitAt(Position: Integer): TCommit;
-    function ParentsAt(Position: Integer): TArray<TOid>;
   public
     // Asked for the replacements before the first object is read
     LoadReplacements: TFunc<TReplacements>;
@@ -264,6 +268,8 @@ procedure SplitIdent(
   out Time: Int64;
   out Zone: string
 );
+// Only the time of an identity
+procedure SplitTime(const Ident: string; out Time: Int64; out Zone: string);
 
 implementation
 
@@ -291,7 +297,9 @@ begin
   // The lines up to the first empty one, joined. Mostly there is only one
   var Text := GetMessage;
   var Stop := Text.IndexOf(NewLine);
-  if (Stop > 0) and ((Stop = Length(Text) - 1) or (Text[Stop + 2] = NewLine)) then
+  if Stop < 0 then
+    Stop := Length(Text);
+  if (Stop > 0) and ((Stop >= Length(Text) - 1) or (Text[Stop + 2] = NewLine)) then
   begin
     Result := Text.Substring(0, Stop).TrimRight;
     if Result.Trim <> '' then
@@ -464,6 +472,24 @@ begin
   end;
 end;
 
+// What comes after the place of the `>`: seconds and the zone
+procedure ParseTime(const Ident: string; Close: Integer; out Time: Int64; out Zone: string);
+begin
+  Zone := '+0000';
+  var Digits := Ident.Substring(Close).Trim;
+  var Space := Digits.IndexOf(' ');
+  if Space >= 0 then
+  begin
+    Zone := Digits.Substring(Space + 1);
+    Digits := Digits.Substring(0, Space);
+    Space := Zone.IndexOf(' ');
+    if Space >= 0 then
+      Zone := Zone.Substring(0, Space);
+  end;
+  if not Int64.TryParse(Digits, Time) then
+    Time := 0;
+end;
+
 procedure SplitIdent(
   const Ident: string;
   out Name, Email: string;
@@ -481,12 +507,16 @@ begin
     Exit;
   Name := Copy(Ident, 1, Open - 1).TrimRight;
   Email := Copy(Ident, Open + 1, Close - Open - 1);
-  var Rest := Copy(Ident, Close + 1, Length(Ident)).Trim.Split([' ']);
-  if Length(Rest) > 0 then
-    if not Int64.TryParse(Rest[0], Time) then
-      Time := 0;
-  if Length(Rest) > 1 then
-    Zone := Rest[1];
+  ParseTime(Ident, Close, Time, Zone);
+end;
+
+procedure SplitTime(const Ident: string; out Time: Int64; out Zone: string);
+begin
+  Time := 0;
+  Zone := '+0000';
+  var Close := Ident.LastIndexOf('>') + 1;
+  if (Close > 0) and (Ident.IndexOf('<') >= 0) and (Ident.IndexOf('<') < Close) then
+    ParseTime(Ident, Close, Time, Zone);
 end;
 
 function TimeOf(const Ident: string): Int64;
@@ -522,19 +552,39 @@ begin
   Result.Parse(Data);
 end;
 
+function ParentsAt(const Graph: TCommitGraph; Position: Integer): TArray<TOid>;
+begin
+  var Parent := Graph.OnlyParentAt(Position);
+  if Parent >= 0 then
+    Exit([Graph.IdAt(Parent)]);
+  var Positions := Graph.ParentsAt(Position);
+  SetLength(Result, Length(Positions));
+  for var I := 0 to High(Positions) do
+    Result[I] := Graph.IdAt(Positions[I]);
+end;
+
 procedure TCommit.Load;
 begin
-  if FStore = nil then
+  if FTextsKnown or (FStore = nil) then
     Exit;
-  // Asks the store while it is known
-  GetParents;
-  var Store := FStore;
-  FStore := nil;
+  FTextsKnown := True;
   // What the graph has is not looked at again
   ParseTexts(
-    Store.ReadKind(Id, TObjectKind.Commit),
-    6 + HexSize + Length(FParents) * (8 + HexSize)
+    FStore.ReadKind(Id, TObjectKind.Commit),
+    6 + HexSize + ParentCount * (8 + HexSize)
   );
+end;
+
+function TCommit.ParentCount: Integer;
+begin
+  if not FParentsKnown and (FGraph <> nil) then
+    case FGraph.OnlyParentAt(Position) of
+      -1: Exit(0);
+      -2: ;
+    else
+      Exit(1);
+    end;
+  Result := Length(GetParents);
 end;
 
 function TCommit.GetParents: TArray<TOid>;
@@ -542,8 +592,8 @@ begin
   if not FParentsKnown then
   begin
     FParentsKnown := True;
-    if Position >= 0 then
-      FParents := FStore.ParentsAt(Position);
+    if FGraph <> nil then
+      FParents := ParentsAt(FGraph, Position);
   end;
   Result := FParents;
 end;
@@ -612,14 +662,13 @@ begin
       FMessage := Text.Substring(At + 1);
       Break;
     end;
-    var Line := Text.Substring(At, Stop - At);
-    At := Stop + 1;
-    if Line.StartsWith('author ') then
-      FAuthor := Line.Substring(7)
-    else if Line.StartsWith('committer ') then
-      FCommitter := Line.Substring(10)
+    if Text.IndexOf('author ', At, 7) = At then
+      FAuthor := Text.Substring(At + 7, Stop - At - 7)
+    else if Text.IndexOf('committer ', At, 10) = At then
+      FCommitter := Text.Substring(At + 10, Stop - At - 10)
     else
-      FExtra := FExtra + Line + NewLine;
+      FExtra := FExtra + Text.Substring(At, Stop - At) + NewLine;
+    At := Stop + 1;
   end;
 end;
 
@@ -1371,19 +1420,12 @@ begin
     Exit;
   Result := TCommit.Create;
   Result.FStore := Self;
+  Result.FGraph := FGraph;
   Result.Position := Position;
   Result.Number := FCommitCount;
   FGraph.LoadAt(Position, Result.Id, Result.Tree, Result.Time, Result.Generation);
   Inc(FCommitCount);
   FGraphCommits[Position] := Result;
-end;
-
-function TObjectStore.ParentsAt(Position: Integer): TArray<TOid>;
-begin
-  var Positions := FGraph.ParentsAt(Position);
-  SetLength(Result, Length(Positions));
-  for var I := 0 to High(Positions) do
-    Result[I] := FGraph.IdAt(Positions[I]);
 end;
 
 function TObjectStore.ReadCommit(const Id: TOid): TCommit;
@@ -1406,8 +1448,13 @@ end;
 
 function TObjectStore.ReadParents(const Commit: TCommit): TArray<TCommit>;
 begin
-  if (Commit.Position >= 0) and (FGraph <> nil) then
+  if (Commit.FGraph <> nil) and (Commit.FGraph = FGraph) then
   begin
+    var Parent := FGraph.OnlyParentAt(Commit.Position);
+    if Parent >= 0 then
+      Exit([CommitAt(Parent)]);
+    if Parent = -1 then
+      Exit([]);
     var Positions := FGraph.ParentsAt(Commit.Position);
     SetLength(Result, Length(Positions));
     for var I := 0 to High(Positions) do
