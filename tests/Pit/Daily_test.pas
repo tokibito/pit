@@ -710,6 +710,51 @@ begin
   );
 end;
 
+[Test]
+procedure GivesChangesBackAfterAFailure;
+begin
+  var Pair := TPair.Create;
+  Pair.Script(
+    '''
+    write a a
+    write b b
+    git add .
+    git commit -m one
+    git checkout -q -b s
+    write n n
+    git add n
+    git commit -m n
+    git checkout -q main
+    write n untracked
+    write b dirty
+    git? merge --autostash s
+    git status -s
+    write c c
+    git add c
+    git commit -m c -- c
+    git merge --autostash s
+    git merge --autostash --ff-only s
+    git rebase --autostash s
+    git rebase --autostash nope
+    git stash list
+    rm n
+    git merge --autostash --squash s
+    git status -s
+    git reset -q --hard
+    git stash list
+    git stash pop
+    '''
+  );
+  Pair.Sandbox.SetVariable('GIT_SEQUENCE_EDITOR', 'false');
+  Pair.Script(
+    '''
+    git rebase -i --autostash s
+    git status -s
+    git stash list
+    '''
+  );
+end;
+
 { Several at once }
 
 [Test]

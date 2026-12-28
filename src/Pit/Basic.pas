@@ -588,7 +588,8 @@ begin
     Rest := Rest + [Text];
   end;
   var Before: TBytes := [];
-  if IsFile(Repo.IndexPath) then
+  var HadIndex := IsFile(Repo.IndexPath);
+  if HadIndex then
     Before := ReadFile(Repo.IndexPath);
   if Args.Has('interactive') then
     RunAddInteractive(Context, Paths)
@@ -600,10 +601,10 @@ begin
     Result := RunCommit(Context);
   finally
     if Result <> 0 then
-    begin
-      var Lock := TLockFile.Create(Repo.IndexPath);
-      Lock.Commit(Before);
-    end;
+      if HadIndex then
+        TLockFile.Create(Repo.IndexPath).Commit(Before)
+      else
+        RemoveFile(Repo.IndexPath);
   end;
 end;
 

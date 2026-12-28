@@ -1186,6 +1186,13 @@ end;
 
 procedure TRebase.Abort;
 begin
+  if not Has('orig-head') then
+  begin
+    // It was interrupted before it had begun
+    EndAutoStash(True);
+    RemoveTree(FRepo.GitPath(StateFolder));
+    Exit;
+  end;
   var Branch := Load('head-name').Trim;
   var OldId := TOid.Parse(Load('orig-head').Trim);
   var Index := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree, True);
@@ -1556,17 +1563,22 @@ begin
   Repo.Refs.LogOnly('HEAD', OldId, Start.Head, Text);
 end;
 
-function StartRebase(const Repo: TRepo; const Start: TStart; const Action: string): Integer;
+// Goes to the commit where the rebase starts. The index is not locked any more after it
+procedure MoveFiles(const Repo: TRepo; const Target: TOid);
 begin
-  var Stashed := TOid.Zero;
-  if Start.AutoStash then
-    Stashed := CreateAutoStash(Repo);
-  var GiveBack: TProc :=
-      procedure
-      begin
-        if not Stashed.IsZero then
-          ApplyAutoStash(Repo, Stashed);
-      end;
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
+  TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(Target).Tree);
+  Index.Save;
+end;
+
+// The rebase itself. Stashed are the changes that were put aside, or zero
+function DoStart(
+  const Repo: TRepo;
+  const Start: TStart;
+  const Action: string;
+  const Stashed: TOid
+): Integer;
+begin
   if HasUnstagedChanges(Repo) then
     raise EPit.CreateError(
       'cannot rebase: You have unstaged changes.'#10'error: Please commit or stash them.'
@@ -1589,7 +1601,8 @@ begin
         SwitchToGiven(Repo, Start, Action);
       if not Start.Quiet then
         EmitLine(Name + ' is up to date.');
-      GiveBack();
+      if not Stashed.IsZero then
+        ApplyAutoStash(Repo, Stashed);
       Exit(0);
     end;
     if not Start.Quiet then
@@ -1629,6 +1642,9 @@ begin
   Range := Range + ')';
 
   MakeDirectories(Repo.GitPath(StateFolder));
+  // First of all, so that `--quit` finds it when the editor never comes back
+  if not Stashed.IsZero then
+    Rebase.Save('autostash', Stashed.ToHex + NewLine);
   var Backup := FormatTodo(Repo, Todo);
   if Start.Interactive then
     Backup := Backup + TodoHelp(Range, IsStrict(Repo));
@@ -1651,7 +1667,6 @@ begin
       on E: EPit do
       begin
         RemoveTree(Repo.GitPath(StateFolder));
-        GiveBack();
         raise;
       end;
     end;
@@ -1685,18 +1700,15 @@ begin
       Inc(Skipped);
     end;
   // The files first: nothing has changed when they cannot be written
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
   try
-    TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(Target).Tree);
+    MoveFiles(Repo, Target);
   except
     on E: EPit do
     begin
       RemoveTree(Repo.GitPath(StateFolder));
-      GiveBack();
       raise;
     end;
   end;
-  Index.Save;
   if Start.Branch = '' then
     Rebase.Save('head-name', 'detached HEAD' + NewLine)
   else
@@ -1731,8 +1743,6 @@ begin
   end;
   if Start.Root and Start.Upstream.IsZero then
     Rebase.Save('squash-onto', Start.Onto.ToHex + NewLine);
-  if not Stashed.IsZero then
-    Rebase.Save('autostash', Stashed.ToHex + NewLine);
   Rebase.Save('end', CountCommands(Todo).ToString + NewLine);
   if Skipped > 0 then
     Rebase.Save('msgnum', Skipped.ToString + NewLine);
@@ -1765,6 +1775,26 @@ begin
   Rebase.LoadOptions;
   Rebase.FForce := Start.Force;
   Result := Rebase.Go;
+end;
+
+function StartRebase(const Repo: TRepo; const Start: TStart; const Action: string): Integer;
+begin
+  var Stashed := TOid.Zero;
+  if Start.AutoStash then
+    Stashed := CreateAutoStash(Repo);
+  try
+    Result := DoStart(Repo, Start, Action, Stashed);
+  except
+    on E: EPit do
+    begin
+      // The rebase has the changes once it is under way
+      if Stashed.IsZero or IsFile(Repo.GitPath(StateFolder + '/autostash')) then
+        raise;
+      Note(E.Prefix + E.Message);
+      ApplyAutoStash(Repo, Stashed);
+      Result := E.ExitCode;
+    end;
+  end;
 end;
 
 const

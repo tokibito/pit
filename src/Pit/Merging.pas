@@ -825,6 +825,36 @@ begin
   );
 end;
 
+// Merges, and brings the changes back that were put aside, unless the user has to finish first
+function MergeWithAutoStash(const Repo: TRepo; const Settings: TMergeSettings): Integer;
+begin
+  try
+    if (Settings.Strategy = 'ort') or
+        (Length(Settings.Ids) = 1) and
+        IsAncestor(Repo.Objects, Settings.Ids[0], Repo.HeadCommit) then
+      Result := DoMerge(Repo, Settings.Ids[0], Settings)
+    else
+      Result := MergeSeveral(Repo, Settings);
+  except
+    on E: EPit do
+    begin
+      if IsFile(Repo.GitPath('MERGE_HEAD')) then
+        raise;
+      if E.Message <> '' then
+        Note(E.Prefix + E.Message);
+      EndMergeAutoStash(Repo, True);
+      Exit(E.ExitCode);
+    end;
+  end;
+  if (Result = 0) and (Settings.NoCommit or Settings.Squash) then
+  begin
+    if IsFile(Repo.GitPath(MergeAutoStash)) then
+      EmitLine('When finished, apply stashed changes with `git stash pop`');
+  end
+  else if Result <> 1 then
+    EndMergeAutoStash(Repo, True);
+end;
+
 // `branch 'a'`, `branches 'a' and 'b'` or `branches 'a', 'b' and 'c'`
 function ListNames(const Names: TArray<string>; const One, Many: string): string;
 begin
@@ -940,9 +970,7 @@ begin
   Settings.Message := Message;
   Settings.NoFastForward := NoFastForward;
   Settings.Quiet := Quiet;
-  Result := DoMerge(Repo, Id, Settings);
-  if (Result = 0) then
-    EndMergeAutoStash(Repo, True);
+  Result := MergeWithAutoStash(Repo, Settings);
 end;
 
 function RunMerge(const Context: TContext): Integer;
@@ -1002,11 +1030,12 @@ begin
   end;
   var Strategy := Args.Get('strategy');
   case Strategy of
-    '', 'ort', 'recursive', 'resolve', 'octopus', 'ours': ;
-    'subtree': raise EPit.Create('merge strategy ''subtree'' is not supported');
+    '', 'ort', 'recursive', 'octopus', 'ours': ;
+    'resolve', 'subtree':
+      raise EPit.CreateFmt('merge strategy ''%s'' is not supported', [Strategy]);
   else
     Note('Could not find merge strategy ''' + Strategy + '''.');
-    Note('Available strategies are: octopus ours recursive resolve.');
+    Note('Available strategies are: octopus ours recursive.');
     Exit(1);
   end;
   var Ids: TArray<TOid> := [];
@@ -1085,13 +1114,7 @@ begin
   else
     Settings.Message := MergeTitle(Repo, Names) + IntoText(Repo) + NewLine +
         TagTexts(Repo, Names);
-  if (Settings.Strategy = 'ort') or
-      (Length(Ids) = 1) and IsAncestor(Repo.Objects, Ids[0], Repo.HeadCommit) then
-    Result := DoMerge(Repo, Ids[0], Settings)
-  else
-    Result := MergeSeveral(Repo, Settings);
-  if (Result = 0) and not Settings.NoCommit then
-    EndMergeAutoStash(Repo, True);
+  Result := MergeWithAutoStash(Repo, Settings);
 end;
 
 { cherry-pick and revert }
