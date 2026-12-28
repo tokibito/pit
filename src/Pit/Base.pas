@@ -101,6 +101,10 @@ function QuotePath(const Path: string; AlsoSpaces: Boolean = False): string;
 // Takes a text in quotes with C escapes from the start of Text. Returns False when it is not one.
 function TakeQuoted(var Text: string; out Value: string): Boolean;
 
+var
+  // Characters that are not ASCII are escaped too, unless core.quotePath is off
+  QuotesAll: Boolean = True;
+
 implementation
 
 uses
@@ -439,7 +443,8 @@ function QuotePath(const Path: string; AlsoSpaces: Boolean): string;
 begin
   var Special := False;
   for var C in Path do
-    if (C < ' ') or (C = '"') or (C = '\') or (C >= #127) or (AlsoSpaces and (C = ' ')) then
+    if (C < ' ') or (C = '"') or (C = '\') or (C = #127) or QuotesAll and (C > #127) or
+        (AlsoSpaces and (C = ' ')) then
     begin
       Special := True;
       Break;
@@ -447,23 +452,31 @@ begin
   if not Special then
     Exit(Path);
   Result := '"';
-  for var B in BytesOf(Path) do
-    case B of
-      7: Result := Result + '\a';
-      8: Result := Result + '\b';
-      9: Result := Result + '\t';
-      10: Result := Result + '\n';
-      11: Result := Result + '\v';
-      12: Result := Result + '\f';
-      13: Result := Result + '\r';
-      34: Result := Result + '\"';
-      92: Result := Result + '\\';
-    else
-      if (B < 32) or (B >= 127) then
-        Result := Result + '\' + IntToOctal(B).PadLeft(3, '0')
-      else
-        Result := Result + Chr(B);
+  for var C in Path do
+  begin
+    if (C > #127) and not QuotesAll then
+    begin
+      Result := Result + C;
+      Continue;
     end;
+    for var B in BytesOf(C.ToString) do
+      case B of
+        7: Result := Result + '\a';
+        8: Result := Result + '\b';
+        9: Result := Result + '\t';
+        10: Result := Result + '\n';
+        11: Result := Result + '\v';
+        12: Result := Result + '\f';
+        13: Result := Result + '\r';
+        34: Result := Result + '\"';
+        92: Result := Result + '\\';
+      else
+        if (B < 32) or (B >= 127) then
+          Result := Result + '\' + IntToOctal(B).PadLeft(3, '0')
+        else
+          Result := Result + Chr(B);
+      end;
+  end;
   Result := Result + '"';
 end;
 

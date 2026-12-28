@@ -6,6 +6,7 @@ interface
 
 uses
   Pit.Base,
+  System.Classes,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -13,6 +14,10 @@ procedure Emit(const Text: string);
 procedure EmitLine(const Text: string);
 procedure EmitBytes(const Bytes: TBytes);
 procedure FlushOutput;
+// What Proc writes, which does not reach the output
+function Capture(const Proc: TProc): TBytes;
+// Everything goes to the stream from now on, such as the input of a pager; nil for the output again
+procedure RedirectOutput(const Target: TStream; WithErrors: Boolean);
 // To the error output, after what was written to the standard output
 procedure Note(const Text: string);
 
@@ -35,6 +40,8 @@ type
     FFree: TArray<string>;
     FAfterDashes: TArray<string>;
     FHasDashes: Boolean;
+    // The names of the options in the order in which they came
+    FOrder: TArray<string>;
     // After an odd number of `--not`
     FNegated: Boolean;
   public
@@ -43,6 +50,8 @@ type
     function Has(const Name: string): Boolean;
     function Get(const Name: string; const DefaultValue: string = ''): string;
     function GetAll(const Name: string): TArray<string>;
+    // Which of the options, separated by spaces, came last, or an empty string
+    function LastOf(const Names: string): string;
     function GetInt(const Name: string; DefaultValue: Integer): Integer;
     // The arguments that are no options, without the ones after `--`
     property Free: TArray<string> read FFree;
@@ -62,14 +71,51 @@ const
 
 var
   Pending: TByteBuilder;
+  // How many calls of Capture are running
+  Captures: Integer;
+  Redirected: TStream;
+  RedirectsErrors: Boolean;
 
 procedure FlushOutput;
 begin
-  if (Pending = nil) or (Pending.Size = 0) then
+  if (Pending = nil) or (Pending.Size = 0) or (Captures > 0) then
     Exit;
   var Bytes := Pending.ToBytes;
   Pending.Clear;
-  TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes));
+  if Redirected <> nil then
+    try
+      Redirected.WriteBuffer(Bytes, 0, Length(Bytes))
+    except
+      // The user has left the pager
+      on Exception do
+      begin
+        Redirected := nil;
+        raise EPit.CreateSilent(0);
+      end;
+    end
+  else
+    TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes));
+end;
+
+function Capture(const Proc: TProc): TBytes;
+begin
+  var Outer := Pending;
+  Pending := TByteBuilder.Create;
+  Inc(Captures);
+  try
+    Proc();
+    Result := Pending.ToBytes;
+  finally
+    Dec(Captures);
+    Pending := Outer;
+  end;
+end;
+
+procedure RedirectOutput(const Target: TStream; WithErrors: Boolean);
+begin
+  FlushOutput;
+  Redirected := Target;
+  RedirectsErrors := WithErrors;
 end;
 
 function Buffer: TByteBuilder;
@@ -99,7 +145,13 @@ end;
 procedure Note(const Text: string);
 begin
   FlushOutput;
-  WriteLn(ErrOutput, Text);
+  if (Redirected <> nil) and RedirectsErrors then
+  begin
+    var Bytes := BytesOf(Text + NewLine);
+    Redirected.WriteBuffer(Bytes, 0, Length(Bytes));
+  end
+  else
+    WriteLn(ErrOutput, Text);
 end;
 
 function ReadInput: TBytes;
@@ -190,12 +242,15 @@ begin
         procedure(Name, Text: string)
         begin
           var Key := Names[Name];
-          if FNegated and ((Key = 'all') or (Key = 'branches') or (Key = 'tags')) then
+          if FNegated and
+              ((Key = 'all') or (Key = 'branches') or (Key = 'tags') or (Key = 'remotes') or
+              (Key = 'glob')) then
             Key := 'not:' + Key;
           var Old: TArray<string>;
           if not FValues.TryGetValue(Key, Old) then
             Old := [];
           FValues.AddOrSetValue(Key, Old + [Text]);
+          FOrder := FOrder + [Key];
         end;
 
     var I := 0;
@@ -330,6 +385,15 @@ begin
   if Length(Values) = 0 then
     Exit(DefaultValue);
   Result := Values[High(Values)];
+end;
+
+function TArgs.LastOf(const Names: string): string;
+begin
+  var Known := Names.Split([' ']);
+  for var I := High(FOrder) downto 0 do
+    if TArray.Contains<string>(Known, FOrder[I]) and FValues.ContainsKey(FOrder[I]) then
+      Exit(FOrder[I]);
+  Result := '';
 end;
 
 function TArgs.GetInt(const Name: string; DefaultValue: Integer): Integer;

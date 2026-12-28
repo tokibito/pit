@@ -103,6 +103,7 @@ begin
       FConfig.Override(Copy(Item, 1, Equal - 1), Copy(Item, Equal + 1, Length(Item)));
   end;
   FBare := FConfig.GetBool('core.bare', AWorkTree = '');
+  QuotesAll := FConfig.GetBool('core.quotepath', True);
   var Version := FConfig.GetInt('core.repositoryformatversion', 0);
   if Version > 1 then
     raise EPit.CreateFmt('Expected git repo version <= 1, found %d', [Version]);
