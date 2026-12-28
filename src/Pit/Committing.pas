@@ -7,9 +7,17 @@ interface
 uses
   Pit.Base,
   Pit.Oid,
+  Pit.Output,
   Pit.Repo;
 
 type
+  TSigning = (
+    // As commit.gpgSign says
+    ByConfig,
+    Always,
+    Never
+  );
+
   TCommitDetails = record
     Tree: TOid;
     Parents: TArray<TOid>;
@@ -20,11 +28,18 @@ type
     Message: string;
     // The start of the log entry, such as `commit (amend)`
     Action: string;
+    Signing: TSigning;
+    // Empty for the configured key
+    SignKey: string;
     // Say what was committed
     Verbose: Boolean;
     ShowDate: Boolean;
   end;
 
+// How the options `S|gpg-sign=? no-gpg-sign` of a command want commits to be signed
+function SigningOf(const Args: TArgs): TSigning;
+// Stores the commit, signed when it is wanted, and returns its name
+function StoreCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
 // Stores the commit and moves HEAD to it
 function MakeCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
 // `[main 1234567] subject` and the changed files
@@ -41,11 +56,11 @@ uses
   Pit.Dates,
   Pit.Files,
   Pit.Objects,
-  Pit.Output,
   Pit.Pack,
   Pit.Patch,
   Pit.Platform,
   Pit.Refs,
+  Pit.Signing,
   Puy.Process,
   System.SysUtils;
 
@@ -101,7 +116,16 @@ begin
   );
 end;
 
-function MakeCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
+function SigningOf(const Args: TArgs): TSigning;
+begin
+  Result := TSigning.ByConfig;
+  if Args.Has('gpg-sign') then
+    Result := TSigning.Always
+  else if Args.Has('no-gpg-sign') then
+    Result := TSigning.Never;
+end;
+
+function StoreCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
 begin
   var Data := BuildCommit(
     Details.Tree,
@@ -110,9 +134,20 @@ begin
     Repo.CommitterIdent,
     Details.Message
   );
+  if WantsSignature(
+    Repo,
+    Details.Signing = TSigning.Always,
+    Details.Signing = TSigning.Never
+  ) then
+    Data := SignCommit(Repo, Data, Details.SignKey);
   Result := Repo.Objects.Write(TObjectKind.Commit, Data);
+end;
+
+function MakeCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
+begin
+  Result := StoreCommit(Repo, Details);
   var IsInitial := Details.Head.IsZero;
-  var Subject := ParseCommit(Result, Data).Subject;
+  var Subject := Repo.Objects.ReadCommit(Result).Subject;
   // Only the first line goes to the log
   Repo.Refs.UpdateFrom('HEAD', Details.Head, Result, Details.Action + ': ' + FirstLine(Subject));
   if Details.Verbose then

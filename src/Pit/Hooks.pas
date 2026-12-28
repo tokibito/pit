@@ -23,6 +23,8 @@ type
     Input: TBytes;
     // Gets what the hook writes, as it does when it runs for a push. nil to let it through
     OnOutput: TProc<TBytes>;
+    // The standard output of the hook is the one of the command, and not the error output
+    KeepsOutput: Boolean;
   end;
 
   // What a push changes in one reference
@@ -267,7 +269,7 @@ begin
   if Folder <> Repo.GitDir then
     Command.Env('GIT_PREFIX', Repo.Prefix);
   if Options.IndexPath <> '' then
-    Command.Env('GIT_INDEX_FILE', SeenFrom(Folder, Options.IndexPath))
+    Command.Env('GIT_INDEX_FILE', Options.IndexPath)
   else if EnvVar('GIT_INDEX_FILE') <> '' then
     Command.Env('GIT_INDEX_FILE', AbsolutePath(EnvVar('GIT_INDEX_FILE')));
   if Options.WithoutEditor then
@@ -277,41 +279,50 @@ begin
     var Equal := Item.IndexOf('=');
     Command.Env(Item.Substring(0, Equal), Item.Substring(Equal + 1));
   end;
-  if Length(Options.Input) > 0 then
-    Command.Input(Options.Input)
+  // `Spawn` does not write the input itself
+  var HasInput := Length(Options.Input) > 0;
+  if HasInput then
+    Command.Stdin(TStdio.Pipe)
   else
     Command.Stdin(TStdio.Null);
   var Status: TExitStatus;
   try
+    Command.Stdout(TStdio.Pipe);
     if Assigned(Options.OnOutput) then
-    begin
-      var Child := Command.Stdout(TStdio.Pipe).Stderr(TStdio.ToStdout).Spawn;
-      var Buffer: TBytes;
-      SetLength(Buffer, 8192);
-      while True do
-      begin
-        var Count := Child.Stdout.Read(Buffer, 0, Length(Buffer));
-        if Count <= 0 then
-          Break;
-        Options.OnOutput(Copy(Buffer, 0, Count));
-      end;
-      Status := Child.Wait;
-    end
+      Command.Stderr(TStdio.ToStdout)
     else
+      Command.Stderr(TStdio.Inherit);
+    var Child := Command.Spawn;
+    if HasInput then
     begin
-      // Everything goes to the error output: the standard output belongs to the command
-      var Child := Command.Stdout(TStdio.Pipe).Stderr(TStdio.Inherit).Spawn;
-      var Buffer: TBytes;
-      SetLength(Buffer, 8192);
-      while True do
-      begin
-        var Count := Child.Stdout.Read(Buffer, 0, Length(Buffer));
-        if Count <= 0 then
-          Break;
-        ErrorBytes(Copy(Buffer, 0, Count));
+      try
+        Child.Stdin.WriteBuffer(Options.Input, 0, Length(Options.Input));
+      except
+        // A hook does not have to read it
+        on Exception do
+          HasInput := False;
       end;
-      Status := Child.Wait;
+      Child.Stdin.Close;
     end;
+    // Everything goes to the error output: the standard output belongs to the command
+    var Buffer: TBytes;
+    SetLength(Buffer, 8192);
+    while True do
+    begin
+      var Count := Child.Stdout.Read(Buffer, 0, Length(Buffer));
+      if Count <= 0 then
+        Break;
+      if Assigned(Options.OnOutput) then
+        Options.OnOutput(Copy(Buffer, 0, Count))
+      else if Options.KeepsOutput then
+      begin
+        EmitBytes(Copy(Buffer, 0, Count));
+        FlushOutput;
+      end
+      else
+        ErrorBytes(Copy(Buffer, 0, Count));
+    end;
+    Status := Child.Wait;
   except
     on E: EPit do
       raise;
@@ -332,8 +343,9 @@ end;
 function IndexPathOf(const Repo: TRepo; const IndexPath: string): string;
 begin
   Result := IndexPath;
+  // A file only for this command is given with its whole path, as git does
   if Result = '' then
-    Result := AbsolutePath(Repo.IndexPath);
+    Result := SeenFrom(HookDirectory(Repo), AbsolutePath(Repo.IndexPath));
 end;
 
 function RunCommitHook(
@@ -441,10 +453,10 @@ function RunPrePush(
   const Lines: TArray<string>
 ): Boolean;
 begin
-  if Length(Lines) = 0 then
-    Exit(True);
   var Options := Default(THookOptions);
-  Options.Input := BytesOf(string.Join(NewLine, Lines) + NewLine);
+  if Length(Lines) > 0 then
+    Options.Input := BytesOf(string.Join(NewLine, Lines) + NewLine);
+  Options.KeepsOutput := True;
   Result := RunHook(Repo, 'pre-push', [Remote, Url], Options) = 0;
 end;
 

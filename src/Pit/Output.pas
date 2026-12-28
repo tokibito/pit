@@ -13,6 +13,8 @@ procedure Emit(const Text: string);
 procedure EmitLine(const Text: string);
 procedure EmitBytes(const Bytes: TBytes);
 procedure FlushOutput;
+// What the procedure writes to the standard output, instead of writing it
+function CaptureOutput(const Proc: TProc): TBytes;
 // To the error output, after what was written to the standard output
 procedure Note(const Text: string);
 // What another program has written for the error output
@@ -64,10 +66,12 @@ const
 
 var
   Pending: TByteBuilder;
+  // Nothing is written while the output is captured
+  IsCaptured: Boolean;
 
 procedure FlushOutput;
 begin
-  if (Pending = nil) or (Pending.Size = 0) then
+  if IsCaptured or (Pending = nil) or (Pending.Size = 0) then
     Exit;
   var Bytes := Pending.ToBytes;
   Pending.Clear;
@@ -98,6 +102,22 @@ end;
 procedure EmitBytes(const Bytes: TBytes);
 begin
   Buffer.Add(Bytes);
+end;
+
+function CaptureOutput(const Proc: TProc): TBytes;
+begin
+  FlushOutput;
+  var Outer := Pending;
+  var WasCaptured := IsCaptured;
+  Pending := TByteBuilder.Create;
+  IsCaptured := True;
+  try
+    Proc();
+    Result := Pending.ToBytes;
+  finally
+    Pending := Outer;
+    IsCaptured := WasCaptured;
+  end;
 end;
 
 procedure Note(const Text: string);

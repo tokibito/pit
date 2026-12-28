@@ -4,6 +4,20 @@ unit Pit.Basic;
 
 interface
 
+uses
+  Pit.Index,
+  Pit.PathSpec,
+  Pit.WorkTree,
+  System.SysUtils;
+
+// Brings the index up to date with the tracked files that match
+procedure UpdateTracked(
+  const Index: TIndex;
+  const Tree: TWorkTree;
+  const Spec: TPathSpec;
+  const Report: TProc<string>
+);
+
 procedure RegisterBasic;
 
 implementation
@@ -21,26 +35,21 @@ uses
   Pit.Format,
   Pit.History,
   Pit.Ignore,
-  Pit.Index,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,
   Pit.Pack,
   Pit.Patch,
-  Pit.PathSpec,
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
   Pit.Status,
-  Pit.WorkTree,
   Puy.Console,
   System.Classes,
-  System.Generics.Collections,
-  System.SysUtils;
+  System.Generics.Collections;
 
 { add, rm, mv }
 
-// Brings the index up to date with the tracked files that match
 procedure UpdateTracked(
   const Index: TIndex;
   const Tree: TWorkTree;
@@ -552,253 +561,6 @@ begin
     )
   else
     Status.ShowLong(False);
-  Result := 0;
-end;
-
-{ commit }
-
-function ReadMessageFile(const Context: TContext; const Name: string): string;
-begin
-  if Name <> '-' then
-    Exit(ReadText(Context.FullPath(Name)));
-  var Lines := '';
-  while not Eof do
-    Lines := Lines + TConsole.ReadLine + NewLine;
-  Result := Lines;
-end;
-
-function MergeParents(const Repo: TRepo): TArray<TOid>;
-begin
-  Result := [];
-  if IsFile(Repo.GitPath('MERGE_HEAD')) then
-    for var Line in Chomp(ReadText(Repo.GitPath('MERGE_HEAD'))).Split([NewLine]) do
-      Result := Result + [TOid.Parse(Line)];
-end;
-
-function RunCommit(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(
-    Context.Arguments,
-    'm|message= F|file= a|all amend allow-empty allow-empty-message C|reuse-message= author= ' +
-        'date= q|quiet n|no-verify e|edit no-edit i|include o|only s|signoff reset-author ' +
-        'dry-run v|verbose no-gpg-sign no-status'
-  );
-  var Repo := Context.Repo;
-  Repo.NeedWorkTree;
-  var Head := Repo.HeadCommit;
-  var Amend := Args.Has('amend');
-  if Amend and Head.IsZero then
-    raise EPit.Create('You have nothing to amend.');
-  var Operation := CurrentOperation(Repo);
-  if Amend and (Operation = TOperation.Merging) then
-    raise EPit.Create('You are in the middle of a merge -- cannot amend.');
-  if Amend and (Operation = TOperation.CherryPicking) then
-    raise EPit.Create('You are in the middle of a cherry-pick -- cannot amend.');
-
-  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-  var Tree := TWorkTree.Create(Repo);
-  var Silent: TProc<string> :=
-      procedure(Text: string)
-      begin
-      end;
-  var Paths := Args.All;
-  // The index that is committed: another one when only some paths are
-  var Partial: TIndex := nil;
-  if Length(Paths) > 0 then
-  begin
-    if Args.Has('all') then
-      raise EPit.CreateFmt('paths ''%s ...'' with -a does not make sense', [Paths[0]]);
-    var Spec := TPathSpec.Create(Repo, Paths);
-    if not Args.Has('include') then
-    begin
-      if Operation = TOperation.Merging then
-        raise EPit.Create('cannot do a partial commit during a merge.');
-      if Operation = TOperation.CherryPicking then
-        raise EPit.Create('cannot do a partial commit during a cherry-pick.');
-      Partial := TIndex.Create('', '');
-      for var Item in FlattenTree(Repo.Objects, Repo.HeadTree) do
-      begin
-        Spec.Matches(Item.Path);
-        Partial.Put(MakeEntry(Item.Path, Item.Mode, Item.Id));
-      end;
-    end;
-    for var Entry in Index.Entries do
-      Spec.Matches(Entry.Path);
-    if not Args.Has('include') then
-      Spec.CheckAllMatched;
-    UpdateTracked(Index, Tree, Spec, Silent);
-    if Partial <> nil then
-    begin
-      for var Entry in Partial.Entries do
-        if Spec.Matches(Entry.Path) and not Index.Contains(Entry.Path) then
-          Partial.Remove(Entry.Path);
-      for var Entry in Index.Entries do
-        if Spec.Matches(Entry.Path) then
-          Partial.Put(Entry);
-    end;
-  end
-  else if Args.Has('all') then
-    UpdateTracked(Index, Tree, TPathSpec.Create(Repo, []), Silent);
-  var Committed := Index;
-  if Partial <> nil then
-    Committed := Partial;
-  if Committed.HasConflicts then
-  begin
-    for var Path in Committed.UnmergedPaths do
-      EmitLine('U'#9 + Path);
-    raise EPit.CreateError(
-      'Committing is not possible because you have unmerged files.'#10 +
-          'hint: Fix them up in the work tree, and then use ''git add/rm <file>'''#10 +
-          'hint: as appropriate to mark resolution and make a commit.'#10 +
-          'fatal: Exiting because of an unresolved conflict.',
-      128
-    );
-  end;
-
-  var Details := Default(TCommitDetails);
-  Details.Head := Head;
-  Details.Tree := WriteTreeOf(Committed, Repo.Objects);
-  var Old: TCommit := nil;
-  if Amend then
-    Old := Repo.Objects.ReadCommit(Head);
-  if Amend then
-    Details.Parents := Old.Parents
-  else if not Head.IsZero then
-    Details.Parents := [Head] + MergeParents(Repo);
-
-  if not Args.Has('allow-empty') and (Operation <> TOperation.Merging) then
-  begin
-    var ParentTree := EmptyTree;
-    if Length(Details.Parents) > 0 then
-      ParentTree := Repo.Objects.ReadCommit(Details.Parents[0]).Tree;
-    // The first commit may not be empty either; an amended merge may
-    if (Details.Tree = ParentTree) and (Length(Details.Parents) < 2) then
-    begin
-      if Amend then
-      begin
-        if Repo.Refs.HeadBranch <> '' then
-          EmitLine('On branch ' + ShortRefName(Repo.Refs.HeadBranch));
-        EmitLine('No changes');
-        Note(
-          'You asked to amend the most recent commit, but doing so would make'#10 +
-              'it empty. You can repeat your command with --allow-empty, or you can'#10 +
-              'remove the commit entirely with "git reset HEAD^".'
-        );
-        Exit(1);
-      end;
-      if not Args.Has('quiet') then
-        // Of the index that would have been committed
-        TStatus.Create(
-          Repo,
-          TPathSpec.Create(Repo, []),
-          True,
-          TUntrackedMode.Normal,
-          False,
-          Index
-        ).ShowLong(True);
-      Exit(1);
-    end;
-  end;
-  // An index that stays as it is does not have to be locked while the user writes the message.
-  // Others may change it from now on: it must not be saved again.
-  var ChangesIndex := (Length(Paths) > 0) or Args.Has('all');
-  if not ChangesIndex and not Args.Has('dry-run') then
-    Index.Save;
-
-  // The message
-  var Message := '';
-  var Edited := Args.Has('edit');
-  for var Text in Args.GetAll('message') do
-  begin
-    if Message <> '' then
-      Message := Message + NewLine;
-    Message := Message + Chomp(Text) + NewLine;
-  end;
-  var Reused: TCommit := nil;
-  if Args.Has('reuse-message') then
-    Reused := Repo.Objects.ReadCommit(ResolveCommit(Repo, Args.Get('reuse-message')));
-  if Args.Has('file') then
-    Message := ReadMessageFile(Context, Args.Get('file'))
-  else if Reused <> nil then
-    Message := Reused.Message
-  else if not Args.Has('message') then
-  begin
-    Edited := not Args.Has('no-edit');
-    if Amend then
-      Message := Old.Message
-    else if IsFile(Repo.GitPath('MERGE_MSG')) then
-      Message := ReadText(Repo.GitPath('MERGE_MSG'));
-  end;
-  if Edited then
-    Message := CleanMessage(EditText(Repo, Repo.GitPath('COMMIT_EDITMSG'), Message), True)
-  else
-    // Lines with # are only taken for comments after an editor
-    Message := CleanMessage(Message);
-  if Args.Has('signoff') then
-  begin
-    var Line := 'Signed-off-by: ' +
-        Repo.CommitterIdent.Substring(0, Repo.CommitterIdent.IndexOf('>') + 1);
-    if not Message.Contains(Line) then
-      Message := Message + NewLine + Line + NewLine;
-  end;
-  if (Message = '') and not Args.Has('allow-empty-message') then
-  begin
-    Note('Aborting commit due to empty commit message.');
-    Exit(1);
-  end;
-  Details.Message := Message;
-
-  // The author
-  if Reused <> nil then
-    Details.Author := Reused.Author
-  else if Amend and not Args.Has('reset-author') then
-    Details.Author := Old.Author
-  else if Operation = TOperation.CherryPicking then
-    Details.Author := Repo.Objects.ReadCommit(
-      TOid.Parse(ReadText(Repo.GitPath('CHERRY_PICK_HEAD')).Trim)
-    ).Author
-  else
-    Details.Author := Repo.AuthorIdent;
-  var Name: string;
-  var Email: string;
-  var Time: Int64;
-  var Zone: string;
-  SplitIdent(Details.Author, Name, Email, Time, Zone);
-  var Date := Time.ToString + ' ' + Zone;
-  if Args.Has('author') then
-  begin
-    var Given := Args.Get('author');
-    if not Given.Contains('<') then
-      raise EPit.CreateFmt(
-        '--author ''%s'' is not ''Name <email>'' and matches no existing author',
-        [Given]
-      );
-    var UnusedTime: Int64;
-    var UnusedZone: string;
-    SplitIdent(Given, Name, Email, UnusedTime, UnusedZone);
-  end;
-  if Args.Has('date') then
-    Date := ParseDate(Args.Get('date'));
-  Details.Author := Name + ' <' + Email + '> ' + Date;
-
-  Details.Action := 'commit';
-  if Amend then
-    Details.Action := 'commit (amend)'
-  else if Head.IsZero then
-    Details.Action := 'commit (initial)'
-  else if Operation = TOperation.Merging then
-    Details.Action := 'commit (merge)'
-  else if Operation = TOperation.CherryPicking then
-    Details.Action := 'commit (cherry-pick)';
-  Details.Verbose := not Args.Has('quiet');
-  Details.ShowDate := Amend or Args.Has('date') or (Reused <> nil) or
-      (Operation = TOperation.CherryPicking);
-  if Args.Has('dry-run') then
-    Exit(0);
-  MakeCommit(Repo, Details);
-  if ChangesIndex then
-    Index.Save;
-  ClearOperation(Repo);
   Result := 0;
 end;
 
@@ -1319,7 +1081,8 @@ begin
     Dates.StartsWith('iso'),
     Args.Has('decorate') and (Args.Get('decorate') <> 'no')
   );
-  Result.ShowSignature := Args.Has('show-signature') or not Args.Has('no-show-signature') and
+  Result.ShowSignature := Args.Has('show-signature') or
+      not Args.Has('no-show-signature') and
       Repo.Config.GetBool('log.showsignature', False);
 end;
 
@@ -1748,7 +1511,6 @@ begin
   RegisterCommand('rm', 'Remove files from the work tree and the index', RunRm);
   RegisterCommand('mv', 'Move or rename files', RunMv);
   RegisterCommand('status', 'Show what has changed', RunStatus);
-  RegisterCommand('commit', 'Store the index as a commit', RunCommit);
   RegisterCommand('reset', 'Move the branch, and the index and files with it', RunReset);
   RegisterCommand('diff', 'Show differences', RunDiff);
   RegisterCommand('log', 'Show the history', RunLog);

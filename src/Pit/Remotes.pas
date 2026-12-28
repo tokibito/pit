@@ -16,6 +16,7 @@ uses
   Pit.Config,
   Pit.Files,
   Pit.History,
+  Pit.Hooks,
   Pit.Index,
   Pit.Merging,
   Pit.Objects,
@@ -841,6 +842,7 @@ begin
       Checkout.Describe(Repo.Refs.HeadBranch, Commit);
       Checkout.Force(Repo.Objects.ReadCommit(Commit).Tree);
       Index.Save;
+      Result := RunPostCheckout(Repo, TOid.Zero, Commit, True);
     end;
   except
     // Nothing is left of a clone that has failed
@@ -863,7 +865,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'f|force d|delete u|set-upstream all branches tags n|dry-run q|quiet v|verbose ' +
-        'force-with-lease=? progress'
+        'force-with-lease=? progress no-verify verify'
   );
   var Repo := Context.Repo;
   var Names := Args.All;
@@ -918,6 +920,8 @@ begin
   var Lines: TArray<string> := [];
   var Shown: TArray<string> := [];
   var Marks: TArray<string> := [];
+  // For pre-push
+  var HookLines: TArray<string> := [];
   var Upstreams: TArray<string> := [];
   Result := 0;
   var Rejected := False;
@@ -1043,11 +1047,22 @@ begin
             ' -> ' + TargetText + ' (forced update)';
       end;
     end;
+    if Spec.Source = '' then
+      HookLines := HookLines + ['(delete) ' + Item.NewId.ToHex]
+    else if SourceName <> '' then
+      HookLines := HookLines + [SourceName + ' ' + Item.NewId.ToHex]
+    else
+      HookLines := HookLines + [Spec.Source + ' ' + Item.NewId.ToHex];
+    HookLines[High(HookLines)] := HookLines[High(HookLines)] + ' ' + Item.Name + ' ' +
+        Item.OldId.ToHex;
     Updates := Updates + [Item];
     Marks := Marks + [Mark];
     Shown := Shown + [SourceText + ' -> ' + TargetText];
   end;
 
+  if not Rejected and not Args.Has('no-verify') then
+    if not RunPrePush(Repo, RemoteName, Url, HookLines) then
+      raise EPit.CreateError('failed to push some refs to ''' + PublicUrl(Url) + '''');
   if (Length(Updates) > 0) and not Args.Has('dry-run') then
   begin
     var Tips: TArray<TOid> := [];

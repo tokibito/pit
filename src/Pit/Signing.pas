@@ -162,7 +162,11 @@ begin
   Result := ExpandHome(Result);
 end;
 
-function StartProgram(const Repo: TRepo; const Format: string; const Args: TArray<string>): TCommand;
+function StartProgram(
+  const Repo: TRepo;
+  const Format: string;
+  const Args: TArray<string>
+): TCommand;
 begin
   var Name := ProgramOf(Repo, Format);
   if FindProgram(Name) = '' then
@@ -264,9 +268,11 @@ begin
   var Name := SigningKey(Repo, Format, Key);
   if Format = 'ssh' then
     Exit(SignWithSsh(Repo, Data, Name));
-  var Output := StartProgram(Repo, Format, ['--status-fd=2', '-bsau', Name]).Input(Data).Output(
-    False
-  );
+  var Output := StartProgram(Repo, Format, ['--status-fd=2', '-bsau', Name])
+      .Input(Data)
+      .Output(
+        False
+      );
   var IsMade := (NewLine + Output.StderrText).Contains(#10'[GNUPG:] SIG_CREATED ');
   if not Output.Status.Success or not IsMade then
     raise EPit.CreateError('gpg failed to sign the data:'#10 + Output.StderrText, 128);
@@ -450,10 +456,14 @@ begin
   // In the time of this computer
   var Zone := LocalZone(Seconds);
   var Date := FormatIsoDate(Seconds, Zone);
-  var Time := '-Overify-time=' + Date.Substring(0, 19).Replace('-', '').Replace(':', '').Replace(
-    ' ',
-    ''
-  );
+  var Time := '-Overify-time=' +
+      Date.Substring(0, 19)
+          .Replace('-', '')
+          .Replace(':', '')
+          .Replace(
+            ' ',
+            ''
+          );
   Result.Status := 'B';
   var Found := StartProgram(
     Repo,

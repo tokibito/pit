@@ -61,6 +61,10 @@ type
     destructor Destroy; override;
     // Writes the file and gives the lock back
     procedure Save;
+    // Writes the contents to another file, or into the lock, for programs that look at them
+    procedure SaveTo(const Path: string);
+    function LockPath: string;
+    procedure LoadFrom(const Path: string);
     // For an index without a lock in which only the states of files were refreshed. Does nothing
     // when the file is locked or has changed since it was read.
     procedure SaveRefreshed;
@@ -313,6 +317,23 @@ begin
     raise EPit.Create('BUG: the index is saved without the lock it was read with');
   FState := FLock.Commit(ToBytes);
   FLock := nil;
+end;
+
+procedure TIndex.SaveTo(const Path: string);
+begin
+  WriteFile(Path, ToBytes);
+end;
+
+function TIndex.LockPath: string;
+begin
+  Result := FPath + '.lock';
+end;
+
+// Takes over what a program has made of the file that SaveTo has written
+procedure TIndex.LoadFrom(const Path: string);
+begin
+  Clear;
+  Parse(ReadFile(Path));
 end;
 
 procedure TIndex.SaveRefreshed;

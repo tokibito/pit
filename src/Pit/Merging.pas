@@ -34,6 +34,7 @@ uses
   Pit.Files,
   Pit.Format,
   Pit.History,
+  Pit.Hooks,
   Pit.Index,
   Pit.Merge,
   Pit.Objects,
@@ -42,7 +43,9 @@ uses
   Pit.Patch,
   Pit.Refs,
   Pit.Revisions,
+  Pit.Signing,
   Pit.Status,
+  Pit.Trailers,
   Pit.WorkTree,
   System.Generics.Collections,
   System.Hash,
@@ -178,7 +181,62 @@ type
     NoStat: Boolean;
     AllowUnrelated: Boolean;
     Favor: TFavor;
+    NoVerify: Boolean;
+    Signing: TSigning;
+    SignKey: string;
+    // Open an editor for the message
+    Edit: Boolean;
   end;
+
+const
+  MessageFile = 'MERGE_MSG';
+
+// Lets the hooks and the user see the message of a merge. The merge stays unfinished when one of
+// them does not want it
+function PrepareMergeMessage(const Repo: TRepo; const Settings: TMergeSettings): string;
+begin
+  var Raise_: TProc :=
+      procedure
+      begin
+        Note('Not committing merge; use ''git commit'' to complete the merge.');
+        raise EPit.CreateSilent(1);
+      end;
+  var Path := Repo.GitPath(MessageFile);
+  var Text := Settings.Message;
+  if not Settings.NoVerify and not RunCommitHook(Repo, 'pre-merge-commit', [], Settings.Edit) then
+    Raise_();
+  var Comment := CommentChar(Repo.Config, Text);
+  if Settings.Edit then
+    Text := Text +
+        CommentLines(
+          NewLine + 'Please enter a commit message to explain why this merge is necessary,'#10 +
+              'especially if it merges an updated upstream into a topic branch.'#10#10 +
+              'Lines starting with ''' + Comment +
+              ''' will be ignored, and an empty message aborts'#10 +
+              'the commit.'#10,
+          Comment
+        );
+  WriteText(Path, Text);
+  var Shown := Path;
+  if Path.StartsWith(Repo.WorkTree + '/') then
+    Shown := Path.Substring(Length(Repo.WorkTree) + 1);
+  if not RunCommitHook(Repo, 'prepare-commit-msg', [Shown, 'merge'], Settings.Edit) then
+    Raise_();
+  if Settings.Edit then
+    EditText(Repo, Path, ReadText(Path));
+  if not Settings.NoVerify and not RunCommitHook(Repo, 'commit-msg', [Shown], Settings.Edit) then
+    Raise_();
+  Result := CleanUp(
+    ReadText(Path),
+    ParseCleanup(Repo.Config.Get('commit.cleanup'), Settings.Edit),
+    Comment
+  );
+  if Result = '' then
+  begin
+    Note('error: Empty commit message.');
+    Raise_();
+  end;
+end;
 
 procedure ShowMerged(const Repo: TRepo; const OldTree, NewTree: TOid);
 begin
@@ -252,6 +310,7 @@ begin
     end;
     if not Settings.Quiet and not Settings.NoStat then
       ShowMerged(Repo, OldTree, NewTree);
+    RunPostMerge(Repo, Settings.Squash);
     Exit(0);
   end;
   if Settings.OnlyFastForward then
@@ -322,27 +381,39 @@ begin
       WriteText(Repo.GitPath('MERGE_MSG'), Message);
     if not Settings.Quiet then
       Note('Automatic merge went well; stopped before committing as requested');
+    if Settings.Squash then
+      RunPostMerge(Repo, True);
     Exit(0);
   end;
-  var Data := BuildCommit(
-    Merged.Tree,
-    [Head, Id],
-    Repo.AuthorIdent,
-    Repo.CommitterIdent,
-    CleanMessage(Message)
-  );
+  // What `commit` needs when something keeps this from being finished
+  WriteText(Repo.GitPath('MERGE_HEAD'), Id.ToHex + NewLine);
+  if Settings.NoFastForward then
+    WriteText(Repo.GitPath('MERGE_MODE'), 'no-ff')
+  else
+    WriteText(Repo.GitPath('MERGE_MODE'), '');
+  var Details := Default(TCommitDetails);
+  Details.Parents := [Head, Id];
+  Details.Author := Repo.AuthorIdent;
+  Details.Signing := Settings.Signing;
+  Details.SignKey := Settings.SignKey;
+  Details.Message := PrepareMergeMessage(Repo, Settings);
+  // The first hook may have changed the index
+  Details.Tree := WriteTreeOf(TIndex.Create(Repo.IndexPath, Repo.WorkTree), Repo.Objects);
+  var NewId := StoreCommit(Repo, Details);
   Repo.Refs.UpdateFrom(
     'HEAD',
     Head,
-    Repo.Objects.Write(TObjectKind.Commit, Data),
+    NewId,
     Settings.Action + ': Merge made by the ''ort'' strategy.'
   );
+  ClearOperation(Repo);
   if not Settings.Quiet then
   begin
     EmitLine('Merge made by the ''ort'' strategy.');
     if not Settings.NoStat then
-      ShowMerged(Repo, OldTree, Merged.Tree);
+      ShowMerged(Repo, OldTree, Details.Tree);
   end;
+  RunPostMerge(Repo, False);
   Result := 0;
 end;
 
@@ -411,7 +482,9 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'm|message= F|file= no-ff ff-only ff squash commit no-commit abort continue quit q|quiet ' +
-        'no-edit X|strategy-option= s|strategy= allow-unrelated-histories stat n no-stat'
+        'no-edit X|strategy-option= s|strategy= allow-unrelated-histories stat n no-stat ' +
+        'e|edit S|gpg-sign=? no-gpg-sign no-verify verify-signatures no-verify-signatures ' +
+        'signoff cleanup='
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -481,6 +554,23 @@ begin
     Settings.Message := ReadText(Context.FullPath(Args.Get('file')))
   else
     Settings.Message := MergeTitle(Repo, Names[0]) + IntoText(Repo) + NewLine;
+  if Args.Has('signoff') then
+    Settings.Message := AddSignoff(
+      Settings.Message,
+      Repo.CommitterIdent.Substring(0, Repo.CommitterIdent.LastIndexOf('>') + 1),
+      '#',
+      Repo.Config
+    );
+  Settings.NoVerify := Args.Has('no-verify');
+  Settings.Signing := SigningOf(Args);
+  Settings.SignKey := Args.Get('gpg-sign');
+  Settings.Edit := Args.Has('edit');
+  if Args.Has('cleanup') then
+    Repo.Config.Override('commit.cleanup', Args.Get('cleanup'));
+  if Args.Has('verify-signatures') or
+      not Args.Has('no-verify-signatures') and
+      Repo.Config.GetBool('merge.verifysignatures', False) then
+    RequireSignature(Repo, Id, Args.Has('quiet'));
   Result := DoMerge(Repo, Id, Settings);
 end;
 
@@ -501,12 +591,20 @@ type
     KeepRedundant: Boolean;
     Favor: TFavor;
     Quiet: Boolean;
+    Signing: TSigning;
+    SignKey: string;
+    SignOff: Boolean;
+    Edit: Boolean;
   end;
 
 function DescribeCommit(const Repo: TRepo; const Commit: TCommit): string;
 begin
   Result := Repo.Objects.Abbreviate(Commit.Id) + ' (' + Commit.Subject + ')';
 end;
+
+var
+  // The last commit that PickCommit has made
+  Made: TOid;
 
 // Applies the changes of a commit, or takes them back, on top of HEAD
 function PickCommit(const Repo: TRepo; const Id: TOid; const Options: TPickOptions): TPickResult;
@@ -575,6 +673,14 @@ begin
           ')' + NewLine;
   end;
 
+  if Options.SignOff then
+    Message := AddSignoff(
+      Message,
+      Repo.CommitterIdent.Substring(0, Repo.CommitterIdent.LastIndexOf('>') + 1),
+      '#',
+      Repo.Config
+    );
+
   var Head := Repo.HeadCommit;
   var OldTree := Repo.HeadTree;
   var Index: TIndex := nil;
@@ -642,7 +748,29 @@ begin
   Details.Author := Commit.Author;
   if Options.Action = TPickAction.Undo then
     Details.Author := Repo.AuthorIdent;
-  Details.Message := Message;
+  Details.Signing := Options.Signing;
+  Details.SignKey := Options.SignKey;
+  if Options.Edit then
+  begin
+    WriteText(Repo.GitPath(MessageFile), Message);
+    if Options.Action = TPickAction.Pick then
+      WriteText(Repo.GitPath(HeadName), Id.ToHex + NewLine);
+    // `commit` asks the user, and runs all the hooks
+    var Proc: TCommandProc;
+    FindCommand('commit', Proc);
+    var Context := TContext.Create;
+    Context.Directory := Repo.WorkTree;
+    Context.Overrides := [];
+    Context.Arguments := ['-e'];
+    case Options.Signing of
+      TSigning.Always: Context.Arguments := Context.Arguments + ['-S' + Options.SignKey];
+      TSigning.Never: Context.Arguments := Context.Arguments + ['--no-gpg-sign'];
+    end;
+    if Proc(Context) <> 0 then
+      raise EPit.CreateSilent(1);
+    Exit(TPickResult.Done);
+  end;
+  Details.Message := PrepareMessage(Repo, Message, 'message');
   case Options.Action of
     TPickAction.Pick: Details.Action := 'cherry-pick';
     TPickAction.Undo: Details.Action := 'revert';
@@ -651,7 +779,8 @@ begin
   end;
   Details.Verbose := not Options.Quiet;
   Details.ShowDate := True;
-  MakeCommit(Repo, Details);
+  Made := MakeCommit(Repo, Details);
+  RunPostCommit(Repo);
   Result := TPickResult.Done;
 end;
 
@@ -751,7 +880,7 @@ begin
   var Args := TArgs.Create(
     Context.Arguments,
     'n|no-commit x m|mainline= abort continue skip quit allow-empty keep-redundant-commits ' +
-        'X|strategy-option= no-edit ff strategy='
+        'X|strategy-option= no-edit ff strategy= e|edit S|gpg-sign=? no-gpg-sign s|signoff'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -767,6 +896,10 @@ begin
   Options.AllowEmpty := Args.Has('allow-empty');
   Options.KeepRedundant := Args.Has('keep-redundant-commits');
   Options.Favor := FavorOf(Args);
+  Options.Signing := SigningOf(Args);
+  Options.SignKey := Args.Get('gpg-sign');
+  Options.SignOff := Args.Has('signoff');
+  Options.Edit := Args.Has('edit');
   if (Args.Has('abort') or Args.Has('continue') or Args.Has('skip')) and
       not InProgress then
     raise EPit.CreateError(
@@ -1021,12 +1154,46 @@ begin
     Repo.Refs.SetSymbolic('HEAD', Branch);
     Repo.Refs.LogOnly('HEAD', Head, Head, RebaseAction + ' (finish): returning to ' + Branch);
   end;
+  var OldIds: TArray<TOid> := [];
+  var NewIds: TArray<TOid> := [];
+  for var Line in LoadState(Repo, 'rewritten-list').Split([NewLine]) do
+    if Line <> '' then
+    begin
+      OldIds := OldIds + [TOid.Parse(Line.Substring(0, HexSize))];
+      NewIds := NewIds + [TOid.Parse(Line.Substring(HexSize + 1))];
+    end;
   RemoveTree(Repo.GitPath(StateFolder));
   RemoveFile(Repo.GitPath('REBASE_HEAD'));
+  RunPostRewrite(Repo, 'rebase', OldIds, NewIds);
   if Branch.StartsWith('refs/') then
     Note('Successfully rebased and updated ' + Branch + '.')
   else
     Note('Successfully rebased and updated detached HEAD.');
+end;
+
+// For post-rewrite
+procedure NoteRewritten(const Repo: TRepo; const OldId, NewId: TOid);
+begin
+  SaveState(
+    Repo,
+    'rewritten-list',
+    LoadState(Repo, 'rewritten-list') + OldId.ToHex + ' ' + NewId.ToHex + NewLine
+  );
+end;
+
+// `-S` as it was given at the start
+procedure LoadSigning(const Repo: TRepo; out Signing: TSigning; out Key: string);
+begin
+  Signing := TSigning.ByConfig;
+  Key := '';
+  var Text := LoadState(Repo, 'gpg_sign_opt').Trim;
+  if Text.StartsWith('-S') then
+  begin
+    Signing := TSigning.Always;
+    Key := Text.Substring(2);
+  end
+  else if Text = '--no-gpg-sign' then
+    Signing := TSigning.Never;
 end;
 
 function ContinueRebase(const Repo: TRepo): Integer;
@@ -1071,7 +1238,9 @@ begin
     var Options := Default(TPickOptions);
     Options.Action := TPickAction.Rebase;
     Options.Quiet := True;
+    LoadSigning(Repo, Options.Signing, Options.SignKey);
     case PickCommit(Repo, Id, Options) of
+      TPickResult.Done: NoteRewritten(Repo, Id, Made);
       TPickResult.Empty:
         Note(
           'dropping ' + Id.ToHex + ' ' + Commit.Subject + ' -- patch contents already upstream'
@@ -1121,6 +1290,9 @@ begin
   Result := True;
   if not IsFile(StatePath(Repo, 'stopped-sha')) or not HasStagedChanges(Repo) then
     Exit;
+  if not RunCommitHook(Repo, 'pre-commit', [], True) then
+    raise EPit.CreateError('could not commit staged changes.');
+  Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   var Name := '';
   var Email := '';
   var Date := '';
@@ -1146,7 +1318,11 @@ begin
   Details.Verbose := True;
   if Details.Message = '' then
     raise EPit.CreateError('Aborting commit due to empty commit message.');
-  MakeCommit(Repo, Details);
+  LoadSigning(Repo, Details.Signing, Details.SignKey);
+  Details.Message := CheckMessage(Repo, Details.Message);
+  var NewId := MakeCommit(Repo, Details);
+  RunPostCommit(Repo);
+  NoteRewritten(Repo, TOid.Parse(LoadState(Repo, 'stopped-sha').Trim), NewId);
 end;
 
 procedure ClearStopped(const Repo: TRepo);
@@ -1160,7 +1336,8 @@ function RunRebase(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'onto= abort continue skip quit q|quiet f|force-rebase|no-ff merge m apply'
+    'onto= abort continue skip quit q|quiet f|force-rebase|no-ff merge m apply no-verify ' +
+        'S|gpg-sign=? no-gpg-sign'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -1250,6 +1427,15 @@ begin
   if not TryResolveCommit(Repo, OntoName, Onto) then
     raise EPit.CreateFmt('Does not point to a valid commit ''%s''', [OntoName]);
 
+  if not Args.Has('no-verify') then
+  begin
+    var Given := '';
+    if Length(Names) > 1 then
+      Given := Names[1];
+    if not RunPreRebase(Repo, UpstreamName, Given) then
+      raise EPit.Create('The pre-rebase hook refused to rebase.');
+  end;
+
   if not Args.Has('no-ff') then
   begin
     // Nothing to do when the commits are already in a line on top of the new base
@@ -1319,6 +1505,11 @@ begin
   SaveState(Repo, 'onto', Onto.ToHex + NewLine);
   SaveState(Repo, 'orig-head', Head.ToHex + NewLine);
   SaveState(Repo, 'interactive', '');
+  if Args.Has('gpg-sign') then
+    SaveState(Repo, 'gpg_sign_opt', '-S' + Args.Get('gpg-sign') + NewLine)
+  else if Args.Has('no-gpg-sign') then
+    SaveState(Repo, 'gpg_sign_opt', '--no-gpg-sign' + NewLine);
+  var OldHead := Repo.HeadCommit;
   SaveState(Repo, 'drop_redundant_commits', '');
   SaveState(Repo, 'no-reschedule-failed-exec', '');
   SaveState(Repo, 'end', Length(Todo).ToString + NewLine);
@@ -1331,6 +1522,7 @@ begin
   // A detached HEAD that is there already gets no entry in its log
   if (Repo.Refs.HeadBranch <> '') or (Repo.HeadCommit <> Start) then
     Repo.Refs.UpdateDirect('HEAD', Start, RebaseAction + ' (start): checkout ' + OntoName);
+  RunPostCheckout(Repo, OldHead, Start, True);
   Result := ContinueRebase(Repo);
 end;
 

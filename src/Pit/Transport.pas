@@ -52,13 +52,18 @@ function PublicUrl(const Url: string): string;
 implementation
 
 uses
+  Pit.Changes,
+  Pit.Checkout,
   Pit.Files,
   Pit.History,
+  Pit.Hooks,
+  Pit.Index,
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
   Pit.Platform,
   Pit.Refs,
+  Pit.WorkTree,
   Puy.Net.Http,
   Puy.Net.HttpClient,
   System.Classes,
@@ -655,37 +660,105 @@ begin
   Result := WritePack(FRepo.Objects, Items, TPackSettings.Default).Pack;
 end;
 
+// Brings the files of a repository that is pushed to up to the new commit. Returns why not
+function UpdateInstead(const Repo: TRepo; const NewId: TOid): string;
+begin
+  Result := '';
+  var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
+  if (Length(TWorkTree.Create(Repo).Changes(Index, nil, False)) > 0) or
+      (Length(DiffTreeIndex(Repo.Objects, Repo.HeadTree, Index)) > 0) then
+    Exit('Working directory has unstaged changes');
+  TCheckout.Create(Repo, Index).Move(Repo.HeadTree, Repo.Objects.ReadCommit(NewId).Tree);
+  Index.Save;
+end;
+
+// What the hooks of the other side write, with `remote: ` before each line
+function RemoteWriter: TProc<TBytes>;
+begin
+  var Rest := '';
+  Result :=
+      procedure(Data: TBytes)
+      begin
+        Rest := Rest + TextOf(Data);
+        while Rest.Contains(NewLine) do
+        begin
+          Note('remote: ' + FirstLine(Rest) + '        ');
+          Rest := Rest.Substring(Rest.IndexOf(NewLine) + 1);
+        end;
+      end;
+end;
+
 procedure TLocalRemote.Push(var Updates: TArray<TRefUpdate>; const Pack: TBytes);
 begin
   if Length(Pack) > 0 then
     SavePack(FRepo.Objects, IndexPack(FRepo.Objects, Pack));
+  AttachReferenceHook(FRepo);
+  var Options := Default(THookOptions);
+  Options.OnOutput := RemoteWriter();
+  Options.Variables := ['GIT_DIR=.'];
+  // The hooks of a push run in the repository itself
+  var All: TArray<THookUpdate> := [];
+  for var Item in Updates do
+    All := All + [THookUpdate.Create(Item.Name, Item.OldId, Item.NewId)];
+  if not RunPreReceive(FRepo, All, Options) then
+  begin
+    for var I := 0 to High(Updates) do
+      Updates[I].Failure := 'pre-receive hook declined';
+    Exit;
+  end;
+  var Done: TArray<THookUpdate> := [];
   for var I := 0 to High(Updates) do
   begin
     var Item := Updates[I];
     var Current: TOid;
     if not FRepo.Refs.TryRead(Item.Name, Current) then
       Current := TOid.Zero;
+    var IsCurrent := not FRepo.Bare and (FRepo.Refs.HeadBranch = Item.Name);
+    var Policy := FRepo.Config.Get('receive.denycurrentbranch', 'refuse').ToLower;
     if Current <> Item.OldId then
       Updates[I].Failure := 'failed to update ref'
-    else if not FRepo.Bare and (FRepo.Refs.HeadBranch = Item.Name) and
-        (FRepo.Config.Get('receive.denycurrentbranch', 'refuse') = 'refuse') then
+    else if IsCurrent and (Policy = 'refuse') then
       Updates[I].Failure := 'branch is currently checked out'
     else if FRepo.Config.GetBool('receive.denynonfastforwards', False) and
         not Item.OldId.IsZero and not Item.NewId.IsZero and
         not IsAncestor(FRepo.Objects, Item.OldId, Item.NewId) then
       Updates[I].Failure := 'non-fast-forward'
+    else if not RunUpdateHook(FRepo, All[I], Options) then
+    begin
+      Options.OnOutput(BytesOf('error: hook declined to update ' + Item.Name + NewLine));
+      Updates[I].Failure := 'hook declined';
+    end
     else
       try
+        if IsCurrent and (Policy = 'updateinstead') then
+        begin
+          var IsThere: Boolean;
+          var IsDone := RunPushToCheckout(FRepo, Item.NewId, Options, IsThere);
+          if IsThere and not IsDone then
+          begin
+            Updates[I].Failure := 'push-to-checkout hook declined';
+            Continue;
+          end;
+          if not IsThere then
+          begin
+            Updates[I].Failure := UpdateInstead(FRepo, Item.NewId);
+            if Updates[I].Failure <> '' then
+              Continue;
+          end;
+        end;
         if Item.NewId.IsZero then
           FRepo.Refs.DeleteFrom(Item.Name, Item.OldId)
         else
           FRepo.Refs.UpdateFrom(Item.Name, Item.OldId, Item.NewId, 'push');
+        Done := Done + [All[I]];
       except
         // Locked, or changed by another process
         on EPit do
           Updates[I].Failure := 'failed to update ref';
       end;
   end;
+  RunPostReceive(FRepo, Done, Options);
+  RunPostUpdate(FRepo, Done, Options);
 end;
 
 function OpenRemote(const Url, Directory: string; const Config: TConfig): TRemote;

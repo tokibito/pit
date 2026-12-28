@@ -18,6 +18,7 @@ uses
   Pit.Basic,
   Pit.Branches,
   Pit.Command,
+  Pit.CommitCommand,
   Pit.Convert,
   Pit.Drivers,
   Pit.Files,
@@ -36,6 +37,7 @@ uses
 procedure RegisterAll;
 begin
   RegisterBasic;
+  RegisterCommit;
   RegisterBranches;
   RegisterMerging;
   RegisterRemotes;

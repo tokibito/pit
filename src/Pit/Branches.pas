@@ -12,6 +12,13 @@ procedure RegisterBranches;
 
 // Moves HEAD, the index and the files to a commit. Branch is a full name, or empty to detach
 // HEAD. Given is what the log says the target was.
+type
+  TCheckoutKind = (Nothing, Files, Branch);
+
+var
+  // What the command has done, for post-checkout
+  CheckedOut: TCheckoutKind;
+
 procedure SwitchTo(const Repo: TRepo; const Id: TOid; const Branch, Given: string; Force: Boolean);
 // `branch 'x' set up to track 'origin/x'.`
 procedure SetUpstream(const Repo: TRepo; const Branch, Upstream: string; Quiet: Boolean);
@@ -35,6 +42,7 @@ uses
   Pit.Files,
   Pit.Format,
   Pit.History,
+  Pit.Hooks,
   Pit.Index,
   Pit.Objects,
   Pit.Output,
@@ -128,6 +136,7 @@ begin
     Repo.Refs.UpdateDirect('HEAD', Id, 'checkout: moving from ' + OldName + ' to ' + Given);
   if Force or (CurrentOperation(Repo) <> TOperation.Rebasing) then
     ClearOperation(Repo);
+  CheckedOut := TCheckoutKind.Branch;
 end;
 
 function FindRemoteOf(
@@ -272,6 +281,7 @@ begin
     if not Quiet and not Force and (Given <> '') then
       ShowLocalChanges(Repo, Index, Checkout.Tree);
   end;
+  CheckedOut := TCheckoutKind.Branch;
   if not Quiet then
     Note('Switched to a new branch ''' + Name + '''');
 end;
@@ -773,6 +783,7 @@ begin
     Options.Staged := True;
   end;
   var Count := RestorePaths(Repo, Paths, Options);
+  CheckedOut := TCheckoutKind.Files;
   // git is silent when the paths are after dashes
   if not Quiet and not Args.HasDashes then
   begin
@@ -1072,6 +1083,31 @@ begin
   CreateBranch(Repo, Names[0], Start, Args.Has('force'), Args.Has('quiet'), TrackOption(Args));
 end;
 
+// The hook runs after everything the command has said
+function WithHook(const Context: TContext; const Proc: TCommandProc): Integer;
+begin
+  CheckedOut := TCheckoutKind.Nothing;
+  var OldId := Context.Repo.HeadCommit;
+  Result := Proc(Context);
+  if (Result = 0) and (CheckedOut <> TCheckoutKind.Nothing) then
+    Result := RunPostCheckout(
+      Context.Repo,
+      OldId,
+      Context.Repo.HeadCommit,
+      CheckedOut = TCheckoutKind.Branch
+    );
+end;
+
+function RunSwitchHooked(const Context: TContext): Integer;
+begin
+  Result := WithHook(Context, RunSwitch);
+end;
+
+function RunCheckoutHooked(const Context: TContext): Integer;
+begin
+  Result := WithHook(Context, RunCheckout);
+end;
+
 { tag }
 
 function RunTag(const Context: TContext): Integer;
@@ -1149,7 +1185,8 @@ begin
     raise EPit.CreateFmt('tag ''%s'' already exists', [Names[0]]);
   var IsAnnotated := Args.Has('annotate') or Args.Has('message') or Args.Has('file');
   var IsSigned := Args.Has('sign') or Args.Has('local-user') or
-      not Args.Has('no-sign') and (Repo.Config.GetBool('tag.gpgsign', False) or
+      not Args.Has('no-sign') and
+      (Repo.Config.GetBool('tag.gpgsign', False) or
       IsAnnotated and Repo.Config.GetBool('tag.forcesignannotated', False));
   if IsAnnotated or IsSigned then
   begin
@@ -1295,8 +1332,8 @@ end;
 procedure RegisterBranches;
 begin
   RegisterCommand('branch', 'List, make, rename and delete branches', RunBranch);
-  RegisterCommand('switch', 'Switch to another branch', RunSwitch);
-  RegisterCommand('checkout', 'Switch to a commit, or restore files', RunCheckout);
+  RegisterCommand('switch', 'Switch to another branch', RunSwitchHooked);
+  RegisterCommand('checkout', 'Switch to a commit, or restore files', RunCheckoutHooked);
   RegisterCommand('restore', 'Restore files of the work tree or the index', RunRestore);
   RegisterCommand('tag', 'List, make and delete tags', RunTag);
   RegisterCommand('reflog', 'Show where references have been', RunReflog);
