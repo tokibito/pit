@@ -416,6 +416,12 @@ end;
 
 function IntToOctal(Value: Integer): string;
 begin
+  // The modes of files, of which there are many
+  case Value of
+    $81A4: Exit('100644');
+    $81ED: Exit('100755');
+    $4000: Exit('40000');
+  end;
   Result := '';
   repeat
     Result := Chr(Ord('0') + Value and 7) + Result;

@@ -257,11 +257,10 @@ begin
   var WantsReverse := False;
   if Target.EndsWith('.idx') then
   begin
-    // Without a repository nothing says that it is not wanted
-    WantsReverse := True;
     try
       WantsReverse := Context.Repo.Config.GetBool('pack.writereverseindex', True);
     except
+      // Without a repository nothing says that it is not wanted
       on EPit do
         WantsReverse := True;
     end;
