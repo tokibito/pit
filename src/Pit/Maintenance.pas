@@ -5,7 +5,20 @@ unit Pit.Maintenance;
 
 interface
 
+uses
+  Pit.PackWriter,
+  Pit.Repo;
+
 procedure RegisterMaintenance;
+// Puts all reachable objects into one pack and removes the old ones. Unreachable objects of old
+// packs become loose, so that they are pruned when they are old enough. What alternates have is
+// left there unless WithAlternates is set.
+procedure Repack(
+  const Repo: TRepo;
+  const Settings: TPackSettings;
+  KeepUnreachable: Boolean;
+  WithAlternates: Boolean = False
+);
 
 implementation
 
@@ -20,10 +33,10 @@ uses
   Pit.Oid,
   Pit.Output,
   Pit.Pack,
-  Pit.PackWriter,
+  Pit.Promisors,
   Pit.Refs,
-  Pit.Repo,
   Pit.Revisions,
+  Pit.Submodules,
   Pit.Worktrees,
   Puy.Console,
   System.Classes,
@@ -126,9 +139,25 @@ begin
   Result := Roots.ToArray;
 end;
 
+// All objects that have to be kept. In a partial clone some of them are not here
+function KeptObjects(const Repo: TRepo): TArray<TPackItem>;
+begin
+  var Options := Default(TCollectOptions);
+  Options.SkipMissing := IsPartial(Repo);
+  Result := CollectObjects(Repo.Objects, RootsOf(Repo, True), [], Options);
+end;
+
 procedure DeletePack(const Path: string);
 const
-  Extensions: array[0..5] of string = ('.idx', '.pack', '.rev', '.bitmap', '.mtimes', '.keep');
+  Extensions: array[0..6] of string = (
+    '.idx',
+    '.pack',
+    '.rev',
+    '.bitmap',
+    '.mtimes',
+    '.keep',
+    '.promisor'
+  );
 begin
   for var Extension in Extensions do
     RemoveFile(Path + Extension);
@@ -176,7 +205,7 @@ begin
   var HasDeleted := False;
   var Kept := THashSet<TOid>.Create;
   try
-    for var Item in CollectObjects(Repo.Objects, RootsOf(Repo, True), []) do
+    for var Item in KeptObjects(Repo) do
       Kept.Add(Item.Id);
     for var Id in Repo.Objects.LooseIds do
     begin
@@ -199,43 +228,95 @@ begin
   finally
     Kept.Free;
   end;
-  if HasDeleted then
-    DropCaches(Repo);
+  if not HasDeleted then
+    Exit;
+  DropCaches(Repo);
+  // The boundary of a shallow history only has commits that are here
+  var Gone: TArray<TOid> := [];
+  for var Id in Repo.Objects.ShallowIds do
+    if not Repo.Objects.Exists(Id) then
+      Gone := Gone + [Id];
+  Repo.Objects.UpdateShallow([], Gone);
 end;
 
-// Puts all reachable objects into one pack and removes the old ones. Unreachable objects of old
-// packs become loose, so that they are pruned when they are old enough.
-procedure Repack(const Repo: TRepo; const Settings: TPackSettings; KeepUnreachable: Boolean);
+procedure Repack(
+  const Repo: TRepo;
+  const Settings: TPackSettings;
+  KeepUnreachable: Boolean;
+  WithAlternates: Boolean
+);
 begin
-  var Items := CollectObjects(Repo.Objects, RootsOf(Repo, True), []);
-  if Length(Items) = 0 then
-    Exit;
+  var Items := KeptObjects(Repo);
   var Old := Repo.Objects.Packs;
-  var Pack := WritePack(Repo.Objects, Items, Settings);
-  if KeepUnreachable then
+  if not WithAlternates and (Length(Repo.Objects.Alternates) > 0) then
   begin
-    var Kept := THashSet<TOid>.Create;
-    try
-      for var Item in Items do
-        Kept.Add(Item.Id);
-      for var Source in Old do
-        for var I := 0 to Source.Count - 1 do
-        begin
-          var Id := Source.IdAt(I);
-          if not Kept.Contains(Id) then
-          begin
-            var Item := Repo.Objects.Read(Id);
-            Repo.Objects.WriteLoose(Item.Kind, Item.Data);
-          end;
-        end;
-    finally
-      Kept.Free;
+    var Own := TVec<TPackItem>.Create;
+    for var Item in Items do
+    begin
+      var IsElsewhere := False;
+      for var Store in Repo.Objects.Alternates do
+        IsElsewhere := IsElsewhere or Store.Exists(Item.Id);
+      if not IsElsewhere then
+        Own.Add(Item);
     end;
+    Items := Own.ToArray;
   end;
-  var Path := SavePack(Repo.Objects, Pack);
+  // What came from a promisor stays in a pack of its own, whose mark allows gaps
+  var Promised := PromisedObjects(Repo, False);
+  var Paths: TArray<string> := [];
+  try
+    if Promised.Count > 0 then
+    begin
+      var Own := TVec<TPackItem>.Create;
+      var Others := TVec<TPackItem>.Create;
+      for var Item in Items do
+        if not Promised.Contains(Item.Id) then
+          Own.Add(Item);
+      for var Id in Promised do
+      begin
+        var Item := Default(TPackItem);
+        Item.Id := Id;
+        Others.Add(Item);
+      end;
+      Items := Own.ToArray;
+      var Pack := WritePack(Repo.Objects, Others.ToArray, Settings);
+      SavePromisorPack(Repo, Pack, '');
+      Paths := [Repo.Objects.Directory + '/pack/pack-' + Pack.Name];
+    end;
+    if (Length(Items) = 0) and (Length(Paths) = 0) and (Length(Old) = 0) then
+      Exit;
+    if Length(Items) > 0 then
+    begin
+      var Pack := WritePack(Repo.Objects, Items, Settings);
+      Paths := Paths + [SavePack(Repo.Objects, Pack)];
+    end;
+    if KeepUnreachable then
+    begin
+      var Kept := THashSet<TOid>.Create;
+      try
+        for var Item in Items do
+          Kept.Add(Item.Id);
+        for var Source in Old do
+          for var I := 0 to Source.Count - 1 do
+          begin
+            var Id := Source.IdAt(I);
+            if not Kept.Contains(Id) and not Promised.Contains(Id) then
+            begin
+              var Item := Source.ReadAt(Source.OffsetAt(I));
+              Repo.Objects.WriteLoose(Item.Kind, Item.Data);
+            end;
+          end;
+      finally
+        Kept.Free;
+      end;
+    end;
+  finally
+    Promised.Free;
+  end;
   DropCaches(Repo);
   for var Source in Old do
-    if (Source.Path <> Path) and not IsFile(Source.Path + '.keep') then
+    if not TArray.Contains<string>(Paths, Source.Path) and
+        not IsFile(Source.Path + '.keep') then
       DeletePack(Source.Path);
   Repo.Objects.Reload;
   PrunePacked(Repo);
@@ -375,13 +456,13 @@ begin
   if Args.Has('a') or Args.Has('A') then
   begin
     if Args.Has('d') then
-      Repack(Repo, PackSettings(Args), Args.Has('A'))
+      Repack(Repo, PackSettings(Args), Args.Has('A'), not Args.Has('l'))
     else
       SavePack(
         Repo.Objects,
         WritePack(
           Repo.Objects,
-          CollectObjects(Repo.Objects, RootsOf(Repo, True), []),
+          KeptObjects(Repo),
           PackSettings(Args)
         )
       );
@@ -390,7 +471,7 @@ begin
   // Only what is not in a pack yet
   var Items: TArray<TPackItem> := [];
   var Found := TVec<TPackItem>.Create;
-  for var Item in CollectObjects(Repo.Objects, RootsOf(Repo, True), []) do
+  for var Item in KeptObjects(Repo) do
     if not IsPacked(Repo, Item.Id) then
       Found.Add(Item);
   Items := Found.ToArray;
@@ -455,6 +536,8 @@ begin
   EmitLine('prune-packable: ' + Both.ToString);
   EmitLine('garbage: 0');
   EmitLine('size-garbage: 0');
+  for var Store in Repo.Objects.Alternates do
+    EmitLine('alternate: ' + Store.Directory);
 end;
 
 { Plumbing for packs }
@@ -674,12 +757,17 @@ type
     // What each object refers to
     FLinks: TDictionary<TOid, TArray<TOid>>;
     FKinds: TDictionary<TOid, TObjectKind>;
+    // The versions of .gitmodules
+    FModules: TVec<TOid>;
     procedure Report(const Severity, Id, Text: string);
     procedure CheckTree(const Id: TOid; const Data: TBytes);
     procedure CheckCommit(const Id: TOid; const Data: TBytes);
     procedure CheckTag(const Id: TOid; const Data: TBytes);
     procedure CheckIdent(const Id: TOid; const Kind, Line, Prefix: string);
     procedure CheckObject(const Id: TOid; const Item: TRawObject; IsHashed: Boolean);
+    procedure CheckStore(const Store: TObjectStore);
+    procedure CheckLink(const Id: TOid; const Entry: TTreeEntry);
+    procedure CheckModules;
   public
     Strict: Boolean;
     constructor Create(const ARepo: TRepo);
@@ -693,6 +781,7 @@ begin
   FRepo := ARepo;
   FLinks := TDictionary<TOid, TArray<TOid>>.Create;
   FKinds := TDictionary<TOid, TObjectKind>.Create;
+  FModules := TVec<TOid>.Create;
 end;
 
 destructor TChecker.Destroy;
@@ -702,15 +791,66 @@ begin
   inherited Destroy;
 end;
 
-// Severity is error or warning, which --strict makes an error
+// Severity is error, warning, which --strict makes an error, or info, which is never one
 procedure TChecker.Report(const Severity, Id, Text: string);
 begin
   var Level := Severity;
-  if Strict then
+  if Level = 'info' then
+    Level := 'warning'
+  else if Strict then
     Level := 'error';
   Note(Level + ' in ' + Id + ': ' + Text);
   if Level = 'error' then
     FErrors := FErrors or 1;
+end;
+
+// The files that git itself reads
+procedure TChecker.CheckLink(const Id: TOid; const Entry: TTreeEntry);
+begin
+  var Name := 'tree ' + Id.ToHex;
+  var IsLink := Entry.Mode = ModeLink;
+  // Also as Windows takes it
+  case Entry.Name.ToLower.TrimRight(['.', ' ']) of
+    '.gitmodules', 'gitmod~1', 'gitmod~2', 'gitmod~3', 'gitmod~4':
+      if IsLink then
+        Report('error', Name, 'gitmodulesSymlink: .gitmodules is a symbolic link')
+      else if not TArray.Contains<TOid>(FModules.ToArray, Entry.Id) then
+        FModules.Add(Entry.Id);
+    '.gitattributes':
+      if IsLink then
+        Report('info', Name, 'gitattributesSymlink: .gitattributes is a symlink');
+    '.gitignore':
+      if IsLink then
+        Report('info', Name, 'gitignoreSymlink: .gitignore is a symlink');
+    '.mailmap':
+      if IsLink then
+        Report('info', Name, 'mailmapSymlink: .mailmap is a symlink');
+  end;
+end;
+
+procedure TChecker.CheckModules;
+begin
+  for var Id in FModules.ToArray do
+  begin
+    var Item: TRawObject;
+    if not FKinds.ContainsKey(Id) or not FRepo.Objects.TryRead(Id, Item) then
+      Continue;
+    if Item.Kind <> TObjectKind.Blob then
+    begin
+      Report(
+        'error',
+        KindNames[Item.Kind] + ' ' + Id.ToHex,
+        'gitmodulesBlob: non-blob found at .gitmodules'
+      );
+      Continue;
+    end;
+    for var Problem in ProblemsOfModules(TextOf(Item.Data)) do
+      Report(
+        IfThen(Problem.StartsWith('gitmodulesParse'), 'info', 'error'),
+        'blob ' + Id.ToHex,
+        Problem
+      );
+  end;
 end;
 
 procedure TChecker.CheckTree(const Id: TOid; const Data: TBytes);
@@ -741,6 +881,7 @@ begin
         Report('warning', Name, 'hasDotdot: contains ''..''')
       else if Entry.Name.ToLower = '.git' then
         Report('warning', Name, 'hasDotgit: contains ''.git''');
+      CheckLink(Id, Entry);
       if Entry.Id.IsZero then
         Report('warning', Name, 'nullSha1: contains entries pointing to null sha1');
       if not Seen.Add(Entry.Name) then
@@ -801,10 +942,15 @@ begin
   end
   else
     Report('error', Name, 'missingTree: invalid format - expected ''tree'' line');
+  // The parents of the boundary of a shallow history are not here
+  var IsBoundary := FRepo.Objects.IsShallow(Id);
   while (At < Length(Lines)) and Lines[At].StartsWith('parent ') do
   begin
     if TOid.TryParse(Lines[At].Substring(7), Target) then
-      Links := Links + [Target]
+    begin
+      if not IsBoundary then
+        Links := Links + [Target];
+    end
     else
       Report('error', Name, 'badParentSha1: invalid ''parent'' line format - bad sha1');
     Inc(At);
@@ -875,11 +1021,11 @@ begin
   end;
 end;
 
-function TChecker.Run(ShowDangling, ShowUnreachable, WithLogs: Boolean): Integer;
+procedure TChecker.CheckStore(const Store: TObjectStore);
 begin
-  for var Id in FRepo.Objects.LooseIds do
+  for var Id in Store.LooseIds do
     try
-      CheckObject(Id, FRepo.Objects.ReadLoose(Id), False);
+      CheckObject(Id, Store.ReadLoose(Id), False);
     except
       on E: EPit do
       begin
@@ -887,7 +1033,7 @@ begin
         FErrors := FErrors or 1;
       end;
     end;
-  for var Pack in FRepo.Objects.Packs do
+  for var Pack in Store.Packs do
     try
       // One pass over the pack, in which every object is made once
       var Rebuilt := IndexPack(
@@ -907,6 +1053,17 @@ begin
         FErrors := FErrors or 1;
       end;
     end;
+end;
+
+function TChecker.Run(ShowDangling, ShowUnreachable, WithLogs: Boolean): Integer;
+begin
+  CheckStore(FRepo.Objects);
+  for var Store in FRepo.Objects.Alternates do
+    CheckStore(Store);
+  CheckModules;
+  var Promised: THashSet<TOid> := nil;
+  if IsPartial(FRepo) then
+    Promised := PromisedObjects(FRepo, True);
 
   if FRepo.HeadCommit.IsZero then
     if FRepo.Refs.HeadBranch <> '' then
@@ -918,12 +1075,18 @@ begin
   var Missing := THashSet<TOid>.Create;
   var Referred := THashSet<TOid>.Create;
   try
+    // Whether a promisor has the object that is not here
+    var IsPromised: TFunc<TOid, Boolean> :=
+        function(Id: TOid): Boolean
+        begin
+          Result := (Promised <> nil) and Promised.Contains(Id);
+        end;
     var AddRoot: TProc<TOid, string> :=
         procedure(Id: TOid; Name: string)
         begin
           if FKinds.ContainsKey(Id) then
             Pending.Add(Id)
-          else
+          else if not IsPromised(Id) then
           begin
             Note('error: ' + Name + ': invalid sha1 pointer ' + Id.ToHex);
             FErrors := FErrors or 2;
@@ -979,7 +1142,7 @@ begin
           if (Entry.Mode <> ModeSubmodule) and not Entry.IntentToAdd then
             if FKinds.ContainsKey(Entry.Id) then
               Pending.Add(Entry.Id)
-            else
+            else if not IsPromised(Entry.Id) then
               Missing.Add(Entry.Id);
     end;
     while Pending.Count > 0 do
@@ -993,7 +1156,7 @@ begin
       for var Link in Links do
         if FKinds.ContainsKey(Link) then
           Pending.Add(Link)
-        else if (Link <> EmptyTree) and Missing.Add(Link) then
+        else if (Link <> EmptyTree) and not IsPromised(Link) and Missing.Add(Link) then
         begin
           EmitLine('broken link from ' + KindNames[FKinds[Id]].PadLeft(7) + ' ' + Id.ToHex);
           EmitLine('              to unknown ' + Link.ToHex);
@@ -1020,6 +1183,8 @@ begin
     Reached.Free;
     Missing.Free;
     Referred.Free;
+    if Promised <> nil then
+      Promised.Free;
   end;
   Result := FErrors;
 end;
@@ -1030,7 +1195,7 @@ begin
     Context.Arguments,
     'strict full dangling unreachable reflogs progress v|verbose'
   );
-  Context.Repo.Objects.IgnoreReplacements;
+  Context.Repo.Objects.IgnoresReplacements := True;
   var Checker := TChecker.Create(Context.Repo);
   Checker.Strict := Args.Has('strict');
   var NoDangling := False;

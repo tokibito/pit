@@ -470,6 +470,7 @@ begin
   if Options.Patch or Options.Stat or Options.ShortStat or Options.NumStat then
   begin
     SetLength(Loaded, Length(Changes));
+    PrefetchChanges(Repo.Objects, Changes, not Assigned(ReadNew));
     for var I := 0 to High(Changes) do
       if Changes[I].Status <> 'U' then
         Loaded[I] := LoadContents(Repo, Changes[I], ReadNew);

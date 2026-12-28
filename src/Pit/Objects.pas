@@ -53,21 +53,45 @@ type
 
   // The objects that others stand in for, and those (git-replace)
   TReplacements = TDictionary<TOid, TOid>;
+  // Gets objects that a partial clone has left out
+  TPromisor = class abstract(TRefObject)
+  public
+    // Returns whether anything was fetched
+    function Fetch(const Ids: TArray<TOid>): Boolean; virtual; abstract;
+  end;
 
   TObjectStore = class(TBaseSource)
   private
     // Nil when there are none
     FReplacements: TReplacements;
     FReplacementsLoaded: Boolean;
+    FIgnores: Boolean;
     FDirectory: string;
     FPacks: TArray<TPack>;
     FPacksLoaded: Boolean;
     FCommits: TDictionary<TOid, TCommit>;
     FTrees: TDictionary<TOid, TArray<TTreeEntry>>;
     FLoose: TDictionary<Integer, TArray<TOid>>;
+    // Other directories of objects to read from (objects/info/alternates)
+    FAlternates: TArray<TObjectStore>;
+    FAlternatesLoaded: Boolean;
+    // The commits whose parents are not here, although they have some
+    FShallow: THashSet<TOid>;
+    FShallowPath: string;
+    // While it fetches, what is missing is missing
+    FFetching: Boolean;
+    function GetAlternates: TArray<TObjectStore>;
+    function GetShallow: THashSet<TOid>;
+    function FetchMissing(const Ids: TArray<TOid>): Boolean;
+    function ExistsHere(const Id: TOid): Boolean;
+    function TryReadHere(const Id: TOid; out Item: TRawObject): Boolean;
+    function TryHeadHere(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
     function LoosePath(const Id: TOid): string;
     function GetPacks: TArray<TPack>;
+    function GetIgnores: Boolean;
+    procedure SetIgnores(Value: Boolean);
     function Replaced(const Id: TOid): TOid;
+    function TryHeadStored(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
     function TryReadStored(const Id: TOid; out Item: TRawObject): Boolean;
     procedure StoreLoose(const Id: TOid; Kind: TObjectKind; const Data: TBytes);
     function TryReadLoose(const Id: TOid; out Item: TRawObject): Boolean;
@@ -76,9 +100,9 @@ type
   public
     // Asked for the replacements before the first object is read
     LoadReplacements: TFunc<TReplacements>;
+    // Set for a partial clone
+    Promisor: TPromisor;
     constructor Create(const ADirectory: string);
-    // From now on every object is what is stored under its name: for packs and checks
-    procedure IgnoreReplacements;
     destructor Destroy; override;
     // Forgets which packs there are
     procedure Reload;
@@ -103,9 +127,20 @@ type
     // The shortest unique name of at least 7 digits
     function Abbreviate(const Id: TOid; MinDigits: Integer = 7): string;
     function LooseIds: TArray<TOid>;
+    // Fetches in one go what is going to be read, when this is a partial clone
+    procedure Prefetch(const Ids: TArray<TOid>);
+    function IsShallow(const Id: TOid): Boolean;
+    function ShallowIds: TArray<TOid>;
+    // Changes the file `shallow`, which goes away when nothing is left
+    procedure UpdateShallow(const Added, Removed: TArray<TOid>);
     function PathOfLoose(const Id: TOid): string;
+    // While this is set every object is what is stored under its name: for packs and checks
+    property IgnoresReplacements: Boolean read GetIgnores write SetIgnores;
     property Directory: string read FDirectory;
+    // Without those of the alternates
     property Packs: TArray<TPack> read GetPacks;
+    property Alternates: TArray<TObjectStore> read GetAlternates;
+    property ShallowPath: string read FShallowPath write FShallowPath;
   end;
 
 function HashObject(Kind: TObjectKind; const Data: TBytes): TOid;
@@ -133,8 +168,10 @@ implementation
 
 uses
   Pit.Files,
+  Pit.Platform,
   Pit.Zlib,
   System.Classes,
+  System.IOUtils,
   System.Math,
   System.ZLib;
 
@@ -394,6 +431,8 @@ begin
   FLoose.Free;
   if FReplacements <> nil then
     FReplacements.Free;
+  if FShallow <> nil then
+    FShallow.Free;
   inherited Destroy;
 end;
 
@@ -402,6 +441,150 @@ begin
   FPacksLoaded := False;
   FPacks := [];
   FLoose.Clear;
+end;
+
+// The directories of `objects/info/alternates` and of those that they name
+procedure CollectAlternates(const Directory: string; const Found: TVec<string>; Depth: Integer);
+const
+  MaxDepth = 5;
+begin
+  var Path := Directory + '/info/alternates';
+  if (Depth > MaxDepth) or not FileExists(Path) then
+    Exit;
+  for var Line in ReadText(Path).Split([NewLine]) do
+  begin
+    var Item := Line.TrimRight([#13]);
+    if (Item = '') or Item.StartsWith('#') then
+      Continue;
+    var Target := AbsolutePath(JoinPath(Directory, Item));
+    if (Target = AbsolutePath(Directory)) or
+        TArray.Contains<string>(Found.ToArray, Target) then
+      Continue;
+    if not DirectoryExists(Target) then
+    begin
+      WriteLn(
+        ErrOutput,
+        'error: object directory ' + Target + ' does not exist; check .git/objects/info/alternates'
+      );
+      Continue;
+    end;
+    Found.Add(Target);
+    CollectAlternates(Target, Found, Depth + 1);
+  end;
+end;
+
+function TObjectStore.GetAlternates: TArray<TObjectStore>;
+begin
+  if not FAlternatesLoaded then
+  begin
+    FAlternatesLoaded := True;
+    FAlternates := [];
+    var Found := TVec<string>.Create;
+    CollectAlternates(FDirectory, Found, 0);
+    if EnvVar('GIT_ALTERNATE_OBJECT_DIRECTORIES') <> '' then
+      for var Item in EnvVar('GIT_ALTERNATE_OBJECT_DIRECTORIES').Split([TPath.PathSeparator]) do
+        if (Item <> '') and DirectoryExists(Item) then
+        begin
+          Found.Add(AbsolutePath(Item));
+          CollectAlternates(AbsolutePath(Item), Found, 1);
+        end;
+    for var Item in Found.ToArray do
+      if Item <> AbsolutePath(FDirectory) then
+      begin
+        var Store := TObjectStore.Create(Item);
+        // The list has theirs already
+        Store.FAlternatesLoaded := True;
+        FAlternates := FAlternates + [Store];
+      end;
+  end;
+  Result := FAlternates;
+end;
+
+function TObjectStore.GetShallow: THashSet<TOid>;
+begin
+  if FShallow = nil then
+  begin
+    FShallow := THashSet<TOid>.Create;
+    if (FShallowPath <> '') and FileExists(FShallowPath) then
+      for var Line in ReadText(FShallowPath).Split([NewLine]) do
+      begin
+        var Id: TOid;
+        if TOid.TryParse(Line.Trim, Id) then
+          FShallow.Add(Id);
+      end;
+  end;
+  Result := FShallow;
+end;
+
+function TObjectStore.IsShallow(const Id: TOid): Boolean;
+begin
+  Result := (FShallowPath <> '') and GetShallow.Contains(Id);
+end;
+
+function TObjectStore.ShallowIds: TArray<TOid>;
+begin
+  Result := GetShallow.ToArray;
+  TArray.Sort<TOid>(Result);
+end;
+
+procedure TObjectStore.UpdateShallow(const Added, Removed: TArray<TOid>);
+const
+  Timeout = 1000;
+begin
+  if (Length(Added) = 0) and (Length(Removed) = 0) then
+    Exit;
+  var Lock := TLockFile.Create(FShallowPath, Timeout);
+  // Another process may have changed it
+  if FShallow <> nil then
+    FShallow.Free;
+  FShallow := nil;
+  var Kept := GetShallow;
+  for var Id in Removed do
+    Kept.Remove(Id);
+  for var Id in Added do
+    Kept.Add(Id);
+  var Lines: TArray<string> := [];
+  for var Id in ShallowIds do
+    Lines := Lines + [Id.ToHex];
+  if Length(Lines) = 0 then
+  begin
+    RemoveFile(FShallowPath);
+    Lock.Release;
+  end
+  else
+    Lock.Commit(BytesOf(string.Join(NewLine, Lines) + NewLine));
+  // They have other parents now
+  FCommits.Clear;
+end;
+
+function TObjectStore.FetchMissing(const Ids: TArray<TOid>): Boolean;
+begin
+  if (Promisor = nil) or FFetching or (Length(Ids) = 0) then
+    Exit(False);
+  FFetching := True;
+  try
+    Result := Promisor.Fetch(Ids);
+  finally
+    FFetching := False;
+  end;
+  if Result then
+    Reload;
+end;
+
+procedure TObjectStore.Prefetch(const Ids: TArray<TOid>);
+begin
+  if Promisor = nil then
+    Exit;
+  var Missing := TVec<TOid>.Create;
+  var Seen := THashSet<TOid>.Create;
+  try
+    for var Id in Ids do
+      if not Id.IsZero and Seen.Add(Id) and not Exists(Id) then
+        Missing.Add(Id);
+  finally
+    Seen.Free;
+  end;
+  FetchMissing(Missing.ToArray);
 end;
 
 function TObjectStore.LoosePath(const Id: TOid): string;
@@ -449,10 +632,20 @@ begin
   Result := -1;
 end;
 
-function TObjectStore.Exists(const Id: TOid): Boolean;
+function TObjectStore.ExistsHere(const Id: TOid): Boolean;
 begin
   var Pack: TPack;
   Result := (FindPacked(Id, Pack) >= 0) or FileExists(LoosePath(Id));
+end;
+
+function TObjectStore.Exists(const Id: TOid): Boolean;
+begin
+  if ExistsHere(Id) then
+    Exit(True);
+  for var Store in GetAlternates do
+    if Store.ExistsHere(Id) then
+      Exit(True);
+  Result := False;
 end;
 
 procedure ParseLooseHeader(const Head: TBytes; out Kind: TObjectKind; out Size, Start: Integer);
@@ -505,26 +698,46 @@ begin
   Result := True;
 end;
 
-procedure TObjectStore.IgnoreReplacements;
+function TObjectStore.TryReadHere(const Id: TOid; out Item: TRawObject): Boolean;
 begin
-  FReplacementsLoaded := True;
-  if FReplacements = nil then
+  var Pack: TPack;
+  var Position := FindPacked(Id, Pack);
+  if Position >= 0 then
+  begin
+    Item := Pack.ReadAt(Pack.OffsetAt(Position));
+    Exit(True);
+  end;
+  Result := TryReadLoose(Id, Item);
+end;
+
+function TObjectStore.GetIgnores: Boolean;
+begin
+  Result := FIgnores;
+end;
+
+procedure TObjectStore.SetIgnores(Value: Boolean);
+begin
+  if Value = FIgnores then
     Exit;
-  FReplacements.Free;
-  FReplacements := nil;
+  FIgnores := Value;
+  // What was read before may stand for something else now
+  if FReplacementsLoaded and (FReplacements = nil) then
+    Exit;
   FCommits.Clear;
   FTrees.Clear;
 end;
 
 function TObjectStore.Replaced(const Id: TOid): TOid;
 begin
+  Result := Id;
+  if FIgnores then
+    Exit;
   if not FReplacementsLoaded then
   begin
     FReplacementsLoaded := True;
     if Assigned(LoadReplacements) then
       FReplacements := LoadReplacements();
   end;
-  Result := Id;
   if FReplacements = nil then
     Exit;
   var Other: TOid;
@@ -545,21 +758,19 @@ end;
 
 function TObjectStore.TryReadStored(const Id: TOid; out Item: TRawObject): Boolean;
 begin
-  var Pack: TPack;
-  var Position := FindPacked(Id, Pack);
-  if Position >= 0 then
-  begin
-    Item := Pack.ReadAt(Pack.OffsetAt(Position));
+  if TryReadHere(Id, Item) then
     Exit(True);
-  end;
-  Result := TryReadLoose(Id, Item);
-  if not Result and (Id = EmptyTree) then
+  for var Store in GetAlternates do
+    if Store.TryReadHere(Id, Item) then
+      Exit(True);
+  if Id = EmptyTree then
   begin
     // git knows this one without storing it
     Item.Kind := TObjectKind.Tree;
     Item.Data := [];
-    Result := True;
+    Exit(True);
   end;
+  Result := FetchMissing([Id]) and TryReadHere(Id, Item);
 end;
 
 function TObjectStore.Read(const Id: TOid): TRawObject;
@@ -585,7 +796,11 @@ begin
   Result := Item.Data;
 end;
 
-function TObjectStore.TryHead(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
+function TObjectStore.TryHeadHere(
+  const Id: TOid;
+  out Kind: TObjectKind;
+  out Size: Integer
+): Boolean;
 begin
   Kind := TObjectKind.Unknown;
   Size := 0;
@@ -604,9 +819,31 @@ begin
     ParseLooseHeader(InflateHead(ReadFile(Path), 64), Kind, Size, Start);
     Exit(True);
   end;
-  Result := Id = EmptyTree;
-  if Result then
+  Result := False;
+end;
+
+function TObjectStore.TryHead(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
+begin
+  Result := TryHeadStored(Replaced(Id), Kind, Size);
+end;
+
+function TObjectStore.TryHeadStored(
+  const Id: TOid;
+  out Kind: TObjectKind;
+  out Size: Integer
+): Boolean;
+begin
+  if TryHeadHere(Id, Kind, Size) then
+    Exit(True);
+  for var Store in GetAlternates do
+    if Store.TryHeadHere(Id, Kind, Size) then
+      Exit(True);
+  if Id = EmptyTree then
+  begin
     Kind := TObjectKind.Tree;
+    Exit(True);
+  end;
+  Result := FetchMissing([Id]) and TryHeadHere(Id, Kind, Size);
 end;
 
 function TObjectStore.Write(Kind: TObjectKind; const Data: TBytes): TOid;
@@ -665,6 +902,8 @@ begin
   if FCommits.TryGetValue(Id, Result) then
     Exit;
   Result := ParseCommit(Id, ReadKind(Id, TObjectKind.Commit));
+  if (Length(Result.Parents) > 0) and IsShallow(Id) then
+    Result.Parents := [];
   FCommits.Add(Id, Result);
 end;
 
@@ -724,6 +963,10 @@ begin
       Inc(Position);
     end;
   end;
+  for var Store in GetAlternates do
+    for var Id in Store.FindByPrefix(Prefix) do
+      if not TArray.Contains<TOid>(Result, Id) then
+        Result := Result + [Id];
 end;
 
 // How many digits two names have in common from the start
@@ -792,6 +1035,8 @@ begin
   for var Other in LooseNames(Integer(Id.A shr 56)) do
     if Other <> Id then
       Digits := Max(Digits, CommonDigits(Id, Other) + 1);
+  for var Store in GetAlternates do
+    Digits := Length(Store.Abbreviate(Id, Digits));
   Result := Copy(Id.ToHex, 1, Digits);
 end;
 

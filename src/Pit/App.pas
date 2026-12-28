@@ -16,15 +16,20 @@ uses
   Pit.Base,
   Pit.Basic,
   Pit.Branches,
+  Pit.Bundles,
   Pit.Command,
+  Pit.Credentials,
   Pit.Files,
   Pit.Maintenance,
   Pit.Merging,
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.Promisors,
   Pit.RefCommands,
+  Pit.RemoteCommands,
   Pit.Remotes,
+  Pit.Serving,
   Pit.SubmoduleCommands,
   Pit.WorktreeCommands,
   Puy.OS,
@@ -36,6 +41,11 @@ begin
   RegisterBranches;
   RegisterMerging;
   RegisterRemotes;
+  RegisterRemoteCommands;
+  RegisterPromisors;
+  RegisterCredentials;
+  RegisterServing;
+  RegisterBundles;
   RegisterMaintenance;
   RegisterPlumbing;
   RegisterRefCommands;

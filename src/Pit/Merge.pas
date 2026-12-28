@@ -657,6 +657,10 @@ begin
       IsClean := True;
     Exit;
   end;
+  if Base.Exists then
+    FObjects.Prefetch([Base.Id, Ours.Id, Theirs.Id])
+  else
+    FObjects.Prefetch([Ours.Id, Theirs.Id]);
   var BaseData: TBytes := [];
   if Base.Exists and Base.IsText then
     BaseData := FObjects.ReadBlob(Base.Id);

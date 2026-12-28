@@ -41,14 +41,14 @@ const
 
 // Names become directories below modules/, so they may not lead out of there
 function IsSafeSubmoduleName(const Name: string): Boolean;
+// What is wrong with the text of a .gitmodules file, as `gitmodulesName: ...` for fsck
+function ProblemsOfModules(const Text: string): TArray<string>;
 // Whether a value could be taken for an option by a program it is given to
 function LooksLikeOption(const Text: string): Boolean;
 // The URL with ./ and ../ resolved from the one of the superproject
 function ResolveSubmoduleUrl(const Repo: TRepo; const Url: string): string;
 // Whether the user is interested in the submodule: its own setting, `submodule.active`, or a URL
 function IsActive(const Repo: TRepo; const Item: TSubmodule): Boolean;
-// Raises when the settings do not allow to clone from there without the user having asked for it
-procedure CheckProtocol(const Config: TConfig; const Url: string);
 // Whether there is a repository in the directory of the submodule
 function IsPopulated(const Repo: TRepo; const Path: string): Boolean;
 // The repository in it. It has to have the same object format, or this raises
@@ -98,8 +98,10 @@ uses
   Pit.Refs,
   Pit.Revisions,
   Pit.Status,
+  Pit.Urls,
   Pit.Worktrees,
   System.Generics.Collections,
+  System.Math,
   System.SysUtils;
 
 function IsSafeSubmoduleName(const Name: string): Boolean;
@@ -110,6 +112,65 @@ begin
     if Part = '..' then
       Exit(False);
   Result := True;
+end;
+
+// Without a host or with a line break the answer of a credential helper could be for another one
+function IsSafeUrl(const Url: string): Boolean;
+begin
+  if LooksLikeOption(Url) then
+    Exit(False);
+  if Url.StartsWith('./') or Url.StartsWith('../') then
+  begin
+    var Rest := Url;
+    var IsAbove := False;
+    while Rest.StartsWith('./') or Rest.StartsWith('../') do
+    begin
+      IsAbove := IsAbove or Rest.StartsWith('../');
+      Rest := Rest.Substring(Rest.IndexOf('/') + 1);
+    end;
+    if IsAbove and (Rest.StartsWith(':') or Rest.StartsWith('/')) then
+      Exit(False);
+    Exit(not PercentDecode(Url).Contains(#10));
+  end;
+  var Scheme := Url.Substring(0, Max(Url.IndexOf('://'), 0)).ToLower;
+  if (Scheme <> 'http') and (Scheme <> 'https') and (Scheme <> 'ftp') and (Scheme <> 'ftps') then
+    Exit(True);
+  var Parsed: TUrl;
+  Result := TUrl.TryParse(Url, Parsed) and (Parsed.Host <> '') and
+      not PercentDecode(Url).Contains(#10);
+end;
+
+function ProblemsOfModules(const Text: string): TArray<string>;
+begin
+  Result := [];
+  var Given := TConfig.Create;
+  try
+    Given.LoadText(Text, ModulesFile);
+  except
+    on EPit do
+      Exit(['gitmodulesParse: could not parse gitmodules blob']);
+  end;
+  for var Entry in Given.Entries do
+  begin
+    var Dot := Entry.Key.LastIndexOf('.');
+    if not Entry.Key.StartsWith('submodule.') or (Dot < Length('submodule.')) then
+      Continue;
+    var Name := Entry.Key.Substring(Length('submodule.'), Dot - Length('submodule.'));
+    if not IsSafeSubmoduleName(Name) then
+      Result := Result + ['gitmodulesName: disallowed submodule name: ' + Name];
+    case Entry.Key.Substring(Dot + 1) of
+      'url':
+        if not IsSafeUrl(Entry.Value) then
+          Result := Result + ['gitmodulesUrl: disallowed submodule url: ' + Entry.Value];
+      'path':
+        if LooksLikeOption(Entry.Value) then
+          Result := Result + ['gitmodulesPath: disallowed submodule path: ' + Entry.Value];
+      'update':
+        if Entry.Value.StartsWith('!') then
+          Result := Result +
+              ['gitmodulesUpdate: disallowed submodule update setting: ' + Entry.Value];
+    end;
+  end;
 end;
 
 function LooksLikeOption(const Text: string): Boolean;
@@ -264,37 +325,6 @@ begin
     Exit(TPathSpec.Create(Repo, Rooted).Matches(Item.Path));
   end;
   Result := Repo.Config.TryGet('submodule.' + Item.Name + '.url', Value);
-end;
-
-procedure CheckProtocol(const Config: TConfig; const Url: string);
-begin
-  var Name := 'file';
-  if Url.Contains('://') then
-    Name := Url.Substring(0, Url.IndexOf('://')).ToLower
-  else if Url.Contains('::') then
-    Name := Url.Substring(0, Url.IndexOf('::')).ToLower
-  else if not IsRooted(Url) and Url.Contains(':') and
-      ((Url.IndexOf('/') < 0) or (Url.IndexOf(':') < Url.IndexOf('/'))) then
-    Name := 'ssh';
-  if HasEnvVar('GIT_ALLOW_PROTOCOL') then
-  begin
-    for var Item in EnvVar('GIT_ALLOW_PROTOCOL').Split([':']) do
-      if Item = Name then
-        Exit;
-    raise EPit.CreateFmt('transport ''%s'' not allowed', [Name]);
-  end;
-  var Default_ := 'user';
-  case Name of
-    'http', 'https', 'git', 'ssh': Default_ := 'always';
-    'ext': Default_ := 'never';
-  end;
-  var Setting := Config.Get(
-    'protocol.' + Name + '.allow',
-    Config.Get('protocol.allow', Default_)
-  ).ToLower;
-  // `user` is for what the user has typed
-  if Setting <> 'always' then
-    raise EPit.CreateFmt('transport ''%s'' not allowed', [Name]);
 end;
 
 { Their repositories }

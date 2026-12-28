@@ -407,4 +407,41 @@ begin
   Assert(Box.Git('e', ['log', '--format=%s']).Text = 'one');
 end;
 
+[Test]
+procedure ExchangesWithOtherFormats;
+begin
+  var Box := TSandbox.Create;
+  Box.SetVariable('GIT_DEFAULT_REF_FORMAT', 'reftable');
+  var Run: TFunc<string, string, string> :=
+      function(Directory, Line: string): string
+      begin
+        var Outcome := Box.Pit(Directory, Line.Split([' ']));
+        Assert(Outcome.Code = 0, Line + ': ' + Outcome.Error);
+        Result := Outcome.Output;
+      end;
+  Run('', 'init -q r');
+  for var I := 1 to 3 do
+    Run('r', 'commit -q --allow-empty -m c' + I.ToString);
+  Run('r', 'tag v1');
+  Run('', 'clone -q --ref-format=files r f');
+  Run('', 'clone -q r t');
+  Assert(Run('f', 'rev-parse --show-ref-format').Trim = 'files');
+  Assert(Run('t', 'rev-parse --show-ref-format').Trim = 'reftable');
+  Assert(Run('f', 'for-each-ref') = Run('t', 'for-each-ref'));
+  Run('f', 'commit -q --allow-empty -m c4');
+  Run('f', 'push -q origin HEAD:refs/heads/a HEAD~1:refs/heads/b');
+  Run('f', 'push -q --atomic origin :refs/heads/b HEAD:refs/heads/c');
+  Run('t', 'fetch -q --prune');
+  Assert(
+    Run('t', 'for-each-ref refs/remotes/origin/a refs/remotes/origin/c') =
+        Run('f', 'for-each-ref refs/remotes/origin/a refs/remotes/origin/c')
+  );
+  Assert(Box.Pit('t', ['rev-parse', '--verify', '-q', 'origin/b']).Code <> 0);
+  Assert(Run('r', 'reflog show a').Trim.EndsWith(': push'));
+  Run('t', 'pull -q origin a');
+  Assert(Run('t', 'log -1 --format=%s').Trim = 'c4');
+  for var Name in ['r', 't'] do
+    Run(Name, 'refs verify');
+end;
+
 end.

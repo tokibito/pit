@@ -13,83 +13,83 @@ uses
 
 const
   Start = '''
-    git init -q w
+    pit init -q w
     cd w
     write f '1\n'
     write s/g '2\n'
-    git add .
-    git commit -qm one
+    pit add .
+    pit commit -qm one
     append f '2\n'
-    git commit -qam two
+    pit commit -qam two
 
     ''';
 
 [Test]
 procedure AddsListsAndRemoves;
 begin
-  TTwin.Create.Script(
+  TTwin.Create.Run(
     Start +
         '''
-    git branch b1
-    git branch b2
-    git branch wx
-    git worktree list
-    git worktree add ../w-1 b1
-    git worktree add ../w-1
-    git worktree add ../w-1 b2
-    git worktree add ../wx
-    git worktree add ../w-1/wx
-    git worktree add ../w-3 main
-    git worktree add -f ../w-3 main
-    git worktree add -b main ../w-4
-    git worktree add -B b1 ../w-4
-    git worktree add -B b2 ../w-4 HEAD~1
-    git worktree add -b x -B y ../w-5
-    git worktree add -b x --detach ../w-5
-    git worktree add --orphan ../w-5
-    git worktree add --orphan -b oo ../w-6
-    git worktree add --orphan ../w-7 HEAD
-    git worktree add --no-checkout ../w-7
-    git -C ../w-7 status -s
-    git worktree add --lock ../w-8
-    git worktree add --reason foo ../w-9
-    git worktree add --lock --reason 'a reason' ../w-9
-    git worktree list
+    pit branch b1
+    pit branch b2
+    pit branch wx
+    pit worktree list
+    pit worktree add ../w-1 b1
+    pit worktree add ../w-1
+    pit worktree add ../w-1 b2
+    pit worktree add ../wx
+    pit worktree add ../w-1/wx
+    pit worktree add ../w-3 main
+    pit worktree add -f ../w-3 main
+    pit worktree add -b main ../w-4
+    pit worktree add -B b1 ../w-4
+    pit worktree add -B b2 ../w-4 HEAD~1
+    pit worktree add -b x -B y ../w-5
+    pit worktree add -b x --detach ../w-5
+    pit worktree add --orphan ../w-5
+    pit worktree add --orphan -b oo ../w-6
+    pit worktree add --orphan ../w-7 HEAD
+    pit worktree add --no-checkout ../w-7
+    pit -C ../w-7 status -s
+    pit worktree add --lock ../w-8
+    pit worktree add --reason foo ../w-9
+    pit worktree add --lock --reason 'a reason' ../w-9
+    pit worktree list
     rm ../w-9
-    git worktree add ../w-9
-    git worktree add -f ../w-9
-    git worktree add -f -f ../w-9
+    pit worktree add ../w-9
+    pit worktree add -f ../w-9
+    pit worktree add -f -f ../w-9
     rm ../w-7
-    git worktree add ../w-7
-    git worktree add -f ../w-7
-    git worktree add -q sub/w1
-    git status -s
-    git worktree add ../w-10 HEAD~4
-    git worktree add --detach '../a dir/日本語'
-    git worktree list
-    git worktree list -v
-    git worktree list --porcelain
-    git worktree list --porcelain -z
-    git worktree list -z
-    git worktree lock w-1
-    git worktree lock w-1 --reason x
-    git worktree unlock w-1
-    git worktree unlock w-1
-    git worktree unlock .
-    git worktree move w-1 ../w-11
-    git worktree move w-11 ../w-3
-    git worktree list
+    pit worktree add ../w-7
+    pit worktree add -f ../w-7
+    pit worktree add -q sub/w1
+    pit status -s
+    pit worktree add ../w-10 HEAD~4
+    pit worktree add --detach '../a dir/日本語'
+    pit worktree list
+    pit worktree list -v
+    pit worktree list --porcelain
+    pit worktree list --porcelain -z
+    pit worktree list -z
+    pit worktree lock w-1
+    pit worktree lock w-1 --reason x
+    pit worktree unlock w-1
+    pit worktree unlock w-1
+    pit worktree unlock .
+    pit worktree move w-1 ../w-11
+    pit worktree move w-11 ../w-3
+    pit worktree list
     write ../w-3/w-11/f 'x\n'
-    git worktree remove w-11
-    git worktree remove -f w-11
-    git worktree remove nope
-    git worktree remove .
-    git worktree remove -f w-8
-    git worktree remove -f -f w-8
-    git worktree foo
+    pit worktree remove w-11
+    pit worktree remove -f w-11
+    pit worktree remove nope
+    pit worktree remove .
+    pit worktree remove -f w-8
+    pit worktree remove -f -f w-8
+    pit worktree foo
     cd w/s
-    git worktree add t1
-    git worktree list
+    pit worktree add t1
+    pit worktree list
     '''
   );
 end;
@@ -97,39 +97,39 @@ end;
 [Test]
 procedure FindsWorktreesThatHaveMoved;
 begin
-  TTwin.Create.Script(
+  TTwin.Create.Run(
     Start +
         '''
-    git worktree add ../w-1
-    git worktree add ../w-2
-    git worktree add ../w-3
-    git worktree prune
+    pit worktree add ../w-1
+    pit worktree add ../w-2
+    pit worktree add ../w-3
+    pit worktree prune
     mv ../w-1 ../w-1m
-    git worktree repair
-    git worktree list
-    git -C ../w-1m status
-    git worktree repair ../w-1m
-    git worktree repair ../w-1m
-    git worktree list
+    pit worktree repair
+    pit worktree list
+    pit -C ../w-1m status
+    pit worktree repair ../w-1m
+    pit worktree repair ../w-1m
+    pit worktree list
     write ../w-3/.git 'junk\n'
-    git worktree repair
+    pit worktree repair
     rm ../w-3/.git
-    git worktree repair
+    pit worktree repair
     rm .git/worktrees/w-3/gitdir
-    git worktree repair
-    git worktree prune -v
-    cd
+    pit worktree repair
+    pit worktree prune -v
+    cd .
     mv w ww
-    git -C w-2 status
+    pit -C w-2 status
     cd ww
-    git worktree repair
-    git worktree repair nope
-    git worktree list
+    pit worktree repair
+    pit worktree repair nope
+    pit worktree list
     rm ../w-2
-    git worktree prune -n
-    git worktree prune --expire 1.day.ago -v
-    git worktree prune
-    git worktree list
+    pit worktree prune -n
+    pit worktree prune --expire 1.day.ago -v
+    pit worktree prune
+    pit worktree list
     '''
   );
 end;
@@ -137,36 +137,36 @@ end;
 [Test]
 procedure ProtectsBranchesOfOtherWorktrees;
 begin
-  TTwin.Create.Script(
+  TTwin.Create.Run(
     Start +
         '''
-    git branch b1
-    git branch b2
-    git branch b3 HEAD~1
-    git worktree add ../w-1 b1
-    git worktree add ../w-3 b3
-    git branch
-    git branch -v
-    git branch -vv
-    git branch -d b1
-    git branch -D b1 b2
-    git branch -d main
-    git branch -f b1 HEAD~1
-    git branch -f main HEAD~1
-    git branch -m b1 b1x
-    git -C ../w-1 status
-    git -C ../w-1 branch
-    git branch -M b1x main
-    git branch -m b1x b1
-    git checkout b1
-    git switch b1
-    git switch --ignore-other-worktrees b1
-    git switch main
-    git fetch . main:b3
-    git fetch . main:new
-    git -C ../w-3 rebase main
-    git branch
-    git worktree list
+    pit branch b1
+    pit branch b2
+    pit branch b3 HEAD~1
+    pit worktree add ../w-1 b1
+    pit worktree add ../w-3 b3
+    pit branch
+    pit branch -v
+    pit branch -vv
+    pit branch -d b1
+    pit branch -D b1 b2
+    pit branch -d main
+    pit branch -f b1 HEAD~1
+    pit branch -f main HEAD~1
+    pit branch -m b1 b1x
+    pit -C ../w-1 status
+    pit -C ../w-1 branch
+    pit branch -M b1x main
+    pit branch -m b1x b1
+    pit checkout b1
+    pit switch b1
+    pit switch --ignore-other-worktrees b1
+    pit switch main
+    pit fetch . main:b3
+    pit fetch . main:new
+    pit -C ../w-3 rebase main
+    pit branch
+    pit worktree list
     '''
   );
 end;
@@ -174,31 +174,31 @@ end;
 [Test]
 procedure KeepsSomeReferencesToEachWorktree;
 begin
-  TTwin.Create.Script(
+  TTwin.Create.Run(
     Start +
         '''
-    git worktree add ../w-3 HEAD~1
-    git -C ../w-3 commit --allow-empty -m in3
-    git -C ../w-3 reset --hard HEAD~1
-    git -C ../w-3 rev-parse HEAD ORIG_HEAD main-worktree/HEAD worktrees/w-3/ORIG_HEAD
-    git rev-parse worktrees/w-3/HEAD main-worktree/HEAD
-    git -C ../w-3 tag t3
-    git -C ../w-3 update-ref refs/worktree/foo HEAD
-    git -C ../w-3 update-ref refs/bisect/bad HEAD
-    git update-ref refs/worktree/bar HEAD
-    git for-each-ref
-    git -C ../w-3 for-each-ref
-    git rev-parse worktrees/w-3/refs/worktree/foo
-    git pack-refs --all
-    git for-each-ref
-    git -C ../w-3 for-each-ref
-    git -C ../w-3 merge main
-    git -C ../w-3 checkout -b b4 HEAD~1
+    pit worktree add ../w-3 HEAD~1
+    pit -C ../w-3 commit --allow-empty -m in3
+    pit -C ../w-3 reset --hard HEAD~1
+    pit -C ../w-3 rev-parse HEAD ORIG_HEAD main-worktree/HEAD worktrees/w-3/ORIG_HEAD
+    pit rev-parse worktrees/w-3/HEAD main-worktree/HEAD
+    pit -C ../w-3 tag t3
+    pit -C ../w-3 update-ref refs/worktree/foo HEAD
+    pit -C ../w-3 update-ref refs/bisect/bad HEAD
+    pit update-ref refs/worktree/bar HEAD
+    pit for-each-ref
+    pit -C ../w-3 for-each-ref
+    pit rev-parse worktrees/w-3/refs/worktree/foo
+    pit pack-refs --all
+    pit for-each-ref
+    pit -C ../w-3 for-each-ref
+    pit -C ../w-3 merge main
+    pit -C ../w-3 checkout -b b4 HEAD~1
     append ../w-3/f '5\n'
-    git -C ../w-3 commit -qam conf
-    git? -C ../w-3 merge main
-    git status
-    git -C ../w-3 merge --abort
+    pit -C ../w-3 commit -qam conf
+    pit? -C ../w-3 merge main
+    pit status
+    pit -C ../w-3 merge --abort
     '''
   );
 end;
@@ -206,34 +206,34 @@ end;
 [Test]
 procedure TellsWhereThingsAre;
 begin
-  TTwin.Create.Script(
+  TTwin.Create.Run(
     Start +
         '''
-    git worktree add ../w-3
-    git rev-parse --git-dir --git-common-dir --is-inside-git-dir --absolute-git-dir
-    git rev-parse --git-path hooks --git-path objects/pack
+    pit worktree add ../w-3
+    pit rev-parse --git-dir --git-common-dir --is-inside-git-dir --absolute-git-dir
+    pit rev-parse --git-path hooks --git-path objects/pack
     cd w/s
-    git rev-parse --git-dir --git-common-dir --git-path hooks --is-inside-git-dir --show-cdup
-    git rev-parse --path-format=absolute --git-dir --git-path hooks
+    pit rev-parse --git-dir --git-common-dir --git-path hooks --is-inside-git-dir --show-cdup
+    pit rev-parse --path-format=absolute --git-dir --git-path hooks
     cd w-3
-    git rev-parse --git-dir --git-common-dir --is-inside-git-dir --is-inside-work-tree
-    git rev-parse --git-path index --git-path refs/bisect/x --git-path logs/HEAD
-    git rev-parse --git-path logs/refs/heads/a --git-path info/exclude
-    git rev-parse --git-path info/sparse-checkout --git-path refs --git-path shallow
+    pit rev-parse --git-dir --git-common-dir --is-inside-git-dir --is-inside-work-tree
+    pit rev-parse --git-path index --git-path refs/bisect/x --git-path logs/HEAD
+    pit rev-parse --git-path logs/refs/heads/a --git-path info/exclude
+    pit rev-parse --git-path info/sparse-checkout --git-path refs --git-path shallow
     cd w/.git
-    git rev-parse --git-dir --git-common-dir --is-inside-git-dir --is-inside-work-tree
-    git status
+    pit rev-parse --git-dir --git-common-dir --is-inside-git-dir --is-inside-work-tree
+    pit status
     cd w
-    git config extensions.worktreeConfig true
-    git config --worktree foo.bar 1
-    git -C ../w-3 config foo.bar
-    git -C ../w-3 config --worktree foo.bar 3
-    git -C ../w-3 config foo.bar
-    git config foo.bar
-    git worktree add ../w-12
-    git -C ../w-12 config foo.bar
-    git config extensions.worktreeConfig false
-    git config --worktree foo.bar 2
+    pit config extensions.worktreeConfig true
+    pit config --worktree foo.bar 1
+    pit -C ../w-3 config foo.bar
+    pit -C ../w-3 config --worktree foo.bar 3
+    pit -C ../w-3 config foo.bar
+    pit config foo.bar
+    pit worktree add ../w-12
+    pit -C ../w-12 config foo.bar
+    pit config extensions.worktreeConfig false
+    pit config --worktree foo.bar 2
     '''
   );
 end;
@@ -241,25 +241,25 @@ end;
 [Test]
 procedure WorksWithABareRepository;
 begin
-  TTwin.Create.Script(
+  TTwin.Create.Run(
     Start +
         '''
-    git init -q --bare ../bb.git
+    pit init -q --bare ../bb.git
     cd bb.git
-    git? fetch -q ../w main:main
-    git worktree add ../bw main
-    git worktree list
+    pit? fetch -q ../w main:main
+    pit worktree add ../bw main
+    pit worktree list
     cd bw
-    git status
-    git worktree list --porcelain
-    git fetch ../w main:main
+    pit status
+    pit worktree list --porcelain
+    pit fetch ../w main:main
     append f '1\n'
-    git commit -qam x
-    git branch -a
+    pit commit -qam x
+    pit branch -a
     cd bb.git
-    git log --oneline
-    git rev-parse --is-bare-repository
-    git worktree remove bw
+    pit log --oneline
+    pit rev-parse --is-bare-repository
+    pit worktree remove bw
     '''
   );
 end;
@@ -327,6 +327,76 @@ begin
   Box.Git('r', ['config', 'core.repositoryformatversion', '1']);
   Box.Git('r', ['config', 'extensions.fromthefuture', '1']);
   Check('GIT_CONFIG_NOSYSTEM=1', 'r', ['status']);
+end;
+
+[Test]
+procedure ProtectsBranchesFromFetchAndPush;
+begin
+  TTwin.Create.Run(
+    Start +
+        '''
+    git branch w1 HEAD~1
+    git branch w2 HEAD~1
+    git worktree add -q ../w-1 w1
+    cd .
+    git clone -q w c
+    git -C c commit -q --allow-empty -m three
+    x -C c push origin HEAD:w1
+    x -C c push origin :w1
+    x -C c push ../w-1 HEAD:w1
+    x -C c push ../w-1 HEAD:w2
+    git -C w config receive.denyCurrentBranch updateInstead
+    x -C c push origin HEAD:w1
+    x -C w-1 status -sb
+    x -C w-1 fetch ../c main:main
+    x -C w-1 fetch ../c main:w1
+    x -C w-1 fetch ../c main:new
+    x -C w-1 fetch -u ../c main:w2
+    x clone w-1 c2
+    x -C c2 branch -avv
+    x ls-remote w-1
+    git init -q --bare b.git
+    git -C b.git fetch -q ../w w1:w1
+    git -C b.git worktree add -q ../bw w1
+    x -C b.git fetch ../w main:w1
+    x -C c push ../b.git HEAD:w1
+    x -C c push ../b.git HEAD:other
+    state w
+    state b.git
+
+    '''
+  );
+end;
+
+[Test]
+procedure SharesTheShallowBoundary;
+begin
+  TTwin.Create.Run(
+    Start +
+        '''
+    git commit -q --allow-empty -m three
+    git commit -q --allow-empty -m four
+    cd .
+    x clone -q --depth 2 file://$ROOT/w s
+    x -C s worktree add -q ../s-1 HEAD~1
+    cd s-1
+    x log --format=%s
+    x fetch --depth 3
+    x log --format=%s
+    x fetch --unshallow
+    x log --format=%s
+    x rev-parse --is-shallow-repository
+    cd .
+    git -C w config uploadpack.allowFilter true
+    git -C w config uploadpack.allowAnySHA1InWant true
+    x clone -q --filter=blob:none file://$ROOT/w p
+    x -C p worktree add -q ../p-1 HEAD~3
+    x -C p-1 status -sb
+    x -C p-1 show --stat --format=%s HEAD
+    state p
+
+    '''
+  );
 end;
 
 end.

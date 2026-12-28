@@ -759,7 +759,7 @@ begin
   if Args.Has('format') and (Verb <> 'list') then
     raise UsageError('--format cannot be used when not listing');
   // The names and kinds are those of the objects themselves
-  Repo.Objects.IgnoreReplacements;
+  Repo.Objects.IgnoresReplacements := True;
   case Verb of
     'list':
     begin

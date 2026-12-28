@@ -58,6 +58,7 @@ uses
   Pit.WorkTree,
   Pit.Worktrees,
   System.Generics.Collections,
+  System.Math,
   System.SysUtils;
 
 { Switching }
@@ -522,6 +523,8 @@ type
     // 2 for ours and 3 for theirs of a conflict
     Stage: Integer;
     IgnoreUnmerged: Boolean;
+    // --recurse-submodules
+    MovesModules: Boolean;
   end;
 
 // Returns the number of files
@@ -612,6 +615,8 @@ begin
 
   for var Entry in Wanted.ToArray do
   begin
+    if Options.MovesModules and Options.Files and (Entry.Mode = ModeSubmodule) then
+      ForceSubmodule(Repo, Entry.Path, Entry.Id);
     var Known: TIndexEntry;
     var IsKnown := Index.TryGet(Entry.Path, Known) and (Known.Id = Entry.Id) and
         (Known.Mode = Entry.Mode);
@@ -650,7 +655,8 @@ function RunRestore(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'S|staged W|worktree s|source= ours theirs q|quiet ignore-unmerged overlay no-overlay'
+    'S|staged W|worktree s|source= ours theirs q|quiet ignore-unmerged overlay no-overlay ' +
+        'recurse-submodules=? no-recurse-submodules'
   );
   var Repo := Context.Repo;
   Repo.NeedWorkTree;
@@ -661,6 +667,7 @@ begin
   Options.Files := Args.Has('worktree') or not Options.Staged;
   Options.Exact := not Args.Has('overlay');
   Options.IgnoreUnmerged := Args.Has('ignore-unmerged');
+  Options.MovesModules := WantsRecursion(Repo, RecursionOption(Args));
   if Args.Has('ours') then
     Options.Stage := 2
   else if Args.Has('theirs') then
@@ -813,6 +820,7 @@ begin
     Options.Tree := ResolveKind(Repo, Source, TObjectKind.Tree);
     Options.Staged := True;
   end;
+  Options.MovesModules := Recursing;
   var Count := RestorePaths(Repo, Paths, Options);
   if not Quiet then
   begin
@@ -929,8 +937,8 @@ begin
     end;
   var Width := 0;
   for var Line in Lines.ToArray do
-    if Length(Line) > Width then
-      Width := Length(Line);
+    // Without what a symbolic one stands for
+    Width := Max(Width, Length(Line.Replace(' -> ', #10).Split([#10])[0]));
   for var I := 0 to Lines.Count - 1 do
   begin
     if not Args.Has('verbose') or Lines[I].Contains(' -> ') then

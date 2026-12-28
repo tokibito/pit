@@ -22,6 +22,7 @@ type
     procedure Header(ForCommit: Boolean);
     procedure TrackingLines(const Branch: string);
     procedure OperationLines;
+    procedure SubmoduleLines;
     procedure TodoLines(const Folder: string);
     procedure ShowPath(const Mark, Path: string);
   public
@@ -49,6 +50,15 @@ type
     procedure ShowShort(WithBranch, Porcelain, WithZeros: Boolean);
   end;
 
+var
+  // Shows the commits of changed submodules. Set by the unit for them, which depends on this one
+  ShowModules: procedure(
+    const Repo: TRepo;
+    const Changes: TArray<TChange>;
+    Limit: Integer;
+    const Title: string
+  );
+
 function CurrentOperation(const Repo: TRepo): TOperation;
 // The two letters of an unmerged path, such as UU
 function ConflictCode(const Index: TIndex; const Path: string): string;
@@ -60,6 +70,7 @@ function DetachedText(const Repo: TRepo): string;
 implementation
 
 uses
+  Pit.Config,
   Pit.Files,
   Pit.History,
   Pit.Oid,
@@ -431,6 +442,29 @@ begin
       );
 end;
 
+// status.submoduleSummary: yes, no or how many commits
+procedure TStatus.SubmoduleLines;
+begin
+  var Setting := FRepo.Config.Get('status.submodulesummary', 'false');
+  var Limit := -1;
+  var IsOn: Boolean;
+  if not TryStrToInt(Setting, Limit) then
+  begin
+    Limit := -1;
+    if not ParseConfigBool(Setting, IsOn) then
+      raise EPit.CreateFmt(
+        'bad boolean config value ''%s'' for ''status.submodulesummary''',
+        [Setting]
+      );
+    if not IsOn then
+      Exit;
+  end;
+  if (Limit = 0) or not Assigned(ShowModules) then
+    Exit;
+  ShowModules(FRepo, Staged, Limit, 'Submodule changes to be committed:');
+  ShowModules(FRepo, Unstaged, Limit, 'Submodules changed but not updated:');
+end;
+
 procedure TStatus.ShowLong(ForCommit: Boolean);
 begin
   Header(ForCommit);
@@ -505,6 +539,7 @@ begin
     ShowChanges(Unstaged);
     EmitLine('');
   end;
+  SubmoduleLines;
   if Length(Untracked) > 0 then
   begin
     EmitLine('Untracked files:');

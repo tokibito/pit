@@ -27,6 +27,7 @@ uses
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
+  Pit.Submodules,
   Pit.WorkTree,
   Pit.Worktrees,
   Puy.Console,
@@ -227,7 +228,10 @@ begin
   end;
   if Args.Has('e') then
   begin
-    if not Repo.Objects.Exists(Id) then
+    // In a partial clone this gets it
+    var Kind: TObjectKind;
+    var Size: Integer;
+    if not Repo.Objects.TryHead(Id, Kind, Size) then
       Exit(1);
     Exit;
   end;
@@ -372,14 +376,43 @@ begin
   Result := 0;
 end;
 
+// The entries of an index, and in place of submodules those of theirs
+procedure CollectEntries(const Repo: TRepo; const Prefix: string; const Found: TVec<TIndexEntry>);
+begin
+  var Modules := TSubmodules.Create(Repo);
+  for var Entry in TIndex.Create(Repo.IndexPath, Repo.WorkTree).Entries do
+  begin
+    var Module: TSubmodule;
+    if (Entry.Mode = ModeSubmodule) and Modules.TryFind(Entry.Path, Module) and
+        IsActive(Repo, Module) and IsPopulated(Repo, Entry.Path) then
+      CollectEntries(OpenSubmodule(Repo, Entry.Path), Prefix + Entry.Path + '/', Found)
+    else
+    begin
+      var Item := Entry;
+      Item.Path := Prefix + Entry.Path;
+      Found.Add(Item);
+    end;
+  end;
+end;
+
 function RunLsFiles(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
     's|stage c|cached o|others u|unmerged d|deleted m|modified i|ignored exclude-standard z ' +
-        'error-unmatch full-name'
+        'error-unmatch full-name recurse-submodules no-recurse-submodules'
   );
   var Repo := Context.Repo;
+  var Recurses := Args.Has('recurse-submodules') and not Args.Has('no-recurse-submodules');
+  if Recurses then
+  begin
+    var Unsupported: TArray<string> := ['others', 'deleted', 'modified', 'unmerged', 'ignored'];
+    for var Text in Unsupported do
+      if Args.Has(Text) then
+        raise EPit.Create('ls-files --recurse-submodules unsupported mode');
+    if Args.Has('error-unmatch') then
+      raise EPit.Create('ls-files --recurse-submodules does not support --error-unmatch');
+  end;
   var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree);
   var Spec := TPathSpec.Create(Repo, Args.All);
   var Stop := NewLine;
@@ -432,7 +465,14 @@ begin
       for var Change in Tree.Changes(Index, nil, False) do
         Changed.AddOrSetValue(Change.Path, Change.Status);
     end;
-    for var Entry in Index.Entries do
+    var Entries := Index.Entries;
+    if Recurses then
+    begin
+      var Found := TVec<TIndexEntry>.Create;
+      CollectEntries(Repo, '', Found);
+      Entries := Found.ToArray;
+    end;
+    for var Entry in Entries do
     begin
       if Args.Has('unmerged') and (Entry.Stage = 0) or not InScope(Entry.Path) then
         Continue;
@@ -544,7 +584,7 @@ begin
     'verify q|quiet short=? abbrev-ref symbolic-full-name git-dir show-toplevel ' +
         'is-bare-repository is-inside-work-tree show-prefix absolute-git-dir all ' +
         'git-common-dir git-path= is-inside-git-dir show-cdup path-format= show-ref-format ' +
-        'show-superproject-working-tree'
+        'show-superproject-working-tree is-shallow-repository'
   );
   var Repo := Context.Repo;
   Result := 0;
@@ -615,6 +655,8 @@ begin
     EmitLine(Repo.Prefix);
   if Args.Has('is-bare-repository') then
     EmitLine(LowerCase(Repo.Bare.ToString));
+  if Args.Has('is-shallow-repository') then
+    EmitLine(LowerCase((Length(Repo.Objects.ShallowIds) > 0).ToString));
   if Args.Has('is-inside-work-tree') then
     EmitLine(
       LowerCase(

@@ -13,47 +13,47 @@ uses
 
 const
   Start = '''
-    git init -q w
+    pit init -q w
     cd w
     write f '1\n'
-    git add f
-    git commit -qm c1
+    pit add f
+    pit commit -qm c1
     write f '2\n'
-    git commit -qam c2
+    pit commit -qam c2
     write f '3\n'
-    git commit -qam c3
-    git tag -a -m t v1
-    git tag v2
-    git branch topic/v1
+    pit commit -qam c3
+    pit tag -a -m t v1
+    pit tag v2
+    pit branch topic/v1
 
     ''';
 
 [Test]
 procedure FollowsSymbolicReferences;
 begin
-  TTwin.Create.Script(
+  TTwin.Create.Run(
     Start +
         '''
-    git symbolic-ref HEAD foo
-    git symbolic-ref refs/x bad..name
-    git symbolic-ref refs/x foo
-    git symbolic-ref refs/x
-    git symbolic-ref -d HEAD
-    git symbolic-ref -d refs/heads/main
-    git symbolic-ref nope
-    git symbolic-ref -q nope
-    git symbolic-ref refs/heads/main
-    git symbolic-ref refs/heads/l1 refs/heads/l2
-    git symbolic-ref refs/heads/l2 refs/heads/main
-    git symbolic-ref refs/heads/l1
-    git symbolic-ref --no-recurse refs/heads/l1
-    git symbolic-ref --short refs/heads/l1
-    git symbolic-ref -m 'my  reason' HEAD refs/heads/topic/v1
-    git symbolic-ref -m '' HEAD refs/heads/main
-    git symbolic-ref -d refs/heads/l1
-    git symbolic-ref HEAD refs/heads/newb
-    git symbolic-ref HEAD refs/heads/main
-    git symbolic-ref a b c
+    pit symbolic-ref HEAD foo
+    pit symbolic-ref refs/x bad..name
+    pit symbolic-ref refs/x foo
+    pit symbolic-ref refs/x
+    pit symbolic-ref -d HEAD
+    pit symbolic-ref -d refs/heads/main
+    pit symbolic-ref nope
+    pit symbolic-ref -q nope
+    pit symbolic-ref refs/heads/main
+    pit symbolic-ref refs/heads/l1 refs/heads/l2
+    pit symbolic-ref refs/heads/l2 refs/heads/main
+    pit symbolic-ref refs/heads/l1
+    pit symbolic-ref --no-recurse refs/heads/l1
+    pit symbolic-ref --short refs/heads/l1
+    pit symbolic-ref -m 'my  reason' HEAD refs/heads/topic/v1
+    pit symbolic-ref -m '' HEAD refs/heads/main
+    pit symbolic-ref -d refs/heads/l1
+    pit symbolic-ref HEAD refs/heads/newb
+    pit symbolic-ref HEAD refs/heads/main
+    pit symbolic-ref a b c
     '''
   );
 end;
@@ -92,10 +92,10 @@ begin
     ' --exists a b',
     ' --exists --verify HEAD'
   ];
-  var Lines := Start + 'git symbolic-ref refs/heads/s1 refs/heads/none'#10;
+  var Lines := Start + 'pit symbolic-ref refs/heads/s1 refs/heads/none'#10;
   for var Text in Options do
-    Lines := Lines + 'git show-ref' + Text + #10;
-  TTwin.Create.Script(Lines);
+    Lines := Lines + 'pit show-ref' + Text + #10;
+  TTwin.Create.Run(Lines);
 end;
 
 [Test]
@@ -115,19 +115,19 @@ end;
 [Test]
 procedure PacksSomeReferences;
 begin
-  TTwin.Create.Script(
+  TTwin.Create.Run(
     Start +
         '''
-    git pack-refs
-    git pack-refs --all --no-prune
-    git branch k1
-    git branch k2
-    git tag k3
-    git pack-refs --include 'refs/heads/k*' --exclude refs/heads/k2
-    git pack-refs --all --exclude 'refs/heads/*'
-    git pack-refs --all
-    git branch -d k1
-    git for-each-ref
+    pit pack-refs
+    pit pack-refs --all --no-prune
+    pit branch k1
+    pit branch k2
+    pit tag k3
+    pit pack-refs --include 'refs/heads/k*' --exclude refs/heads/k2
+    pit pack-refs --all --exclude 'refs/heads/*'
+    pit pack-refs --all
+    pit branch -d k1
+    pit for-each-ref
     '''
   );
 end;
@@ -135,33 +135,33 @@ end;
 [Test]
 procedure ReplacesObjects;
 begin
-  TTwin.Create.Script(
+  TTwin.Create.Run(
     Start +
         '''
-    git replace HEAD~1 HEAD
-    git replace
-    git replace -l --format=medium
-    git replace --format=long -l
-    git replace --format=foo
-    git replace HEAD~1 HEAD
-    git replace -f HEAD~1 HEAD
-    git log --oneline
-    git --no-replace-objects log --oneline
-    git -c core.useReplaceRefs=false log --oneline
-    git cat-file -p HEAD~1
-    git fsck
-    git replace -d HEAD~1
-    git replace -d HEAD~1
-    git replace -d nope
-    git replace --graft HEAD
-    git log --oneline
-    git replace --graft HEAD HEAD~1 HEAD~2
-    git replace -f --graft HEAD v1 v2
-    git replace -d HEAD
-    git replace HEAD HEAD:f
-    git replace nope HEAD
-    git replace HEAD
-    git replace --graft HEAD HEAD~1
+    pit replace HEAD~1 HEAD
+    pit replace
+    pit replace -l --format=medium
+    pit replace --format=long -l
+    pit replace --format=foo
+    pit replace HEAD~1 HEAD
+    pit replace -f HEAD~1 HEAD
+    pit log --oneline
+    pit --no-replace-objects log --oneline
+    pit -c core.useReplaceRefs=false log --oneline
+    pit cat-file -p HEAD~1
+    pit fsck
+    pit replace -d HEAD~1
+    pit replace -d HEAD~1
+    pit replace -d nope
+    pit replace --graft HEAD
+    pit log --oneline
+    pit replace --graft HEAD HEAD~1 HEAD~2
+    pit replace -f --graft HEAD v1 v2
+    pit replace -d HEAD
+    pit replace HEAD HEAD:f
+    pit replace nope HEAD
+    pit replace HEAD
+    pit replace --graft HEAD HEAD~1
     '''
   );
 end;
@@ -239,6 +239,34 @@ begin
   // Its own other spelling is all right once it is gone
   Assert(Box.Pit('r', ['branch', '-m', 'Topic', 'TOPIC']).Code = 0);
   Assert(Box.Git('r', ['branch', '--format=%(refname:short)']).Text = 'TOPIC'#10'main'#10'other');
+end;
+
+[Test]
+procedure SendsRealObjects;
+begin
+  // Replacements are for reading only: packs and checks have what is stored
+  TTwin.Create.Run(
+    Start +
+        '''
+    git commit -q --allow-empty -m last
+    git replace --graft HEAD
+    x log --format=%s
+    cd .
+    git init -q --bare b.git
+    x -C w push -q ../b.git main
+    x -C b.git log --format=%s
+    x -C w push -q ../b.git refs/replace/*:refs/replace/*
+    x -C b.git log --format=%s
+    state b.git
+    x clone -q --shared w s
+    x -C s log --format=%s
+    x clone -q --mirror w m
+    x -C m log --format=%s
+    x -C m repack -adq
+    state m
+
+    '''
+  );
 end;
 
 end.

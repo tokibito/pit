@@ -36,6 +36,8 @@ function RecursionOption(const Args: TArgs): string;
 procedure PrepareSubmodules(const Repo: TRepo; const NewTree: TOid; Force: Boolean);
 // Moves the submodules to the commits of the index
 procedure MoveSubmodules(const Repo: TRepo; Force: Boolean);
+// Moves one to a commit and throws its changes away, if the user is interested in it
+procedure ForceSubmodule(const Repo: TRepo; const Path: string; const Id: TOid);
 // After a fetch: goes on in submodules. Mode is yes, on-demand or no; New are the commits that
 // came, and Known those that were here before
 function FetchSubmodules(
@@ -71,7 +73,9 @@ uses
   Pit.Platform,
   Pit.Refs,
   Pit.Revisions,
+  Pit.Status,
   Pit.Submodules,
+  Pit.Urls,
   Pit.WorkTree,
   Pit.Worktrees,
   Puy.OS,
@@ -103,12 +107,16 @@ begin
   raise EPit.CreateError('usage: pit submodule ' + Text, 129);
 end;
 
+var
+  // Whether this is `pit submodule`, which gets the URLs from .gitmodules
+  IsModuleCommand: Boolean = False;
+
 procedure CleanEnvironment(const Command: TCommand);
 begin
   for var Name in OwnVariables do
     Command.EnvRemove(Name);
-  // The URLs come from .gitmodules
-  Command.Env('GIT_PROTOCOL_FROM_USER', '0');
+  if IsModuleCommand then
+    Command.Env('GIT_PROTOCOL_FROM_USER', '0');
 end;
 
 function CommandInside(
@@ -310,6 +318,44 @@ begin
 end;
 
 // Gets the repository of a submodule and puts it below modules/
+// With submodule.alternateLocation=superproject the submodules of what the superproject borrows
+// from are borrowed from as well
+function AlternatesFor(const Repo: TRepo; const Name: string): TArray<string>;
+begin
+  Result := [];
+  var Location := Repo.Config.Get('submodule.alternatelocation', 'no');
+  if Location <> 'superproject' then
+    Exit;
+  var Strategy := Repo.Config.Get('submodule.alternateerrorstrategy', 'die');
+  for var Store in Repo.Objects.Alternates do
+  begin
+    // A directory that is not of a repository is of no use
+    if NameOf(Store.Directory) <> 'objects' then
+      Continue;
+    var Path := ParentOf(Store.Directory) + '/modules/' + Name;
+    if LooksLikeGitDir(Path) then
+      Result := Result + ['--reference', Path]
+    else if Strategy = 'die' then
+    begin
+      if Repo.Config.GetBool('advice.submodulealternateerrorstrategydie', True) then
+        Note(
+          'hint: An alternate computed from a superproject''s alternate is invalid.'#10 +
+              'hint: To allow Git to clone without an alternate in such a case, set'#10 +
+              'hint: submodule.alternateErrorStrategy to ''info'' or, equivalently, clone with'#10 +
+              'hint: ''--reference-if-able'' instead of ''--reference''.'
+        );
+      raise EPit.CreateFmt(
+        'submodule ''%s'' cannot add alternate: path ''%s'' does not exist',
+        [Name, Path + '/']
+      );
+    end
+    else if Strategy = 'info' then
+      Note(
+        'submodule ''' + Name + ''' cannot add alternate: path ''' + Path + '/'' does not exist'
+      );
+  end;
+end;
+
 procedure CloneModule(
   const Context: TContext;
   const Name, Path, Url: string;
@@ -319,31 +365,18 @@ procedure CloneModule(
 begin
   var Repo := Context.Repo;
   var Full := Repo.FullPath(Path);
+  var Alternates := AlternatesFor(Repo, Name);
   if not Quiet then
     Note('Cloning into ''' + Full + '''...');
   var GitDir := ModuleGitDir(Repo, Name);
   var Failed := '';
   var Temp := GitDir + '.pit-clone';
   try
-    CheckProtocol(Repo.Config, Url);
     RemoveTree(Temp);
     MakeDirectories(ParentOf(GitDir));
     var Args: TArray<string> := ['clone', '--quiet', '--no-checkout'];
-    var Given: TArray<string> := [];
-    var I := 0;
-    while I < Length(Options) do
-    begin
-      // All of a directory is here anyway
-      if (Options[I] = '--depth') and IsRooted(Url) then
-      begin
-        Note('warning: --depth is ignored in local clones; use file:// instead.');
-        Inc(I);
-      end
-      else
-        Given := Given + [Options[I]];
-      Inc(I);
-    end;
-    if RunInside(Context, Repo.WorkTree, Args + Given + ['--', Url, Temp]) <> 0 then
+    Args := Args + Options + Alternates;
+    if RunInside(Context, Repo.WorkTree, Args + ['--', Url, Temp]) <> 0 then
       Failed := ' ';
   except
     on E: EPit do
@@ -360,7 +393,19 @@ begin
   TFileSystem.Host.Rename(Temp + '/.git', GitDir);
   RemoveTree(Temp);
   ConnectSubmodule(Repo, Path, GitDir);
-  if not Quiet and (IsRooted(Url) or Url.StartsWith('file://')) then
+  // Submodules of the submodule do the same
+  var Names: TArray<string> := [
+    'submodule.alternateLocation',
+    'submodule.alternateErrorStrategy'
+  ];
+  for var Key in Names do
+  begin
+    var Value: string;
+    if Repo.Config.TryGet(Key, Value) then
+      SetConfigValue(GitDir + '/config', Key, Value);
+  end;
+  var Source := RewriteUrl(Repo.Config, Url, False);
+  if not Quiet and IsRooted(Source) then
     Note('done.');
 end;
 
@@ -1084,6 +1129,96 @@ end;
 type
   TModuleIds = TDictionary<string, TFileEntry>;
 
+// Title is shown before the first one
+procedure ShowModuleChanges(
+  const Repo: TRepo;
+  const Changes: TArray<TChange>;
+  const Spec: TPathSpec;
+  Limit: Integer;
+  const Title: string = ''
+);
+begin
+  var HasTitle := Title = '';
+  for var Change in Changes do
+  begin
+    if (Change.OldMode <> ModeSubmodule) and (Change.NewMode <> ModeSubmodule) or
+        (Spec <> nil) and not Spec.IsEmpty and not Spec.Matches(Change.Path) then
+      Continue;
+    var Shown := EnvVar(PrefixVariable) + RelativeTo(Repo.Prefix, Change.Path);
+    // status shows the paths from the top
+    if Title <> '' then
+      Shown := Change.Path;
+    var OldText := TOid.Zero.ToHex.Substring(0, 7);
+    var NewText := OldText;
+    var Lines: TArray<string> := [];
+    var Problem := '';
+    var IsOldModule := Change.OldMode = ModeSubmodule;
+    var IsNewModule := Change.NewMode = ModeSubmodule;
+    var Inner: TRepo := nil;
+    if IsPopulated(Repo, Change.Path) then
+      Inner := OpenSubmodule(Repo, Change.Path);
+    if IsNewModule and (Inner = nil) then
+      // Never checked out here
+      Continue;
+    if not Change.OldId.IsZero then
+      OldText := Change.OldId.ToHex.Substring(0, 7);
+    if not Change.NewId.IsZero then
+      NewText := Change.NewId.ToHex.Substring(0, 7);
+    var Range := OldText + '...' + NewText;
+    if Change.Status = 'T' then
+    begin
+      Range := OldText + '(blob)->' + NewText + '(submodule)';
+      if IsOldModule then
+        Range := OldText + '(submodule)->' + NewText + '(blob)';
+    end;
+    if Inner <> nil then
+    begin
+      for var Pair in [Change.OldId, Change.NewId] do
+        if (IsOldModule and (Pair = Change.OldId) or IsNewModule and (Pair = Change.NewId)) and
+            not Pair.IsZero and not Inner.Objects.Exists(Pair) then
+          if Problem = '' then
+            Problem := '  Warn: ' + Shown + ' doesn''t contain commit ' + Pair.ToHex
+          else
+            Problem := '  Warn: ' + Shown + ' doesn''t contain commits ' + Change.OldId.ToHex +
+                ' and ' + Change.NewId.ToHex;
+      if Problem = '' then
+        if IsOldModule and IsNewModule then
+          Lines := CompareSubmodule(Repo, Change.Path, Change.OldId, Change.NewId).Lines
+        else if IsNewModule then
+          Lines := ['  > ' + Inner.Objects.ReadCommit(Change.NewId).Subject]
+        else if IsOldModule then
+          Lines := ['  < ' + Inner.Objects.ReadCommit(Change.OldId).Subject];
+    end;
+    if not HasTitle then
+    begin
+      EmitLine(Title);
+      EmitLine('');
+      HasTitle := True;
+    end;
+    if Length(Lines) > 0 then
+      EmitLine('* ' + Shown + ' ' + Range + ' (' + Length(Lines).ToString + '):')
+    else
+      EmitLine('* ' + Shown + ' ' + Range + ':');
+    if Problem <> '' then
+      EmitLine(Problem);
+    for var I := 0 to High(Lines) do
+      if (Limit < 0) or (I < Limit) then
+        EmitLine(Lines[I]);
+    EmitLine('');
+  end;
+end;
+
+// As `submodule summary` in the output of status
+procedure ShowInStatus(
+  const Repo: TRepo;
+  const Changes: TArray<TChange>;
+  Limit: Integer;
+  const Title: string
+);
+begin
+  ShowModuleChanges(Repo, Changes, nil, Limit, Title);
+end;
+
 function RunSummary(const Context: TContext; const Args: TArgs): Integer;
 begin
   var Repo := Context.Repo;
@@ -1132,64 +1267,7 @@ begin
     end;
     New := Kept.ToArray;
   end;
-  for var Change in DiffFiles(Old, New) do
-  begin
-    if (Change.OldMode <> ModeSubmodule) and (Change.NewMode <> ModeSubmodule) or
-        not Spec.IsEmpty and not Spec.Matches(Change.Path) then
-      Continue;
-    var Shown := EnvVar(PrefixVariable) + RelativeTo(Repo.Prefix, Change.Path);
-    var OldText := TOid.Zero.ToHex.Substring(0, 7);
-    var NewText := OldText;
-    var Lines: TArray<string> := [];
-    var Problem := '';
-    var IsOldModule := Change.OldMode = ModeSubmodule;
-    var IsNewModule := Change.NewMode = ModeSubmodule;
-    var Inner: TRepo := nil;
-    if IsPopulated(Repo, Change.Path) then
-      Inner := OpenSubmodule(Repo, Change.Path);
-    if IsNewModule and (Inner = nil) then
-      // Never checked out here
-      Continue;
-    if not Change.OldId.IsZero then
-      OldText := Change.OldId.ToHex.Substring(0, 7);
-    if not Change.NewId.IsZero then
-      NewText := Change.NewId.ToHex.Substring(0, 7);
-    var Range := OldText + '...' + NewText;
-    if Change.Status = 'T' then
-    begin
-      Range := OldText + '(blob)->' + NewText + '(submodule)';
-      if IsOldModule then
-        Range := OldText + '(submodule)->' + NewText + '(blob)';
-    end;
-    if Inner <> nil then
-    begin
-      for var Pair in [Change.OldId, Change.NewId] do
-        if (IsOldModule and (Pair = Change.OldId) or IsNewModule and (Pair = Change.NewId)) and
-            not Pair.IsZero and not Inner.Objects.Exists(Pair) then
-          if Problem = '' then
-            Problem := '  Warn: ' + Shown + ' doesn''t contain commit ' + Pair.ToHex
-          else
-            Problem := '  Warn: ' + Shown + ' doesn''t contain commits ' + Change.OldId.ToHex +
-                ' and ' + Change.NewId.ToHex;
-      if Problem = '' then
-        if IsOldModule and IsNewModule then
-          Lines := CompareSubmodule(Repo, Change.Path, Change.OldId, Change.NewId).Lines
-        else if IsNewModule then
-          Lines := ['  > ' + Inner.Objects.ReadCommit(Change.NewId).Subject]
-        else if IsOldModule then
-          Lines := ['  < ' + Inner.Objects.ReadCommit(Change.OldId).Subject];
-    end;
-    if Length(Lines) > 0 then
-      EmitLine('* ' + Shown + ' ' + Range + ' (' + Length(Lines).ToString + '):')
-    else
-      EmitLine('* ' + Shown + ' ' + Range + ':');
-    if Problem <> '' then
-      EmitLine(Problem);
-    for var I := 0 to High(Lines) do
-      if (Limit < 0) or (I < Limit) then
-        EmitLine(Lines[I]);
-    EmitLine('');
-  end;
+  ShowModuleChanges(Repo, DiffFiles(Old, New), Spec, Limit);
 end;
 
 { The command }
@@ -1198,6 +1276,7 @@ function RunSubmodule(const Context: TContext): Integer;
 const
   CloneFlags = 'reference= dissociate depth= ref-format= filter= single-branch no-single-branch ';
 begin
+  IsModuleCommand := True;
   var Words := Context.Arguments;
   var Quiet := False;
   var Cached := False;
@@ -1364,45 +1443,62 @@ begin
   end;
 end;
 
+procedure MoveSubmodule(
+  const Repo: TRepo;
+  const Item: TSubmodule;
+  const Path: string;
+  const Id: TOid;
+  Force: Boolean
+);
+begin
+  var IsBack := False;
+  if not IsPopulated(Repo, Path) then
+  begin
+    // One that was here before can come back without a clone
+    if not IsDirectory(ModuleGitDir(Repo, Item.Name)) then
+      Exit;
+    ConnectSubmodule(Repo, Path, ModuleGitDir(Repo, Item.Name));
+    IsBack := True;
+  end;
+  var Inner := OpenSubmodule(Repo, Path);
+  var OldId := Inner.HeadCommit;
+  if not Force and not IsBack and (OldId = Id) then
+    Exit;
+  if not Inner.Objects.Exists(Id) then
+    raise EPit.CreateError('Submodule ''' + Path + ''' could not be updated.');
+  var NewTree := Inner.Objects.ReadCommit(Id).Tree;
+  PrepareSubmodules(Inner, NewTree, Force or IsBack);
+  var Index := TIndex.Create(Inner.IndexPath, Inner.WorkTree, True);
+  var Checkout := TCheckout.Create(Inner, Index);
+  if Force or IsBack then
+    Checkout.Force(NewTree)
+  else
+    Checkout.Move(Inner.HeadTree, NewTree);
+  Index.Save;
+  if (OldId <> Id) or (Inner.Refs.HeadBranch <> '') then
+  begin
+    Inner.Refs.SetDirect('HEAD', Id);
+    Inner.Refs.LogOnly('HEAD', OldId, Id, '');
+  end;
+  MoveSubmodules(Inner, Force or IsBack);
+end;
+
 procedure MoveSubmodules(const Repo: TRepo; Force: Boolean);
 begin
   var Modules := TSubmodules.Create(Repo);
   for var Entry in ModulesOf(Repo, []) do
   begin
     var Item: TSubmodule;
-    if Entry.IsUnmerged or not Modules.TryFind(Entry.Path, Item) or not IsActive(Repo, Item) then
-      Continue;
-    var IsBack := False;
-    if not IsPopulated(Repo, Entry.Path) then
-    begin
-      // One that was here before can come back without a clone
-      if not IsDirectory(ModuleGitDir(Repo, Item.Name)) then
-        Continue;
-      ConnectSubmodule(Repo, Entry.Path, ModuleGitDir(Repo, Item.Name));
-      IsBack := True;
-    end;
-    var Inner := OpenSubmodule(Repo, Entry.Path);
-    var OldId := Inner.HeadCommit;
-    if not Force and not IsBack and (OldId = Entry.Id) then
-      Continue;
-    if not Inner.Objects.Exists(Entry.Id) then
-      raise EPit.CreateError('Submodule ''' + Entry.Path + ''' could not be updated.');
-    var NewTree := Inner.Objects.ReadCommit(Entry.Id).Tree;
-    PrepareSubmodules(Inner, NewTree, Force or IsBack);
-    var Index := TIndex.Create(Inner.IndexPath, Inner.WorkTree, True);
-    var Checkout := TCheckout.Create(Inner, Index);
-    if Force or IsBack then
-      Checkout.Force(NewTree)
-    else
-      Checkout.Move(Inner.HeadTree, NewTree);
-    Index.Save;
-    if (OldId <> Entry.Id) or (Inner.Refs.HeadBranch <> '') then
-    begin
-      Inner.Refs.SetDirect('HEAD', Entry.Id);
-      Inner.Refs.LogOnly('HEAD', OldId, Entry.Id, '');
-    end;
-    MoveSubmodules(Inner, Force or IsBack);
+    if not Entry.IsUnmerged and Modules.TryFind(Entry.Path, Item) and IsActive(Repo, Item) then
+      MoveSubmodule(Repo, Item, Entry.Path, Entry.Id, Force);
   end;
+end;
+
+procedure ForceSubmodule(const Repo: TRepo; const Path: string; const Id: TOid);
+begin
+  var Item: TSubmodule;
+  if TSubmodules.Create(Repo).TryFind(Path, Item) and IsActive(Repo, Item) then
+    MoveSubmodule(Repo, Item, Path, Id, True);
 end;
 
 // The commits that the submodules need for some commits of the superproject
@@ -1520,16 +1616,28 @@ begin
         Continue;
       var Inner := OpenSubmodule(Repo, Entry.Path);
       var Tips: TArray<TOid> := [];
-      for var Item in Inner.Refs.List('refs/remotes/') do
-        Tips := Tips + [Item.Id];
-      if Length(Tips) = 0 then
+      var Remotes: TArray<TOid> := [];
+      for var Item in Inner.Refs.List do
+      begin
+        var Id: TOid;
+        if not Inner.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) then
+          Continue;
+        Tips := Tips + [Id];
+        if Item.Name.StartsWith('refs/remotes/') then
+          Remotes := Remotes + [Id];
+      end;
+      if not Inner.HeadCommit.IsZero then
+        Tips := Tips + [Inner.HeadCommit];
+      if Length(Remotes) = 0 then
         Continue;
-      var IsMissing := False;
+      // Nothing can be said about commits that no reference there leads to
+      var IsKnown := True;
       for var Id in Ids.ToArray do
-        IsMissing := IsMissing or
-            Inner.Objects.Exists(Id) and
-            (Length(WalkCommits(Inner.Objects, [Id], Tips, Default(TWalkOptions))) > 0);
-      if IsMissing then
+        IsKnown := IsKnown and Inner.Objects.Exists(Id);
+      IsKnown := IsKnown and
+          (Length(WalkCommits(Inner.Objects, Ids.ToArray, Tips, Default(TWalkOptions))) = 0);
+      if IsKnown and
+          (Length(WalkCommits(Inner.Objects, Ids.ToArray, Remotes, Default(TWalkOptions))) > 0) then
         Missing := Missing + [Entry.Path];
     end;
   finally
@@ -1595,6 +1703,7 @@ procedure KnowSubmodules(const Context: TContext);
 begin
   Current := Context;
   JoinSubmodules := Join;
+  ShowModules := ShowInStatus;
 end;
 
 procedure RegisterSubmoduleCommands;
