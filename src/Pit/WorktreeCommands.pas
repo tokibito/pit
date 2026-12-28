@@ -386,6 +386,20 @@ end;
 
 { list }
 
+// The columns that a text takes in a terminal
+function WidthOf(const Text: string): Integer;
+begin
+  Result := 0;
+  for var C in Text do
+    case Ord(C) of
+      $300..$36F, $200B..$200F, $3099..$309A: ;
+      $1100..$115F, $2E80..$3098, $309B..$A4CF, $AC00..$D7A3, $F900..$FAFF, $FE30..$FE6F, $FF00..$FF60, $FFE0..$FFE6, $1F300..$1F64F, $1F900..$1F9FF, $20000..$3FFFD:
+        Inc(Result, 2);
+    else
+      Inc(Result);
+    end;
+end;
+
 function QuoteReason(const Text: string): string;
 begin
   Result := QuotePath(Text);
@@ -441,7 +455,7 @@ begin
   var IdWidth := 7;
   for var Info in Items do
   begin
-    // git counts bytes here, and characters for the spaces
+    // git counts bytes here, and columns for the spaces
     if Length(BytesOf(Info.Path)) > PathWidth then
       PathWidth := Length(BytesOf(Info.Path));
     if not Info.IsBare and (Length(Repo.Objects.Abbreviate(Info.Head)) > IdWidth) then
@@ -449,7 +463,7 @@ begin
   end;
   for var Info in Items do
   begin
-    var Line := Info.Path + StringOfChar(' ', PathWidth - Length(Info.Path) + 2);
+    var Line := Info.Path + StringOfChar(' ', PathWidth - WidthOf(Info.Path) + 2);
     if Info.IsBare then
       Line := Line + '(bare)'
     else

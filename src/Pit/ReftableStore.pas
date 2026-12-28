@@ -28,6 +28,10 @@ type
     // All references of the tables together, once they were asked for
     FAll: TDictionary<string, TRefValue>;
     FLock: TLockFile;
+    // Changes that wait to be written, with their update indexes, of which there are FPending
+    FNewRefs: TDictionary<string, TTableRef>;
+    FNewLogs: TVec<TTableLog>;
+    FPending: Int64;
     procedure Load;
     procedure Forget;
     function ReadList: TArray<string>;
@@ -41,8 +45,11 @@ type
   public
     constructor Create(const ADirectory: string; const AConfig: TConfig);
     destructor Destroy; override;
+    // Keeps changes until WritePending
+    IsWaiting: Boolean;
     procedure Lock;
     procedure Release;
+    procedure WritePending;
     function TryFind(const Name: string; out Value: TRefValue): Boolean;
     procedure CollectNames(const Prefix: string; const Names: THashSet<string>);
     // The entries of a log that count, the newest first, also the one that only marks it
@@ -59,6 +66,8 @@ type
   private
     // The stack of this work tree, the shared one, and those of others that were asked for
     FStacks: TDictionary<string, TTableStack>;
+    // How many batches are open
+    FBatches: Integer;
     function StackIn(const Directory: string): TTableStack;
     function StackOf(const Name: string; out Local: string): TTableStack;
     // Locks the stacks of the names and reads them again
@@ -103,6 +112,8 @@ type
     );
     destructor Destroy; override;
     function Format: string; override;
+    procedure BeginBatch; override;
+    procedure EndBatch; override;
     procedure SetDirect(const Name: string; const NewId: TOid); override;
     procedure SetSymbolic(const Name, Target: string); override;
     procedure RemoveRoot(const Name: string); override;
@@ -157,12 +168,15 @@ begin
   inherited Create;
   FDirectory := ADirectory + '/reftable';
   FConfig := AConfig;
+  FNewRefs := TDictionary<string, TTableRef>.Create;
+  FNewLogs := TVec<TTableLog>.Create;
 end;
 
 destructor TTableStack.Destroy;
 begin
   Release;
   Forget;
+  FNewRefs.Free;
   inherited Destroy;
 end;
 
@@ -251,7 +265,8 @@ begin
   try
     FLock := TLockFile.Create(
       FDirectory + '/tables.list',
-      FConfig.GetInt('reftable.locktimeout', 100)
+      // git waits for 100 ms only, but there is one lock for all references
+      FConfig.GetInt('reftable.locktimeout', 1000)
     );
   except
     on E: EPit do
@@ -272,6 +287,12 @@ function TTableStack.TryFind(const Name: string; out Value: TRefValue): Boolean;
 begin
   Value := Default(TRefValue);
   Load;
+  var New: TTableRef;
+  if FNewRefs.TryGetValue(Name, New) then
+  begin
+    Value := New.Value;
+    Exit(not New.IsDeleted);
+  end;
   if FAll <> nil then
     Exit(FAll.TryGetValue(Name, Value));
   for var I := High(FTables) downto 0 do
@@ -303,6 +324,11 @@ begin
   for var Name in FAll.Keys do
     if Name.StartsWith(Prefix) then
       Names.Add(Name);
+  for var Item in FNewRefs.Values do
+    if Item.IsDeleted then
+      Names.Remove(Item.Name)
+    else if Item.Name.StartsWith(Prefix) then
+      Names.Add(Item.Name);
 end;
 
 // Newer tables hide the records of older ones with the same update index
@@ -337,7 +363,11 @@ begin
   var Lists: TArray<TArray<TTableLog>> := [];
   for var Table in FTables do
     Lists := Lists + [Table.Log(Name)];
-  Result := JoinLogs(Lists, False);
+  var New: TArray<TTableLog> := [];
+  for var Item in FNewLogs.ToArray do
+    if Item.Name = Name then
+      New := [Item] + New;
+  Result := JoinLogs(Lists + [New], False);
 end;
 
 function TTableStack.LogNames: TArray<string>;
@@ -380,33 +410,64 @@ begin
   Load;
 end;
 
+procedure TTableStack.WritePending;
+begin
+  if FPending = 0 then
+    Exit;
+  var Refs := FNewRefs.Values.ToArray;
+  // A later record with the same key counts more
+  var Logs := FNewLogs.ToArray;
+  var Lists: TArray<TArray<TTableLog>> := [];
+  for var Item in Logs do
+    if Item.IsDeleted or Item.IsKnown then
+    begin
+      for var Other in Logs do
+        Lists := Lists + [[Other]];
+      Break;
+    end;
+  if Length(Lists) > 0 then
+    Logs := JoinLogs(Lists, True)
+  else
+    SortLogs(Logs);
+  SortRefs(Refs);
+  var First := MaxIndex + 1;
+  var Last := MaxIndex + FPending;
+  FPending := 0;
+  FNewRefs.Clear;
+  FNewLogs.Clear;
+  var Name := AddFile(First, Last, BuildTable(First, Last, Refs, Logs, Options));
+  WriteList(ReadList + [Name]);
+end;
+
 procedure TTableStack.Append(const Refs: TArray<TTableRef>; const Logs: TArray<TTableLog>);
 begin
   if (Length(Refs) = 0) and (Length(Logs) = 0) then
     Exit;
-  var First := MaxIndex + 1;
+  var First := MaxIndex + FPending + 1;
   var Last := First;
-  var NewRefs := Copy(Refs, 0, Length(Refs));
-  var NewLogs := Copy(Logs, 0, Length(Logs));
-  for var I := 0 to High(NewRefs) do
+  for var Item in Refs do
   begin
-    NewRefs[I].UpdateIndex := First + NewRefs[I].UpdateIndex;
-    if NewRefs[I].UpdateIndex > Last then
-      Last := NewRefs[I].UpdateIndex;
+    var New := Item;
+    New.UpdateIndex := First + New.UpdateIndex;
+    if New.UpdateIndex > Last then
+      Last := New.UpdateIndex;
+    FNewRefs.AddOrSetValue(New.Name, New);
   end;
-  // The record of an older entry has the index of that one
-  for var I := 0 to High(NewLogs) do
-    if not NewLogs[I].IsDeleted and not NewLogs[I].IsKnown then
+  for var Item in Logs do
+  begin
+    var New := Item;
+    // The record of an older entry has the index of that one
+    if not New.IsDeleted and not New.IsKnown then
     begin
-      NewLogs[I].UpdateIndex := First + NewLogs[I].UpdateIndex;
-      if NewLogs[I].UpdateIndex > Last then
-        Last := NewLogs[I].UpdateIndex;
+      New.UpdateIndex := First + New.UpdateIndex;
+      if New.UpdateIndex > Last then
+        Last := New.UpdateIndex;
     end;
-  SortRefs(NewRefs);
-  SortLogs(NewLogs);
-  var Names := ReadList;
-  var Name := AddFile(First, Last, BuildTable(First, Last, NewRefs, NewLogs, Options));
-  WriteList(Names + [Name]);
+    FNewLogs.Add(New);
+  end;
+  FPending := Last - MaxIndex;
+  if not IsWaiting then
+    WritePending;
 end;
 
 procedure TTableStack.Join(First: Integer);
@@ -585,6 +646,29 @@ begin
   Result := StackIn(Directory);
 end;
 
+procedure TReftableStore.BeginBatch;
+begin
+  Inc(FBatches);
+end;
+
+procedure TReftableStore.EndBatch;
+begin
+  Dec(FBatches);
+  if FBatches > 0 then
+    Exit;
+  try
+    for var Stack in FStacks.Values do
+      if Stack.IsWaiting then
+      begin
+        Stack.IsWaiting := False;
+        Stack.WritePending;
+        Stack.Compact(True);
+      end;
+  finally
+    ReleaseAll;
+  end;
+end;
+
 procedure TReftableStore.LockFor(const Names: TArray<string>);
 begin
   // The shared stack first: always in the same order
@@ -600,11 +684,16 @@ begin
       Directories := Directories + [Directory];
   end;
   for var Directory in Directories do
+  begin
     StackIn(Directory).Lock;
+    StackIn(Directory).IsWaiting := FBatches > 0;
+  end;
 end;
 
 procedure TReftableStore.ReleaseAll;
 begin
+  if FBatches > 0 then
+    Exit;
   for var Stack in FStacks.Values do
     Stack.Release;
 end;
@@ -684,8 +773,9 @@ begin
   end;
   for var I := 0 to High(Stacks) do
     Stacks[I].Append(StackRefs[I], StackLogs[I]);
-  for var Stack in Stacks do
-    Stack.Compact(True);
+  if FBatches = 0 then
+    for var Stack in Stacks do
+      Stack.Compact(True);
   ReleaseAll;
 end;
 

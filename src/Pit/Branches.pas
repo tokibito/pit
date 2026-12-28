@@ -845,7 +845,7 @@ begin
     Force := Force or (Text = '-f') or (Text = '--force') or (Text = '--discard-changes');
   Result := Proc(Context);
   if (Result = 0) and Recursing then
-    MoveSubmodules(Context, Force);
+    MoveSubmodules(Context.Repo, Force);
 end;
 
 function RunSwitch(const Context: TContext): Integer;

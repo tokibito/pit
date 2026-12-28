@@ -975,7 +975,7 @@ begin
       Checkout.ResetIndex(NewTree);
     Index.Save;
     if Recursing then
-      MoveSubmodules(Context, Args.Has('hard'));
+      MoveSubmodules(Repo, Args.Has('hard'));
     if not Args.Has('hard') and not Args.Has('keep') and not Args.Has('quiet') then
       ShowUnstaged(Checkout.Tree, Index);
   end;

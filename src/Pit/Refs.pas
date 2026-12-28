@@ -100,6 +100,10 @@ type
     destructor Destroy; override;
     // files or reftable
     function Format: string; virtual; abstract;
+    // Between the two many changes can be stored with one write, which makes them faster. Others
+    // may only see them at the end.
+    procedure BeginBatch; virtual;
+    procedure EndBatch; virtual;
     // The target of a symbolic reference, or an empty string
     function SymbolicTarget(const Name: string): string;
     // Follows symbolic references to the name that has, or would get, the object
@@ -544,6 +548,15 @@ begin
   if not TryRead(OldName, Id) then
     raise EPit.CreateFmt('no such ref: %s', [OldName]);
   DoRename(OldName, NewName, Id, Message);
+end;
+
+procedure TRefStore.BeginBatch;
+begin
+  // A file for each change
+end;
+
+procedure TRefStore.EndBatch;
+begin
 end;
 
 function TRefStore.HeadBranch: string;

@@ -35,7 +35,7 @@ function RecursionOption(const Args: TArgs): string;
 // own, unless they are to be thrown away. Then clears the directories of those that go away.
 procedure PrepareSubmodules(const Repo: TRepo; const NewTree: TOid; Force: Boolean);
 // Moves the submodules to the commits of the index
-procedure MoveSubmodules(const Context: TContext; Force: Boolean);
+procedure MoveSubmodules(const Repo: TRepo; Force: Boolean);
 // After a fetch: goes on in submodules. Mode is yes, on-demand or no; New are the commits that
 // came, and Known those that were here before
 function FetchSubmodules(
@@ -58,6 +58,7 @@ implementation
 uses
   Pit.Base,
   Pit.Changes,
+  Pit.Checkout,
   Pit.Config,
   Pit.Files,
   Pit.History,
@@ -1299,6 +1300,27 @@ begin
     Result := 'yes';
 end;
 
+// Forgets where the files of a repository below modules/ were, and of those in it
+procedure Disconnect(const GitDir: string);
+begin
+  if IsFile(GitDir + '/config') then
+    UnsetConfigValue(GitDir + '/config', 'core.worktree');
+  // Names can have a slash
+  var Pending := TVec<string>.Create;
+  Pending.Add(GitDir + '/modules');
+  while Pending.Count > 0 do
+  begin
+    var Folder := Pending.Pop;
+    if not IsDirectory(Folder) then
+      Continue;
+    for var Entry in TFileSystem.Host.ListDirectory(Folder) do
+      if LooksLikeGitDir(Folder + '/' + Entry.Name) then
+        Disconnect(Folder + '/' + Entry.Name)
+      else if Entry.Kind = TFileKind.fkDirectory then
+        Pending.Add(Folder + '/' + Entry.Name);
+  end;
+end;
+
 procedure PrepareSubmodules(const Repo: TRepo; const NewTree: TOid; Force: Boolean);
 begin
   var Going: TArray<string> := [];
@@ -1335,36 +1357,51 @@ begin
   begin
     if IsDirectory(Repo.FullPath(Path) + '/.git') then
       AbsorbGitDir(Repo, Path);
+    var GitDir := ReadGitFile(Repo.FullPath(Path) + '/.git');
     RemoveTree(Repo.FullPath(Path));
     MakeDirectories(Repo.FullPath(Path));
+    Disconnect(GitDir);
   end;
 end;
 
-procedure MoveSubmodules(const Context: TContext; Force: Boolean);
+procedure MoveSubmodules(const Repo: TRepo; Force: Boolean);
 begin
-  var Repo := Context.Repo;
   var Modules := TSubmodules.Create(Repo);
   for var Entry in ModulesOf(Repo, []) do
   begin
     var Item: TSubmodule;
     if Entry.IsUnmerged or not Modules.TryFind(Entry.Path, Item) or not IsActive(Repo, Item) then
       Continue;
+    var IsBack := False;
     if not IsPopulated(Repo, Entry.Path) then
     begin
       // One that was here before can come back without a clone
       if not IsDirectory(ModuleGitDir(Repo, Item.Name)) then
         Continue;
       ConnectSubmodule(Repo, Entry.Path, ModuleGitDir(Repo, Item.Name));
-    end
-    else if not Force and (OpenSubmodule(Repo, Entry.Path).HeadCommit = Entry.Id) then
+      IsBack := True;
+    end;
+    var Inner := OpenSubmodule(Repo, Entry.Path);
+    var OldId := Inner.HeadCommit;
+    if not Force and not IsBack and (OldId = Entry.Id) then
       Continue;
-    var Args: TArray<string> := ['checkout', '-q', '--detach', '--recurse-submodules'];
-    if Force or
-        (StateOf(Repo.FullPath(Entry.Path) + '/.git').Exists and
-        (Length(TFileSystem.Host.ListDirectory(Repo.FullPath(Entry.Path))) = 1)) then
-      Args := Args + ['-f'];
-    if RunInside(Context, Repo.FullPath(Entry.Path), Args + [Entry.Id.ToHex]) <> 0 then
+    if not Inner.Objects.Exists(Entry.Id) then
       raise EPit.CreateError('Submodule ''' + Entry.Path + ''' could not be updated.');
+    var NewTree := Inner.Objects.ReadCommit(Entry.Id).Tree;
+    PrepareSubmodules(Inner, NewTree, Force or IsBack);
+    var Index := TIndex.Create(Inner.IndexPath, Inner.WorkTree, True);
+    var Checkout := TCheckout.Create(Inner, Index);
+    if Force or IsBack then
+      Checkout.Force(NewTree)
+    else
+      Checkout.Move(Inner.HeadTree, NewTree);
+    Index.Save;
+    if (OldId <> Entry.Id) or (Inner.Refs.HeadBranch <> '') then
+    begin
+      Inner.Refs.SetDirect('HEAD', Entry.Id);
+      Inner.Refs.LogOnly('HEAD', OldId, Entry.Id, '');
+    end;
+    MoveSubmodules(Inner, Force or IsBack);
   end;
 end;
 

@@ -378,136 +378,142 @@ begin
   for var Item in Sources.ToArray do
     if Length(ShortRefName(Item.Name)) > Width then
       Width := Length(ShortRefName(Item.Name));
-  if Options.Prune then
-    for var Spec in Specs do
-    begin
-      if not Spec.Target.EndsWith('*') then
-        Continue;
-      for var Local in Repo.Refs.List(Spec.Target.Substring(0, Length(Spec.Target) - 1)) do
+  Repo.Refs.BeginBatch;
+  try
+    if Options.Prune then
+      for var Spec in Specs do
       begin
-        if Repo.Refs.SymbolicTarget(Local.Name) <> '' then
+        if not Spec.Target.EndsWith('*') then
           Continue;
-        var IsAlive := False;
-        for var Item in Refs do
-          IsAlive := IsAlive or (Spec.Map(Item.Name) = Local.Name);
-        if IsAlive then
-          Continue;
-        if not Options.DryRun then
-          Repo.Refs.Delete(Local.Name);
-        Lines := Lines + [RefLine('-', '[deleted]', '(none)', ShortRefName(Local.Name), '', Width)];
+        for var Local in Repo.Refs.List(Spec.Target.Substring(0, Length(Spec.Target) - 1)) do
+        begin
+          if Repo.Refs.SymbolicTarget(Local.Name) <> '' then
+            Continue;
+          var IsAlive := False;
+          for var Item in Refs do
+            IsAlive := IsAlive or (Spec.Map(Item.Name) = Local.Name);
+          if IsAlive then
+            Continue;
+          if not Options.DryRun then
+            Repo.Refs.Delete(Local.Name);
+          Lines := Lines +
+              [RefLine('-', '[deleted]', '(none)', ShortRefName(Local.Name), '', Width)];
+        end;
       end;
-    end;
-  for var I := 0 to Targets.Count - 1 do
-  begin
-    var Source := Sources[I];
-    var Target := Targets[I];
-    var Name := ShortRefName(Source.Name);
-    if Target = '' then
+    for var I := 0 to Targets.Count - 1 do
     begin
-      Lines := Lines +
-          [
-            RefLine(
-              '*',
-              IfThen(Source.Name.StartsWith('refs/tags/'), 'tag', 'branch'),
-              Name,
-              'FETCH_HEAD',
-              '',
-              Width
-            )
-          ];
-      Continue;
-    end;
-    var OldId: TOid;
-    if not Repo.Refs.TryRead(Target, OldId) then
-      OldId := TOid.Zero;
-    if OldId = Source.Id then
-      Continue;
-    var Mark := ' ';
-    var Summary := '';
-    var Extra := '';
-    var Reason := '';
-    var IsTag := Target.StartsWith('refs/tags/');
-    if OldId.IsZero then
-    begin
-      Mark := '*';
-      Reason := 'storing head';
-      if IsTag then
-      begin
-        Summary := '[new tag]';
-        Reason := 'storing tag';
-      end
-      else if Source.Name.StartsWith('refs/heads/') then
-        Summary := '[new branch]'
-      else
-      begin
-        Summary := '[new ref]';
-        Reason := 'storing ref';
-      end;
-    end
-    else if IsTag then
-    begin
-      if not (Options.Force or Forced[I]) then
+      var Source := Sources[I];
+      var Target := Targets[I];
+      var Name := ShortRefName(Source.Name);
+      if Target = '' then
       begin
         Lines := Lines +
             [
               RefLine(
-                '!',
-                '[rejected]',
+                '*',
+                IfThen(Source.Name.StartsWith('refs/tags/'), 'tag', 'branch'),
                 Name,
-                ShortRefName(Target),
-                'would clobber existing tag',
+                'FETCH_HEAD',
+                '',
                 Width
               )
             ];
-        Result := 1;
         Continue;
       end;
-      Mark := 't';
-      Summary := '[tag update]';
-      Reason := 'updating tag';
-    end
-    else
-    begin
-      var OldCommit: TOid;
-      var NewCommit: TOid;
-      var Short := Repo.Objects.Abbreviate(OldId);
-      if Repo.Objects.TryPeel(OldId, TObjectKind.Commit, OldCommit) and
-          Repo.Objects.TryPeel(Source.Id, TObjectKind.Commit, NewCommit) and
-          IsAncestor(Repo.Objects, OldCommit, NewCommit) then
+      var OldId: TOid;
+      if not Repo.Refs.TryRead(Target, OldId) then
+        OldId := TOid.Zero;
+      if OldId = Source.Id then
+        Continue;
+      var Mark := ' ';
+      var Summary := '';
+      var Extra := '';
+      var Reason := '';
+      var IsTag := Target.StartsWith('refs/tags/');
+      if OldId.IsZero then
       begin
-        Summary := Short + '..' + Repo.Objects.Abbreviate(Source.Id);
-        Reason := 'fast-forward';
+        Mark := '*';
+        Reason := 'storing head';
+        if IsTag then
+        begin
+          Summary := '[new tag]';
+          Reason := 'storing tag';
+        end
+        else if Source.Name.StartsWith('refs/heads/') then
+          Summary := '[new branch]'
+        else
+        begin
+          Summary := '[new ref]';
+          Reason := 'storing ref';
+        end;
       end
-      else if Options.Force or Forced[I] then
+      else if IsTag then
       begin
-        Mark := '+';
-        Summary := Short + '...' + Repo.Objects.Abbreviate(Source.Id);
-        Extra := 'forced update';
-        Reason := 'forced-update';
+        if not (Options.Force or Forced[I]) then
+        begin
+          Lines := Lines +
+              [
+                RefLine(
+                  '!',
+                  '[rejected]',
+                  Name,
+                  ShortRefName(Target),
+                  'would clobber existing tag',
+                  Width
+                )
+              ];
+          Result := 1;
+          Continue;
+        end;
+        Mark := 't';
+        Summary := '[tag update]';
+        Reason := 'updating tag';
       end
       else
       begin
-        Lines := Lines +
-            [
-              RefLine('!', '[rejected]', Name, ShortRefName(Target), 'non-fast-forward', Width)
-            ];
-        Result := 1;
-        Continue;
-      end;
-    end;
-    if not Options.DryRun then
-      try
-        Repo.Refs.UpdateFrom(Target, OldId, Source.Id, Options.Action + ': ' + Reason);
-      except
-        on EPit do
+        var OldCommit: TOid;
+        var NewCommit: TOid;
+        var Short := Repo.Objects.Abbreviate(OldId);
+        if Repo.Objects.TryPeel(OldId, TObjectKind.Commit, OldCommit) and
+            Repo.Objects.TryPeel(Source.Id, TObjectKind.Commit, NewCommit) and
+            IsAncestor(Repo.Objects, OldCommit, NewCommit) then
         begin
-          // Another process may have fetched the same
-          var Current: TOid;
-          if not Repo.Refs.TryRead(Target, Current) or (Current <> Source.Id) then
-            raise;
+          Summary := Short + '..' + Repo.Objects.Abbreviate(Source.Id);
+          Reason := 'fast-forward';
+        end
+        else if Options.Force or Forced[I] then
+        begin
+          Mark := '+';
+          Summary := Short + '...' + Repo.Objects.Abbreviate(Source.Id);
+          Extra := 'forced update';
+          Reason := 'forced-update';
+        end
+        else
+        begin
+          Lines := Lines +
+              [
+                RefLine('!', '[rejected]', Name, ShortRefName(Target), 'non-fast-forward', Width)
+              ];
+          Result := 1;
+          Continue;
         end;
       end;
-    Lines := Lines + [RefLine(Mark, Summary, Name, ShortRefName(Target), Extra, Width)];
+      if not Options.DryRun then
+        try
+          Repo.Refs.UpdateFrom(Target, OldId, Source.Id, Options.Action + ': ' + Reason);
+        except
+          on EPit do
+          begin
+            // Another process may have fetched the same
+            var Current: TOid;
+            if not Repo.Refs.TryRead(Target, Current) or (Current <> Source.Id) then
+              raise;
+          end;
+        end;
+      Lines := Lines + [RefLine(Mark, Summary, Name, ShortRefName(Target), Extra, Width)];
+    end;
+  finally
+    Repo.Refs.EndBatch;
   end;
   if (Length(Lines) > 0) and not Options.Quiet then
   begin
@@ -854,43 +860,48 @@ begin
       Exit;
     end;
     Download(Repo, Remote, Wanted);
-    Repo.Refs.StorePacked(Local.ToArray);
-    var Reason := 'clone: from ' + PublicUrl(Url);
-    if IsBare then
-    begin
-      if not HeadBranch.StartsWith('refs/heads/') and not HeadId.IsZero then
-        Repo.Refs.UpdateDirect('HEAD', Repo.Objects.Peel(HeadId, TObjectKind.Commit), '');
-      Exit;
-    end;
-    var TrackedHead := 'refs/remotes/' + OriginName + '/HEAD';
-    if Remote.HeadTarget.StartsWith('refs/heads/') then
-    begin
-      var Tracking := 'refs/remotes/' + OriginName + '/' + ShortRefName(Remote.HeadTarget);
-      var Id: TOid;
-      if Repo.Refs.TryRead(Tracking, Id) then
+    Repo.Refs.BeginBatch;
+    try
+      Repo.Refs.StorePacked(Local.ToArray);
+      var Reason := 'clone: from ' + PublicUrl(Url);
+      if IsBare then
       begin
-        Repo.Refs.SetSymbolic(TrackedHead, Tracking);
-        Repo.Refs.LogOnly(TrackedHead, TOid.Zero, Id, Reason);
+        if not HeadBranch.StartsWith('refs/heads/') and not HeadId.IsZero then
+          Repo.Refs.UpdateDirect('HEAD', Repo.Objects.Peel(HeadId, TObjectKind.Commit), '');
+        Exit;
       end;
+      var TrackedHead := 'refs/remotes/' + OriginName + '/HEAD';
+      if Remote.HeadTarget.StartsWith('refs/heads/') then
+      begin
+        var Tracking := 'refs/remotes/' + OriginName + '/' + ShortRefName(Remote.HeadTarget);
+        var Id: TOid;
+        if Repo.Refs.TryRead(Tracking, Id) then
+        begin
+          Repo.Refs.SetSymbolic(TrackedHead, Tracking);
+          Repo.Refs.LogOnly(TrackedHead, TOid.Zero, Id, Reason);
+        end;
+      end;
+      if HeadId.IsZero then
+      begin
+        Note('warning: remote HEAD refers to nonexistent ref, unable to checkout.');
+        Exit;
+      end;
+      var Commit := Repo.Objects.Peel(HeadId, TObjectKind.Commit);
+      if HeadBranch.StartsWith('refs/heads/') then
+      begin
+        Repo.Refs.Update('HEAD', Commit, Reason);
+        SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.remote', OriginName);
+        SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.merge', HeadBranch);
+      end
+      else
+        Repo.Refs.UpdateDirect('HEAD', Commit, Reason);
+    finally
+      Repo.Refs.EndBatch;
     end;
-    if HeadId.IsZero then
-    begin
-      Note('warning: remote HEAD refers to nonexistent ref, unable to checkout.');
-      Exit;
-    end;
-    var Commit := Repo.Objects.Peel(HeadId, TObjectKind.Commit);
-    if HeadBranch.StartsWith('refs/heads/') then
-    begin
-      Repo.Refs.Update('HEAD', Commit, Reason);
-      SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.remote', OriginName);
-      SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.merge', HeadBranch);
-    end
-    else
-      Repo.Refs.UpdateDirect('HEAD', Commit, Reason);
     if not Args.Has('no-checkout') then
     begin
       var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-      TCheckout.Create(Repo, Index).Force(Repo.Objects.ReadCommit(Commit).Tree);
+      TCheckout.Create(Repo, Index).Force(Repo.HeadTree);
       Index.Save;
       if Args.Has('recursive') then
       begin
