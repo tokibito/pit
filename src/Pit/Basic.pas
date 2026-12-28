@@ -830,7 +830,8 @@ begin
     NewTree := Repo.Objects.ReadCommit(NewId).Tree;
   if Args.Has('soft') then
   begin
-    if CurrentOperation(Repo) = TOperation.Merging then
+    if (CurrentOperation(Repo) = TOperation.Merging) or
+        not Repo.Bare and TIndex.Create(Repo.IndexPath, Repo.WorkTree).HasConflicts then
       raise EPit.Create('Cannot do a soft reset in the middle of a merge.');
   end
   else

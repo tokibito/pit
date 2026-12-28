@@ -21,6 +21,7 @@ uses
   Pit.Command,
   Pit.Config,
   Pit.Files,
+  Pit.Ignore,
   Pit.Index,
   Pit.Output,
   Pit.PathSpec,
@@ -103,6 +104,61 @@ begin
         Result := Result + [Unquote(Line)];
 end;
 
+// Removes what is ignored in the directories that are left out now. With other files a directory
+// stays as it is.
+procedure CleanLeftOut(const Repo: TRepo; const Index: TIndex; const Sparse: TSparse);
+begin
+  if not Sparse.IsCone then
+    Exit;
+  // Whether some file below is in the work tree, or could be
+  var Used := TDictionary<string, Boolean>.Create;
+  var Names := TVec<string>.Create;
+  try
+    var Mark: TProc<string, Boolean> :=
+        procedure(Directory: string; IsPartly: Boolean)
+        begin
+          while Directory <> '' do
+          begin
+            var Before := False;
+            if not Used.TryGetValue(Directory, Before) then
+              Names.Add(Directory);
+            Used.AddOrSetValue(Directory, Before or IsPartly);
+            Directory := ParentOf(Directory);
+          end;
+        end;
+    for var Entry in Index.Entries do
+      Mark(ParentOf(Entry.Path), not Entry.SkipWorktree);
+    for var Directory in Sparse.Directories do
+      Mark(Directory, True);
+    var Sorted := Names.ToArray;
+    TArray.Sort<string>(Sorted);
+    var Ignore := TIgnore.Create(Repo);
+    var Files := TWorkTree.Create(Repo);
+    var Done := '';
+    for var Directory in Sorted do
+    begin
+      if Used[Directory] or (Done <> '') and Directory.StartsWith(Done) then
+        Continue;
+      Done := Directory + '/';
+      if Files.KindOf(Directory) <> TFileKind.fkDirectory then
+        Continue;
+      var HasOthers := False;
+      for var Path in Files.FilesBelow(Directory) do
+        HasOthers := HasOthers or Path.Contains('/.git/') or Path.EndsWith('/.git') or
+            not Index.Contains(Path) and not Ignore.IsIgnored(Path, False);
+      if HasOthers then
+        Note(
+          'warning: directory ''' + Directory + '/'' contains untracked files, but is not in ' +
+              'the sparse-checkout cone'
+        )
+      else
+        RemoveTree(Repo.FullPath(Directory));
+    end;
+  finally
+    Used.Free;
+  end;
+end;
+
 // Changes the work tree to the lines, and stores them then
 procedure Apply(const Repo: TRepo; const Lines: TArray<string>; IsOn, IsCone: Boolean);
 begin
@@ -118,6 +174,8 @@ begin
   if IsOn then
     SaveSparse(Repo, Lines);
   Index.Save;
+  if IsOn then
+    CleanLeftOut(Repo, Index, Checkout.Sparse);
 end;
 
 // A directory of an argument from the top of the work tree

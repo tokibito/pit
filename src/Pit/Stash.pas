@@ -190,7 +190,7 @@ begin
   if Options.Untracked or Options.All then
     Made.Untracked := UntrackedFiles(Index, Files, Spec, Options.All);
   var Unmatched := Spec.Unmatched;
-  if Unmatched <> '' then
+  if (Unmatched <> '') and not Options.Untracked and not Options.All then
   begin
     Unmatched := RepoPath(Repo, Unmatched);
     var Common := 0;

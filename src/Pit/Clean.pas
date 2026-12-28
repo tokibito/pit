@@ -80,6 +80,10 @@ end;
 
 function TCleaner.IsIgnored(const Path: string; IsDirectory: Boolean): Boolean;
 begin
+  // A tracked file does not bring back the others in an ignored directory
+  var Parent := ParentOf(Path);
+  if (Parent <> '') and IsIgnored(Parent, True) then
+    Exit(True);
   for var I := High(FExcluded) downto 0 do
     if FExcluded[I].Matches(Path, NameOf(Path), IsDirectory) then
       Exit(not FExcluded[I].Negated);

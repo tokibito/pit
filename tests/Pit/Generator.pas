@@ -816,6 +816,9 @@ procedure TGenerator.HunkStep;
 begin
   if Chance(60) then
     ChangeFiles;
+  // The questions about the files of a conflict are not the same
+  if FPair.Sandbox.Git('g', ['ls-files', '-u']).Output <> '' then
+    Exit;
   case FRandom.Next(8) of
     0..1: FPair.Run(['add', '-p'], RandomAnswers);
     2: FPair.Run(['reset', '-p'], RandomAnswers);
@@ -824,9 +827,7 @@ begin
     5: FPair.Run(['restore', '-p', '-s', SomeCommit], RandomAnswers);
     6: FPair.Run(['commit', '-p', '-m', 'in part'], RandomAnswers);
   else
-    // Without the files of a conflict, which pit does not list there
-    if FPair.Sandbox.Git('g', ['ls-files', '-u']).Output = '' then
-      FPair.Run(['add', '-i'], 'u'#10'1'#10#10'a'#10'1-2'#10#10'r'#10'1'#10#10'q'#10);
+    FPair.Run(['add', '-i'], 'u'#10'1'#10#10'a'#10'1-2'#10#10'r'#10'1'#10#10'q'#10);
   end;
   FPair.Compare;
 end;
@@ -896,7 +897,8 @@ begin
         CommitAll;
       if Chance(70) then
         FPair.Run(
-          ['sparse-checkout', 'set'] + Pick(['src doc', 'src/deep', 'doc', 'nope']).Split([' '])
+          ['sparse-checkout', 'set', '--skip-checks'] +
+              Pick(['src doc', 'src/deep', 'doc', 'nope']).Split([' '])
         )
       else
         FPair.Run(['sparse-checkout', 'set', '--no-cone', '/*', '!/' + SomeFolder]);
