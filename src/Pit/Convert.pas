@@ -82,6 +82,8 @@ type
     Renormalize: Boolean;
     // What is checked out, for the filters. May be empty
     RefName: string;
+    // Attributes in place of the usual ones for files that are written, or nil
+    Source: TAttributes;
     Treeish: TOid;
     constructor Create(const ARepo: TRepo);
     destructor Destroy; override;
@@ -405,6 +407,8 @@ end;
 
 function TConverter.ToWriteRule(const Path: string): TConversion;
 begin
+  if Source <> nil then
+    Exit(Resolve(Source, Path));
   Result := Resolve(CheckoutAttributes(FRepo), Path);
 end;
 

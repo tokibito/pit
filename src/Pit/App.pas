@@ -13,6 +13,7 @@ function RunPit(const Arguments: TArray<string>): Integer;
 implementation
 
 uses
+  Pit.Archive,
   Pit.Attributes,
   Pit.Base,
   Pit.Basic,
@@ -47,6 +48,7 @@ begin
   RegisterHooks;
   RegisterTrailers;
   RegisterSigning;
+  RegisterArchive;
 end;
 
 function UsageText: string;
