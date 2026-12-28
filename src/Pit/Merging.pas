@@ -570,7 +570,9 @@ begin
   if Args.Has('verify-signatures') or
       not Args.Has('no-verify-signatures') and
       Repo.Config.GetBool('merge.verifysignatures', False) then
-    RequireSignature(Repo, Id, Args.Has('quiet'));
+    // Not when there is nothing to merge
+    if Repo.HeadCommit.IsZero or not IsAncestor(Repo.Objects, Id, Repo.HeadCommit) then
+      RequireSignature(Repo, Id, Args.Has('quiet'));
   Result := DoMerge(Repo, Id, Settings);
 end;
 
