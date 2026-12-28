@@ -31,6 +31,9 @@ type
     function Peek(Count: Integer): string;
     // Everything up to the end of the source
     function ReadRest: TBytes;
+    // A pack, up to its end or the one of the source. The sender may leave the connection open and
+    // wait for an answer.
+    function ReadPack: TBytes;
     // Joins what the first channel carries. Shows messages, and raises the errors of the third
     function ReadSideBand(Quiet: Boolean): TBytes;
   end;
@@ -164,6 +167,34 @@ begin
     Target.Add(FBuffer, FAt, FStop - FAt);
     FAt := FStop;
   until not Fill(1);
+  Result := Target.ToBytes;
+end;
+
+function TPacketReader.ReadPack: TBytes;
+begin
+  // The end is where the last bytes are the checksum of all the others. Nothing comes after it
+  // before an answer, so that it is always the end of a read too.
+  var Target := TByteBuilder.Create;
+  var Hash := THasher.Create;
+  var Tail: TBytes := [];
+  while True do
+  begin
+    var Fresh := Copy(FBuffer, FAt, FStop - FAt);
+    FAt := FStop;
+    Target.Add(Fresh);
+    Tail := Tail + Fresh;
+    if Length(Tail) > OidSize then
+    begin
+      Hash.Update(Tail, Length(Tail) - OidSize);
+      Tail := Copy(Tail, Length(Tail) - OidSize, OidSize);
+      // Asking for the result ends a hash, but not its copy
+      var Now := Hash;
+      if SameBytes(Now.Bytes, Tail) then
+        Break;
+    end;
+    if not Fill(1) then
+      Break;
+  end;
   Result := Target.ToBytes;
 end;
 

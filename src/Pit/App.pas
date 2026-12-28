@@ -25,6 +25,7 @@ uses
   Pit.Platform,
   Pit.Plumbing,
   Pit.Remotes,
+  Pit.Serving,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -34,6 +35,7 @@ begin
   RegisterMerging;
   RegisterRemotes;
   RegisterCredentials;
+  RegisterServing;
   RegisterMaintenance;
   RegisterPlumbing;
 end;
