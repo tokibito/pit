@@ -482,7 +482,9 @@ begin
           Text := 'You are currently editing a commit while rebasing';
       if Branch.StartsWith('refs/heads/') then
         Text := Text + ' branch ''' + ShortRefName(Branch) + ''' on ''' +
-            FRepo.Objects.Abbreviate(Onto) + '''';
+            FRepo.Objects.Abbreviate(Onto) + ''''
+      else if IsEditing then
+        Text := Text.Replace('while rebasing', 'during a rebase');
       EmitLine(Text + '.');
       if IsEditing then
       begin

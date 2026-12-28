@@ -224,6 +224,18 @@ begin
       raise EPit.CreateSilent(1);
     end;
 
+  for var Change in Unstaged do
+    if Files.IsBehindLink(Change.Path) then
+    begin
+      // The link would get lost
+      Note(
+        'error: ''' + Change.Path + ''' is beyond a symbolic link'#10 +
+            'fatal: Unable to process path ' + Change.Path +
+            #10'Cannot save the current worktree state'
+      );
+      raise EPit.CreateSilent(1);
+    end;
+
   var Branch := '(no branch)';
   if Repo.Refs.HeadBranch <> '' then
     Branch := ShortRefName(Repo.Refs.HeadBranch);

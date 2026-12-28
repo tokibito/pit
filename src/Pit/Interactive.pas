@@ -770,6 +770,21 @@ begin
       Files.Remove(Patch.Path)
     else
     begin
+      // What is there instead is not ours to delete
+      var Reason := '';
+      if Files.FileAbove(Patch.Path) <> '' then
+        Reason := 'Not a directory'
+      else if (Files.KindOf(Patch.Path) = TFileKind.fkDirectory) and
+          (Length(Files.FilesBelow(Patch.Path)) > 0) then
+        Reason := 'Directory not empty';
+      if Reason <> '' then
+      begin
+        Note(
+          'error: unable to write file ''' + Patch.Path + ''' mode ' + IntToOctal(Wanted.Mode) +
+              ': ' + Reason + #10'error: ''git apply'' failed'
+        );
+        Exit;
+      end;
       Files.ClearWay(Patch.Path);
       Files.WriteStored(Patch.Path, Wanted.Mode, Wanted.Data);
     end;

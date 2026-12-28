@@ -167,6 +167,9 @@ begin
   var Tree := TWorkTree.Create(Repo);
   var Ignore := TIgnore.Create(Repo);
   var Spec := TPathSpec.Create(Repo, Names);
+  for var Name in Names do
+    if not Name.StartsWith(':') and Tree.IsBehindLink(RepoPath(Repo, Name)) then
+      raise EPit.CreateFmt('pathspec ''%s'' is beyond a symbolic link', [Name]);
   var Report: TProc<string> :=
       procedure(Text: string)
       begin

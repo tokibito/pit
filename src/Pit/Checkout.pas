@@ -205,7 +205,7 @@ begin
   var NewId: TOid;
   var Refreshed: Boolean;
   // There may be other files now where it was
-  if DirectoryExists(FRepo.FullPath(Path), False) then
+  if FTree.IsBehindLink(Path) or DirectoryExists(FRepo.FullPath(Path), False) then
     Exit(False);
   // A file that is gone has nothing to lose
   Result := FTree.Check(FIndex, Entry, NewMode, NewId, Refreshed) in

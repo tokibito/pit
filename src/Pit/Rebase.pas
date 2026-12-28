@@ -726,8 +726,9 @@ begin
     // The subject only says where the commit goes
     var Subject := FirstLine(Message);
     var Body := Message;
-    if Subject.StartsWith('squash! ') or Subject.StartsWith('fixup! ') or
-        Subject.StartsWith('amend! ') then
+    if Subject.StartsWith('amend! ') or
+        not (Replaces and OnlyFixups) and
+        (Subject.StartsWith('squash! ') or Subject.StartsWith('fixup! ')) then
     begin
       Text := Text + '# This is the commit message #' + Number.ToString + ':'#10#10'# ' + Message;
       Body := Message.Substring(Length(Subject)).TrimLeft([#10]);

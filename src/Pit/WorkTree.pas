@@ -52,6 +52,9 @@ type
     FDirt: Integer;
     // The last directory whose parents were seen to be no links
     FSafeParent: string;
+    // The last directory that IsBehindLink has looked at, and what it has found
+    FSeenParent: string;
+    FSeenLink: Boolean;
     procedure CheckParents(const Path: string);
     procedure Walk(
       const Directory: string;
@@ -121,6 +124,8 @@ type
     // Deletes files that are in the way of Path: one instead of a parent directory, or what is in
     // a directory at Path
     procedure ClearWay(const Path: string);
+    // Whether the path goes through a link. What is there is not in the work tree
+    function IsBehindLink(const Path: string): Boolean;
     // What is at the path, without following a link. fkOther when there is nothing
     function KindOf(const Path: string): TFileKind;
     // The first file, or link, that is where Path needs a directory, or an empty string
@@ -252,6 +257,8 @@ begin
     NewId := Entry.Id;
     Exit(TWorkState.Same);
   end;
+  if IsBehindLink(Entry.Path) then
+    Exit(TWorkState.Deleted);
   var State := StateOf(FRepo.FullPath(Entry.Path));
   if Entry.Mode = ModeSubmodule then
   begin
@@ -496,6 +503,24 @@ end;
 
 // A tree of others must not reach the directory of the repository, or follow a link out of the
 // work tree
+function TWorkTree.IsBehindLink(const Path: string): Boolean;
+begin
+  var Parent := ParentOf(Path);
+  if Parent = '' then
+    Exit(False);
+  if Parent <> FSeenParent then
+  begin
+    FSeenParent := Parent;
+    FSeenLink := False;
+    while (Parent <> '') and not FSeenLink do
+    begin
+      FSeenLink := StateOf(FRepo.FullPath(Parent)).Kind = TFileKind.fkSymLink;
+      Parent := ParentOf(Parent);
+    end;
+  end;
+  Result := FSeenLink;
+end;
+
 procedure TWorkTree.CheckParents(const Path: string);
 begin
   if not IsSafePath(Path) then
@@ -523,6 +548,7 @@ function TWorkTree.WriteContents(
 ): TFileState;
 begin
   CheckParents(Path);
+  FSeenParent := '';
   var Full := FRepo.FullPath(Path);
   // A new file gets the default mode, and a link is replaced instead of followed
   RemoveFile(Full);
@@ -615,6 +641,9 @@ end;
 
 procedure TWorkTree.Remove(const Path: string);
 begin
+  if IsBehindLink(Path) then
+    Exit;
+  FSeenParent := '';
   var Full := FRepo.FullPath(Path);
   if not DirectoryExists(Full, False) then
     RemoveFile(Full)
