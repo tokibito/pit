@@ -146,13 +146,16 @@ function ShownId(const Repo: TRepo; const Options: TShowOptions; const Id: TOid)
 // `a/{b => c}/d`
 function RenameText(const OldPath, NewPath: string): string;
 
+// ` 2 files changed, 1 insertion(+)`
+procedure EmitTotals(Files, Added, Deleted: Integer);
+
 implementation
 
 uses
-  Pit.BinaryPatch,
   Pit.DirStat,
   Pit.Objects,
   Pit.Output,
+  Pit.PatchText,
   Pit.TextWidth,
   Pit.Whitespace,
   System.Math;
@@ -161,6 +164,7 @@ class function TShowOptions.Default: TShowOptions;
 begin
   Result := System.Default(TShowOptions);
   Result.Context := 3;
+  Result.StatWidth := 80;
   Result.RenameScore := DefaultRenameScore;
   Result.OldPrefix := 'a/';
   Result.NewPrefix := 'b/';

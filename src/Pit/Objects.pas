@@ -92,6 +92,10 @@ type
     function Abbreviate(const Id: TOid; MinDigits: Integer = 7): string;
     function LooseIds: TArray<TOid>;
     function PathOfLoose(const Id: TOid): string;
+    // How much the object takes: of its file, or of its part of a pack
+    function DiskSize(const Id: TOid): Int64;
+    // The object a packed one is stored as a difference to, or zero
+    function DeltaBase(const Id: TOid): TOid;
     property Directory: string read FDirectory;
     property Packs: TArray<TPack> read GetPacks;
   end;
@@ -394,6 +398,35 @@ function TObjectStore.LoosePath(const Id: TOid): string;
 begin
   var Hex := Id.ToHex;
   Result := FDirectory + '/' + Copy(Hex, 1, 2) + '/' + Copy(Hex, 3, HexSize);
+end;
+
+function TObjectStore.DiskSize(const Id: TOid): Int64;
+begin
+  var Pack: TPack;
+  var Position := FindPacked(Id, Pack);
+  if Position < 0 then
+    Exit(StateOf(LoosePath(Id)).Size);
+  // Up to the next object, or to the checksum at the end
+  var Offset := Pack.OffsetAt(Position);
+  var Next := Integer(Length(Pack.Bytes) - OidSize);
+  for var I := 0 to Pack.Count - 1 do
+    if (Pack.OffsetAt(I) > Offset) and (Pack.OffsetAt(I) < Next) then
+      Next := Pack.OffsetAt(I);
+  Result := Next - Offset;
+end;
+
+function TObjectStore.DeltaBase(const Id: TOid): TOid;
+begin
+  Result := TOid.Zero;
+  var Pack: TPack;
+  var Position := FindPacked(Id, Pack);
+  if Position < 0 then
+    Exit;
+  var Entry := Pack.ReadEntry(Pack.OffsetAt(Position));
+  case Entry.EntryKind of
+    TPackEntryKind.OffsetDelta: Result := Pack.IdAtOffset(Entry.BaseOffset);
+    TPackEntryKind.RefDelta: Result := Entry.BaseId;
+  end;
 end;
 
 function TObjectStore.PathOfLoose(const Id: TOid): string;

@@ -14,7 +14,7 @@ uses
   Pit.WorkTree;
 
 type
-  TOperation = (None, Merging, CherryPicking, Reverting, Rebasing);
+  TOperation = (None, Merging, CherryPicking, Reverting, Rebasing, ApplyingMail);
 
   TStatus = class(TRefObject)
   private
@@ -79,6 +79,8 @@ function CurrentOperation(const Repo: TRepo): TOperation;
 begin
   if IsDirectory(Repo.GitPath('rebase-merge')) then
     Result := TOperation.Rebasing
+  else if IsFile(Repo.GitPath('rebase-apply/applying')) then
+    Result := TOperation.ApplyingMail
   else if IsFile(Repo.GitPath('MERGE_HEAD')) then
     Result := TOperation.Merging
   else if IsFile(Repo.GitPath('CHERRY_PICK_HEAD')) then
@@ -363,6 +365,21 @@ begin
       EmitLine('  (use "git ' + Name + ' --abort" to cancel the ' + Name + ' operation)');
       EmitLine('');
     end;
+    TOperation.ApplyingMail:
+    begin
+      EmitLine('You are in the middle of an am session.');
+      // The patch is empty when the mail had none
+      if IsFile(FRepo.GitPath('rebase-apply/patch')) and
+          (StateOf(FRepo.GitPath('rebase-apply/patch')).Size = 0) then
+        EmitLine('The current patch is empty.');
+      if Length(Unmerged) > 0 then
+        EmitLine('  (fix conflicts and then run "git am --continue")')
+      else
+        EmitLine('  (fix conflicts and then run "git am --continue")');
+      EmitLine('  (use "git am --skip" to skip this patch)');
+      EmitLine('  (use "git am --abort" to restore the original branch)');
+      EmitLine('');
+    end;
     TOperation.Rebasing:
     begin
       var Folder := FRepo.GitPath('rebase-merge');
@@ -453,7 +470,8 @@ procedure TStatus.ShowLong(ForCommit: Boolean);
 begin
   Header(ForCommit);
   var IsInitial := FRepo.HeadCommit.IsZero;
-  var IsPlain := CurrentOperation(FRepo) in [TOperation.None, TOperation.Rebasing];
+  var IsPlain := CurrentOperation(FRepo) in
+      [TOperation.None, TOperation.Rebasing, TOperation.ApplyingMail];
   var UnstageHint := '  (use "git restore --staged <file>..." to unstage)';
   if IsInitial then
     UnstageHint := '  (use "git rm --cached <file>..." to unstage)';

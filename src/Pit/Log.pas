@@ -1,6 +1,6 @@
 unit Pit.Log;
 
-// The commands log, show and rev-list.
+// The commands log and show.
 
 interface
 
@@ -16,6 +16,7 @@ uses
   Pit.Patch,
   Pit.PathSpec,
   Pit.Repo,
+  Pit.RevWalk,
   System.SysUtils;
 
 procedure RegisterLog;
@@ -81,13 +82,15 @@ type
     function Show(const Commit: TCommit; const Context: TCommitContext): Boolean;
   end;
 
+// `<`, `>`, `=`, `+` or `-` as the options ask for, or #0
+function MarkOf(const Item: TRevItem; const Args: TArgs): Char;
 function MergeStyleOf(const Repo: TRepo; const Args: TArgs; DefaultStyle: TMergeStyle): TMergeStyle;
 
 const
   FormatFlags = ' oneline pretty=? format= abbrev-commit no-abbrev-commit date= relative-date ' +
       'decorate=? no-decorate decorate-refs= decorate-refs-exclude= clear-decorations ' +
       'expand-tabs=? no-expand-tabs use-mailmap|mailmap no-use-mailmap|no-mailmap ' +
-      'show-signature no-show-signature notes no-notes ';
+      'show-signature no-show-signature show-notes|notes=? no-notes ';
 
 function FormatFrom(
   const Repo: TRepo;
@@ -114,13 +117,13 @@ uses
   Pit.DateFormat,
   Pit.Files,
   Pit.History,
+  Pit.NotesStore,
   Pit.Pack,
   Pit.Pager,
   Pit.Refs,
   Pit.Regex,
   Pit.RevArgs,
   Pit.Revisions,
-  Pit.RevWalk,
   System.Generics.Collections;
 
 const
@@ -228,7 +231,20 @@ begin
           raise EPit.CreateFmt('''%s'': not a non-negative integer', [Args.Get('expand-tabs')]);
     'no-expand-tabs': Settings.TabSize := 0;
   end;
-  Settings.ShowNotes := Args.LastOf('notes no-notes') <> 'no-notes';
+  // The later options undo the ones before `--no-notes`
+  var ShowsDefault := (Args.LastOf('oneline pretty format') = '') and not Args.Has('no-notes');
+  var Extra: TArray<string> := [];
+  for var Name in Args.GetSince('notes', 'no-notes') do
+    if Name = '' then
+      ShowsDefault := True
+    else
+    begin
+      if Length(Extra) = 0 then
+        ShowsDefault := ShowsDefault and (Args.Get('notes') = '');
+      Extra := Extra + [Name];
+    end;
+  if ShowsDefault or (Length(Extra) > 0) then
+    Settings.NotesRefs := DisplayedNotesRefs(Repo, ShowsDefault, Extra);
   Settings.ShowSignature := Config.GetBool('log.showsignature', False);
   case Args.LastOf('show-signature no-show-signature') of
     'show-signature':
@@ -810,20 +826,19 @@ begin
   var Args := TArgs.Create(Context.Arguments, LogFlags);
   var Repo := Context.Repo;
   StartPager(Repo.Config, 'log');
-  var Names: TArray<string>;
-  var Paths: TArray<string>;
-  SplitArguments(Repo, Args, Names, Paths);
-  if (Length(Names) = 0) and not HasGroups(Args) then
+  var Input := TRevInput.Create(Repo, Args);
+  if Input.IsEmpty then
   begin
     if Repo.HeadCommit.IsZero then
       raise EPit.CreateFmt(
         'your current branch ''%s'' does not have any commits yet',
         [ShortRefName(Repo.Refs.HeadBranch)]
       );
-    Names := ['HEAD'];
+    Input.AddName('HEAD');
   end;
+  var Paths := Input.Paths;
   var Spec := TPathSpec.Create(Repo, Paths);
-  var Walk := ParseRevOptions(Repo, Args, Names, Spec);
+  var Walk := ParseRevOptions(Repo, Args, Input, Spec);
   var Writer := TCommitWriter.Create(Repo);
   Writer.Options := ParseShowOptions(Repo, Args);
   if IsRaw and not Writer.Options.HasAny then
@@ -869,7 +884,7 @@ begin
   Result := 0;
   if Args.Has('walk-reflogs') then
   begin
-    ShowReflogs(Repo, Args, Names, Walk, Writer);
+    ShowReflogs(Repo, Args, Input.Names, Walk, Writer);
     Exit;
   end;
   var ShowsGraph := Args.LastOf('graph no-graph') = 'graph';
@@ -931,226 +946,19 @@ begin
   Result := RunLogWith(Context, True);
 end;
 
-// The lines of `--objects`: tags that were named, then trees and files in the order in which the
-// commits show them first
-function ObjectsOf(
-  const Repo: TRepo;
-  const Names: TArray<string>;
-  const Commits: TArray<TCommit>;
-  const Hidden: TArray<TOid>;
-  const Spec: TPathSpec
-): TArray<string>;
-begin
-  var Lines := TVec<string>.Create;
-  var Seen := THashSet<TOid>.Create;
-  try
-    var AddTree: TProc<TOid, string, Boolean> := nil;
-    AddTree :=
-        procedure(Id: TOid; Path: string; IsShown: Boolean)
-        begin
-          if not Seen.Add(Id) then
-            Exit;
-          if IsShown then
-            Lines.Add(Id.ToHex + ' ' + Path);
-          for var Entry in Repo.Objects.ReadTree(Id) do
-          begin
-            var Below := JoinPath(Path, Entry.Name);
-            if Entry.IsTree then
-            begin
-              if not IsShown or Spec.IsEmpty or Spec.CanMatchBelow(Below) then
-                AddTree(Entry.Id, Below, IsShown);
-            end
-            else if (Entry.Mode <> ModeSubmodule) and
-                (not IsShown or Spec.IsEmpty or Spec.Matches(Below)) and Seen.Add(Entry.Id) and
-                IsShown then
-              Lines.Add(Entry.Id.ToHex + ' ' + Below);
-          end;
-        end;
-    for var Name in Names do
-    begin
-      var Id: TOid;
-      if TryResolve(Repo, Name, Id) and (Repo.Objects.Read(Id).Kind = TObjectKind.Tag) and
-          Seen.Add(Id) then
-        Lines.Add(Id.ToHex + ' ' + Repo.Objects.ReadTag(Id).Name);
-    end;
-    if Length(Hidden) > 0 then
-    begin
-      // What the commits at the border have is known to the reader of the list
-      var Border := THashSet<TOid>.Create;
-      var Reached := Reachable(Repo.Objects, Hidden);
-      try
-        for var Id in Hidden do
-          Border.Add(Id);
-        for var Commit in Commits do
-          for var Parent in Commit.Parents do
-            if Reached.Contains(Parent) then
-              Border.Add(Parent);
-        for var Id in Border.ToArray do
-          AddTree(Repo.Objects.ReadCommit(Id).Tree, '', False);
-      finally
-        Border.Free;
-        Reached.Free;
-      end;
-    end;
-    for var Commit in Commits do
-      AddTree(Commit.Tree, '', True);
-    Result := Lines.ToArray;
-  finally
-    Seen.Free;
-  end;
-end;
-
-function RunRevList(const Context: TContext): Integer;
-begin
-  var Args := TArgs.Create(
-    Context.Arguments,
-    LogFlags + ' objects count timestamp commit-header no-commit-header'
-  );
-  var Repo := Context.Repo;
-  var Names: TArray<string>;
-  var Paths: TArray<string>;
-  SplitArguments(Repo, Args, Names, Paths);
-  if (Length(Names) = 0) and not HasGroups(Args) then
-    raise EPit.CreateError('usage: pit rev-list [<options>] <commit>... [--] [<path>...]', 129);
-  var Spec := TPathSpec.Create(Repo, Paths);
-  var Walk := ParseRevOptions(Repo, Args, Names, Spec);
-  var ShowsGraph := Args.LastOf('graph no-graph') = 'graph';
-  var Graph: TGraph := nil;
-  if ShowsGraph then
-  begin
-    Graph := TGraph.Create([]);
-    Walk.Graph := True;
-    Walk.Rewrite := True;
-    if Walk.Order = TRevOrder.ByDate then
-      Walk.Order := TRevOrder.Topological;
-  end;
-  var Format: TCommitFormat := nil;
-  var Options := ParseShowOptions(Repo, Args);
-  if Args.LastOf('oneline pretty format') <> '' then
-    Format := FormatFrom(Repo, Args, Options);
-  var IsQuiet := Args.Has('quiet');
-  var Found := TVec<TCommit>.Create;
-  var Lefts := 0;
-  var Rights := 0;
-  var Copies := 0;
-  var IdText: TFunc<TOid, string> :=
-      function(Id: TOid): string
-      begin
-        if not Args.Has('abbrev-commit') then
-          Result := Id.ToHex
-        else if Options.AbbrevSize > 0 then
-          Result := Repo.Objects.Abbreviate(Id, Options.AbbrevSize)
-        else
-          Result := Repo.Objects.Abbreviate(Id);
-      end;
-  WalkRevisions(
-    Repo,
-    Walk,
-    function(Item: TRevItem): Boolean
-    begin
-      Result := True;
-      Found.Add(Item.Commit);
-      if Item.IsCopy and Args.Has('cherry-mark') then
-        Inc(Copies)
-      else if Item.IsLeft then
-        Inc(Lefts)
-      else
-        Inc(Rights);
-      if Args.Has('count') or IsQuiet then
-        Exit;
-      var Mark := MarkOf(Item, Args);
-      var Line := '';
-      if Args.Has('timestamp') then
-        Line := Item.Commit.Time.ToString + ' ';
-      if (Mark <> #0) and not ShowsGraph then
-        Line := Line + Mark;
-      Line := Line + IdText(Item.Commit.Id);
-      if Args.Has('parents') then
-        for var Parent in Item.Parents do
-          Line := Line + ' ' + IdText(Parent);
-      if Args.Has('children') then
-        for var Child in Item.Children do
-          Line := Line + ' ' + IdText(Child);
-      if Format <> nil then
-      begin
-        var Details := TCommitContext.None;
-        if not ShowsGraph then
-          Details.Mark := Mark;
-        var Text := Format.Show(Item.Commit, Details);
-        if Format.IsUser then
-        begin
-          // The template comes after the name
-          if Args.Has('no-commit-header') then
-            Line := Chomp(Text)
-          else
-            Line := 'commit ' + Line + NewLine + Chomp(Text);
-        end
-        else
-        begin
-          Line := Chomp(Text);
-          if Format.IsLong then
-            Line := Line + NewLine;
-        end;
-      end;
-      if Graph = nil then
-      begin
-        EmitLine(Line);
-        Exit;
-      end;
-      var Dot := '*';
-      if Mark = '-' then
-        Dot := 'o'
-      else if Mark <> #0 then
-        Dot := Mark;
-      Graph.Next(Item.Commit.Id, Item.Drawn, Dot);
-      while not Graph.IsAtCommit do
-        EmitLine(Graph.NextLine);
-      for var Part in Line.Split([NewLine]) do
-        EmitLine(Graph.NextLine + Part);
-      while not Graph.IsDone do
-        EmitLine(Graph.NextLine);
-    end
-  );
-  Result := 0;
-  var Objects: TArray<string> := [];
-  if Args.Has('objects') then
-    Objects := ObjectsOf(Repo, Names, Found.ToArray, Walk.Hidden, Spec);
-  if Args.Has('count') then
-  begin
-    if Args.Has('left-right') then
-    begin
-      var Line := Lefts.ToString + #9 + Rights.ToString;
-      if Args.Has('cherry-mark') then
-        Line := Line + #9 + Copies.ToString;
-      EmitLine(Line);
-    end
-    else if Args.Has('cherry-mark') then
-      EmitLine((Lefts + Rights).ToString + #9 + Copies.ToString)
-    else
-      EmitLine((Found.Count + Length(Objects)).ToString);
-    Exit;
-  end;
-  if not IsQuiet then
-    for var Line in Objects do
-      EmitLine(Line);
-end;
-
 function RunShow(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, LogFlags);
   var Repo := Context.Repo;
   StartPager(Repo.Config, 'show');
-  var Names: TArray<string>;
-  var Paths: TArray<string>;
-  SplitArguments(Repo, Args, Names, Paths);
-  var Spec := TPathSpec.Create(Repo, Paths);
+  var Input := TRevInput.Create(Repo, Args);
+  if Length(Input.Names) = 0 then
+    Input.AddName('HEAD');
+  var Names := Input.Names;
+  var Spec := TPathSpec.Create(Repo, Input.Paths);
   var HasRange := False;
   for var Name in Names do
     HasRange := HasRange or Name.Contains('..') or Name.StartsWith('^');
-  for var Item in GroupRefs(Repo, Args) do
-    Names := Names + [Item.Name];
-  if Length(Names) = 0 then
-    Names := ['HEAD'];
   var Options := ParseShowOptions(Repo, Args);
   if not Options.HasAny and not Args.Has('no-patch') then
     Options.Patch := True;
@@ -1173,7 +981,7 @@ begin
       end;
   if HasRange then
   begin
-    WalkRevisions(Repo, ParseRevOptions(Repo, Args, Names, Spec), ShowCommit);
+    WalkRevisions(Repo, ParseRevOptions(Repo, Args, Input, Spec), ShowCommit);
     Exit;
   end;
   var IsFirst := True;
@@ -1238,7 +1046,6 @@ procedure RegisterLog;
 begin
   RegisterCommand('log', 'Show the history', RunLog);
   RegisterCommand('show', 'Show objects with their changes', RunShow);
-  RegisterCommand('rev-list', 'List the names of commits', RunRevList);
   RegisterCommand('whatchanged', 'Show the history with the files that changed', RunWhatChanged);
 end;
 

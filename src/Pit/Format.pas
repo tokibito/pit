@@ -8,7 +8,8 @@ uses
   Pit.Base,
   Pit.Color,
   Pit.DateFormat,
-  Pit.Mailmap,
+  Pit.MailMap,
+  Pit.NotesStore,
   Pit.Objects,
   Pit.Oid,
   Pit.Repo,
@@ -40,8 +41,10 @@ type
     UseMailmap: Boolean;
     // -1 for the default of the format
     TabSize: Integer;
-    // For NotesText and SignatureText
-    ShowNotes, ShowSignature: Boolean;
+    // The references of the notes to show after the message
+    NotesRefs: TArray<string>;
+    // For SignatureText
+    ShowSignature: Boolean;
     class function Default: TFormatOptions; static;
   end;
 
@@ -70,9 +73,13 @@ type
     FTemplate: string;
     FSeparated: Boolean;
     FMailmap: TMailmap;
+    // For `%aN`, also when the names are not to be replaced
+    FAllNames: TMailMap;
+    FNotes: TNotesReader;
     FNames: TDictionary<TOid, TArray<TDecoration>>;
     procedure Init(const ARepo: TRepo; const Options: TFormatOptions);
     procedure LoadNames;
+    function NotesReader: TNotesReader;
     function GetDates: TDateMode;
     function IsDecorated(const Name: string): Boolean;
     function DateText(const Ident: string): string;
@@ -130,23 +137,20 @@ var
   SignatureField: TCommitField = nil;
   // What is shown before the headers for `--show-signature`, with line breaks. Field is not used
   SignatureText: TCommitField = nil;
-  // The notes of a commit with line breaks. Field is `N` for `%N`, or #0 for the part after the
-  // message with its heading
-  NotesText: TCommitField = nil;
 
 // The message with trailing spaces and extra empty lines removed (git-stripspace)
 function CleanMessage(const Text: string; StripComments: Boolean = False): string;
-function IndentText(const Text, Indent: string): string;
 // The message without its subject
 function BodyOf(const Message: string): string;
 
 implementation
 
 uses
+  Pit.Describe,
   Pit.Pack,
   Pit.Refs,
   Pit.TextWidth,
-  Pit.Trailers,
+  Pit.TrailerText,
   Pit.Wild,
   System.SysUtils;
 
@@ -174,20 +178,12 @@ begin
   Result := string.Join(NewLine, Lines.ToArray) + NewLine;
 end;
 
-function IndentText(const Text, Indent: string): string;
-begin
-  if Text = '' then
-    Exit('');
-  Result := Indent + Chomp(Text).Replace(NewLine, NewLine + Indent) + NewLine;
-end;
-
 class function TFormatOptions.Default: TFormatOptions;
 begin
   Result := System.Default(TFormatOptions);
   Result.Name := 'medium';
   Result.Decorate := 'no';
   Result.TabSize := -1;
-  Result.ShowNotes := True;
 end;
 
 class function TCommitContext.None: TCommitContext;
@@ -493,6 +489,18 @@ begin
   Result := Result.TrimRight(['.', '-']);
 end;
 
+function TCommitFormat.NotesReader: TNotesReader;
+begin
+  if FNotes = nil then
+  begin
+    var Refs := FOptions.NotesRefs;
+    if Length(Refs) = 0 then
+      Refs := DisplayedNotesRefs(FRepo, True, []);
+    FNotes := TNotesReader.Create(FRepo, Refs);
+  end;
+  Result := FNotes;
+end;
+
 function TCommitFormat.IdentPart(const Ident: string; Part: Char; out Text: string): Boolean;
 begin
   var Name: string;
@@ -502,7 +510,9 @@ begin
   SplitIdent(Ident, Name, Email, Time, Zone);
   if CharInSet(Part, ['N', 'E', 'L']) then
   begin
-    TMailmap.Create(FRepo).Map(Name, Email);
+    if FAllNames = nil then
+      FAllNames := TMailMap.Create(FRepo);
+    FAllNames.Map(Name, Email);
     Part := Chr(Ord(Part) + 32);
   end;
   Result := True;
@@ -734,9 +744,7 @@ begin
         if Line.StartsWith('encoding ') then
           Text := Line.Substring(9);
     'S': Text := Details.Source;
-    'N':
-      if Assigned(NotesText) then
-        Text := NotesText(FRepo, Commit, 'N');
+    'N': Text := NotesReader.Plain(Commit.Id);
     'd', 'D':
       if C = 'D' then
         Text := ExpandDecoration(Commit, 'prefix=,suffix=')
@@ -816,6 +824,7 @@ begin
       Result := False;
       if Stop >= 0 then
       begin
+        var Unknown: string;
         var Name := Copy(FTemplate, At, Stop - At + 1);
         var Colon := Name.IndexOf(':');
         if Colon >= 0 then
@@ -824,7 +833,19 @@ begin
           Name := Name.Substring(0, Colon);
         end;
         if Name = 'trailers' then
-          Result := ExpandTrailers(Commit.Message, Options, Text)
+          Result := ExpandTrailers(Commit.Message, Options, Text, Unknown)
+        else if Name = 'describe' then
+        begin
+          var Describing: TDescribeOptions;
+          Result := TDescribeOptions.TryParse(Options, Describing, Unknown);
+          if Result then
+            try
+              Text := DescribeOf(FRepo, Commit.Id, Describing);
+            except
+              on EPit do
+                Text := '';
+            end;
+        end
         else if Name = 'decorate' then
         begin
           Text := ExpandDecoration(Commit, Options);
@@ -1174,8 +1195,8 @@ begin
   else if Commit.Message.Trim <> '' then
     Result := Result +
         IndentText(ExpandTabs(MessageOf(Commit).TrimRight([#10, ' ', #9])) + NewLine, '    ');
-  if FOptions.ShowNotes and Assigned(NotesText) and (FName <> 'short') then
-    Result := Result + NotesText(FRepo, Commit, #0);
+  if (Length(FOptions.NotesRefs) > 0) and (FName <> 'short') then
+    Result := Result + NotesReader.Describe(Commit.Id);
 end;
 
 end.

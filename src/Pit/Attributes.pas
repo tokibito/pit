@@ -104,6 +104,7 @@ uses
   Pit.Command,
   Pit.Config,
   Pit.Files,
+  Pit.Input,
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
@@ -693,8 +694,37 @@ begin
   Result := 0;
 end;
 
+// Whether a path meets the conditions of `:(attr:...)`, which are separated by spaces
+function PathHasAttributes(const Repo: TRepo; const Path, Attributes: string): Boolean;
+begin
+  Result := True;
+  for var Item in Attributes.Split([' ']) do
+  begin
+    if Item = '' then
+      Continue;
+    var Name := Item.TrimLeft(['-', '!']);
+    var Wanted := TAttributeState.IsSet;
+    var Value := '';
+    if Item.StartsWith('-') then
+      Wanted := TAttributeState.IsUnset
+    else if Item.StartsWith('!') then
+      Wanted := TAttributeState.Unspecified
+    else if Item.Contains('=') then
+    begin
+      Name := Item.Substring(0, Item.IndexOf('='));
+      Value := Item.Substring(Length(Name) + 1);
+      Wanted := TAttributeState.HasValue;
+    end;
+    if not IsAttributeName(Name) then
+      raise EPit.CreateFmt('invalid attribute name %s', [Name]);
+    var Found := AttributesOf(Repo).Get(Path, Name);
+    Result := Result and (Found.State = Wanted) and (Found.Value = Value);
+  end;
+end;
+
 procedure RegisterAttributes;
 begin
+  MatchAttributes := PathHasAttributes;
   RegisterCommand('check-attr', 'Show the attributes of paths', RunCheckAttr);
 end;
 

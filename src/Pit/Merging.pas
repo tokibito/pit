@@ -6,6 +6,7 @@ interface
 
 uses
   Pit.Command,
+  Pit.CommitPatch,
   Pit.Oid,
   Pit.Repo;
 
@@ -39,7 +40,6 @@ uses
   Pit.Output,
   Pit.Pack,
   Pit.Patch,
-  Pit.PatchId,
   Pit.Refs,
   Pit.Revisions,
   Pit.Status,
@@ -922,17 +922,18 @@ begin
   Walk.Order := TWalkOrder.Topological;
   Walk.Reversed := True;
   var Mine := WalkCommits(Repo.Objects, [Head], [Upstream], Walk);
-  var Known := THashSet<string>.Create;
+  var Known := THashSet<TOid>.Create;
   try
     for var Commit in WalkCommits(Repo.Objects, [Upstream], [Head], Walk) do
       if Length(Commit.Parents) < 2 then
-        Known.Add(PatchId(Repo, Commit));
+        Known.Add(PatchIdOf(Repo, Commit));
     Result := [];
     for var Commit in Mine do
     begin
       if Length(Commit.Parents) > 1 then
         Continue;
-      if (Known.Count > 0) and Known.Contains(PatchId(Repo, Commit)) then
+      if (Known.Count > 0) and Known.Contains(PatchIdOf(Repo, Commit)) and
+          not PatchIdOf(Repo, Commit).IsZero then
       begin
         Note('warning: skipped previously applied commit ' + Repo.Objects.Abbreviate(Commit.Id));
         Continue;

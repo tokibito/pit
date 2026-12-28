@@ -1,0 +1,540 @@
+unit Pit.RevList;
+
+// Lists commits and what belongs to them for scripts (git-rev-list).
+
+interface
+
+procedure RegisterRevList;
+
+implementation
+
+uses
+  Pit.Base,
+  Pit.Command,
+  Pit.DiffOptions,
+  Pit.Files,
+  Pit.Format,
+  Pit.Graph,
+  Pit.History,
+  Pit.Log,
+  Pit.Objects,
+  Pit.Oid,
+  Pit.Output,
+  Pit.Pack,
+  Pit.PathSpec,
+  Pit.Repo,
+  Pit.RevArgs,
+  Pit.RevWalk,
+  System.Generics.Collections,
+  System.Math,
+  System.SysUtils;
+
+type
+  TRevLister = class(TRefObject)
+  private
+    FRepo: TRepo;
+    FArgs: TArgs;
+    FInput: TRevInput;
+    FSpec: TPathSpec;
+    FFormat: TCommitFormat;
+    // nil without --graph
+    FGraph: TGraph;
+    FAbbrevSize: Integer;
+    // Also lists trees and files
+    FObjects: Boolean;
+    function IdText(const Id: TOid): string;
+    function TextOfItem(const Item: TRevItem): string;
+    procedure ShowOne(const Item: TRevItem);
+    procedure ShowCounts(const Items: TArray<TRevItem>; Objects: Integer);
+    procedure Bisect(const Commits: TArray<TCommit>);
+    function ObjectsOf(const Commits: TArray<TCommit>; const PerCommit: TProc<Integer>): TArray<
+      string
+    >;
+  public
+    constructor Create(const Context: TContext);
+    function Run: Integer;
+  end;
+
+const
+  RevListFlags = RevFlags + FormatFlags +
+      ' graph no-graph timestamp count quiet header abbrev=? no-abbrev commit-header ' +
+      'no-commit-header objects objects-edge objects-edge-aggressive no-object-names ' +
+      'object-names in-commit-order disk-usage=? use-bitmap-index bisect-vars bisect-all ' +
+      'verify-objects progress= ';
+
+constructor TRevLister.Create(const Context: TContext);
+begin
+  inherited Create;
+  FRepo := Context.Repo;
+  FArgs := TArgs.Create(Context.Arguments, RevListFlags);
+  for var Name in ['objects', 'objects-edge', 'objects-edge-aggressive', 'verify-objects'] do
+    FObjects := FObjects or FArgs.Has(Name);
+  FInput := TRevInput.Create(FRepo, FArgs, FObjects);
+  FSpec := TPathSpec.Create(FRepo, FInput.Paths);
+end;
+
+function TRevLister.IdText(const Id: TOid): string;
+begin
+  if FArgs.LastOf('abbrev-commit oneline no-abbrev-commit').Replace('no-', '') <>
+      FArgs.LastOf('abbrev-commit oneline no-abbrev-commit') then
+    Exit(Id.ToHex);
+  if not FArgs.Has('abbrev-commit') and not FArgs.Has('oneline') then
+    Exit(Id.ToHex);
+  if FAbbrevSize > 0 then
+    Result := FRepo.Objects.Abbreviate(Id, FAbbrevSize)
+  else
+    Result := FRepo.Objects.Abbreviate(Id);
+end;
+
+// Without the last line break
+function TRevLister.TextOfItem(const Item: TRevItem): string;
+begin
+  var Mark := MarkOf(Item, FArgs);
+  Result := '';
+  if FArgs.Has('timestamp') then
+    Result := Item.Commit.Time.ToString + ' ';
+  if (Mark <> #0) and (FGraph = nil) then
+    Result := Result + Mark;
+  Result := Result + IdText(Item.Commit.Id);
+  if FArgs.Has('parents') then
+    for var Parent in Item.Parents do
+      Result := Result + ' ' + IdText(Parent);
+  if FArgs.Has('children') then
+    for var Child in Item.Children do
+      Result := Result + ' ' + IdText(Child);
+  if FArgs.Has('header') then
+  begin
+    var Data := TextOf(FRepo.Objects.Read(Item.Commit.Id).Data);
+    var Body := Data.IndexOf(#10#10);
+    Exit(
+      Result + NewLine + Data.Substring(0, Body + 2) +
+          IndentText(Data.Substring(Body + 2), '    ') + #0
+    );
+  end;
+  if FFormat = nil then
+    Exit;
+  var Details := TCommitContext.None;
+  if FFormat.IsUser then
+  begin
+    // The template comes after the name
+    var Text := Chomp(FFormat.Show(Item.Commit, Details));
+    if FArgs.LastOf('commit-header no-commit-header') = 'no-commit-header' then
+      Exit(Text);
+    Exit('commit ' + Result + NewLine + Text);
+  end;
+  if FFormat.IsOneLine then
+    Exit(Result + ' ' + Item.Commit.Subject);
+  // The formats of the log begin with the line `commit ID`
+  var Text := FFormat.Show(Item.Commit, Details);
+  Text := Text.Substring(Text.IndexOf(NewLine) + 1);
+  if FArgs.LastOf('commit-header no-commit-header') = 'no-commit-header' then
+    Exit(Text);
+  Result := 'commit ' + Result + NewLine + Text;
+end;
+
+procedure TRevLister.ShowOne(const Item: TRevItem);
+begin
+  var Text := TextOfItem(Item);
+  if FGraph = nil then
+  begin
+    Emit(Text);
+    if not FArgs.Has('header') then
+      EmitLine('');
+    Exit;
+  end;
+  var Dot := MarkOf(Item, FArgs);
+  if Dot = '-' then
+    Dot := 'o'
+  else if Dot = #0 then
+    Dot := '*';
+  FGraph.Next(Item.Commit.Id, Item.Drawn, Dot);
+  while not FGraph.IsAtCommit do
+    EmitLine(FGraph.NextLine);
+  for var Part in Text.Split([NewLine]) do
+    EmitLine(FGraph.NextLine + Part);
+  while not FGraph.IsDone do
+    EmitLine(FGraph.NextLine);
+end;
+
+{ --bisect }
+
+// How many steps are left with so many commits
+function BisectSteps(Count: Integer): Integer;
+begin
+  if Count < 3 then
+    Exit(0);
+  Result := 0;
+  var Power := 1;
+  while Power * 2 <= Count do
+  begin
+    Power := Power * 2;
+    Inc(Result);
+  end;
+  if Power >= 3 * (Count - Power) then
+    Dec(Result);
+end;
+
+procedure TRevLister.Bisect(const Commits: TArray<TCommit>);
+begin
+  var Count := Length(Commits);
+  if Count = 0 then
+  begin
+    if FArgs.Has('bisect-vars') then
+      raise EPit.CreateSilent(1);
+    Exit;
+  end;
+  var InSet := TDictionary<TOid, Integer>.Create;
+  var Weights: TArray<Integer> := [];
+  SetLength(Weights, Count);
+  try
+    for var I := 0 to High(Commits) do
+      InSet.AddOrSetValue(Commits[I].Id, I);
+    // What a commit reaches among the others
+    var WeightOf: TFunc<Integer, Integer> :=
+        function(Index: Integer): Integer
+        begin
+          var Seen := THashSet<Integer>.Create;
+          var Pending := TVec<Integer>.Create;
+          Pending.Add(Index);
+          Seen.Add(Index);
+          while Pending.Count > 0 do
+            for var Parent in Commits[Pending.Pop].Parents do
+            begin
+              var At: Integer;
+              if InSet.TryGetValue(Parent, At) and Seen.Add(At) then
+                Pending.Add(At);
+            end;
+          Result := Seen.Count;
+          Seen.Free;
+        end;
+    var Best := -1;
+    var ShowsAll := FArgs.Has('bisect-all');
+    // From old to new, the simple ones first
+    for var Pass := 1 to 3 do
+      for var I := High(Commits) downto 0 do
+      begin
+        if ((Best >= 0) and not ShowsAll) or (Weights[I] > 0) then
+          Continue;
+        var Parents: TArray<Integer> := [];
+        for var Parent in Commits[I].Parents do
+        begin
+          var At: Integer;
+          if InSet.TryGetValue(Parent, At) then
+            Parents := Parents + [At];
+        end;
+        if (Pass = 1) and (Length(Parents) = 0) then
+        begin
+          Weights[I] := 1;
+          Continue;
+        end;
+        if Pass = 1 then
+          Continue;
+        if (Pass = 2) and (Length(Parents) < 2) then
+          Continue;
+        if (Length(Parents) = 1) and (Weights[Parents[0]] > 0) then
+          Weights[I] := Weights[Parents[0]] + 1
+        else
+          Weights[I] := WeightOf(I);
+        if Abs(2 * Weights[I] - Count) <= 1 then
+          Best := I;
+      end;
+    var Distance: TFunc<Integer, Integer> :=
+        function(Index: Integer): Integer
+        begin
+          Result := Min(Weights[Index], Count - Weights[Index]);
+        end;
+    if (Best < 0) or ShowsAll then
+      // The oldest of equally good ones
+      for var I := High(Commits) downto 0 do
+        if (Best < 0) or (Distance(I) > Distance(Best)) then
+          Best := I;
+    if ShowsAll then
+    begin
+      var Keys: TArray<string> := [];
+      for var I := 0 to High(Commits) do
+        Keys := Keys +
+            [PadNumber(MaxInt - Distance(I), 10) + Commits[I].Id.ToHex + PadNumber(I, 10)];
+      TArray.Sort<string>(Keys);
+      // The names of references go with the distance
+      var Names := TCommitFormat.Create(FRepo, 'format:%D', False, False, True);
+      for var Key in Keys do
+      begin
+        var I := StrToInt(Key.Substring(Length(Key) - 10));
+        var Text := Names.Show(Commits[I]);
+        if Text <> '' then
+          Text := Text + ', ';
+        EmitLine(
+          IdText(Commits[I].Id) + ' (' + Text + 'dist=' + Distance(I).ToString + ')'
+        );
+      end;
+    end
+    else if not FArgs.Has('bisect-vars') then
+    begin
+      if (Best >= 0) and not FArgs.Has('quiet') then
+      begin
+        var Item := TRevItem.Create;
+        Item.Commit := Commits[Best];
+        ShowOne(Item);
+      end;
+      Exit;
+    end;
+    if not FArgs.Has('bisect-vars') then
+      Exit;
+    var Name := '';
+    var Good := 0;
+    var Bad := 0;
+    if Best >= 0 then
+    begin
+      Name := Commits[Best].Id.ToHex;
+      Good := Count - Weights[Best] - 1;
+      Bad := Weights[Best] - 1;
+    end;
+    if ShowsAll then
+      EmitLine('------');
+    EmitLine('bisect_rev=''' + Name + '''');
+    EmitLine('bisect_nr=' + Max(Good, Bad).ToString);
+    EmitLine('bisect_good=' + Good.ToString);
+    EmitLine('bisect_bad=' + Bad.ToString);
+    EmitLine('bisect_all=' + Count.ToString);
+    EmitLine('bisect_steps=' + BisectSteps(Count).ToString);
+  finally
+    InSet.Free;
+  end;
+end;
+
+{ --objects }
+
+// The lines of the objects: those that were named, then trees and files in the order in which the
+// commits show them first. PerCommit is told how many there are after each commit.
+function TRevLister.ObjectsOf(
+  const Commits: TArray<TCommit>;
+  const PerCommit: TProc<Integer>
+): TArray<string>;
+begin
+  var Lines := TVec<string>.Create;
+  var Seen := THashSet<TOid>.Create;
+  try
+    var Add: TProc<TOid, string> :=
+        procedure(Id: TOid; Path: string)
+        begin
+          if FArgs.Has('no-object-names') then
+            Lines.Add(Id.ToHex)
+          else
+            Lines.Add(Id.ToHex + ' ' + Path);
+        end;
+    var AddTree: TProc<TOid, string, Boolean> := nil;
+    AddTree :=
+        procedure(Id: TOid; Path: string; IsShown: Boolean)
+        begin
+          if not Seen.Add(Id) then
+            Exit;
+          if IsShown then
+            Add(Id, Path);
+          for var Entry in FRepo.Objects.ReadTree(Id) do
+          begin
+            var Below := JoinPath(Path, Entry.Name);
+            if Entry.IsTree then
+            begin
+              if not IsShown or FSpec.IsEmpty or FSpec.CanMatchBelow(Below) then
+                AddTree(Entry.Id, Below, IsShown);
+            end
+            else if (Entry.Mode <> ModeSubmodule) and
+                (not IsShown or FSpec.IsEmpty or FSpec.Matches(Below)) and Seen.Add(Entry.Id) and
+                IsShown then
+              Add(Entry.Id, Below);
+          end;
+        end;
+    if Length(FInput.Hidden) > 0 then
+    begin
+      // What the commits at the border have is known to the reader of the list
+      var Border := THashSet<TOid>.Create;
+      var Reached := Reachable(FRepo.Objects, FInput.Hidden);
+      try
+        for var Commit in Commits do
+          for var Parent in Commit.Parents do
+            if Reached.Contains(Parent) then
+              Border.Add(Parent);
+        for var Id in Border.ToArray do
+          AddTree(FRepo.Objects.ReadCommit(Id).Tree, '', False);
+      finally
+        Border.Free;
+        Reached.Free;
+      end;
+    end;
+    for var Item in FInput.Objects do
+      if FRepo.Objects.Read(Item.Id).Kind = TObjectKind.Tree then
+        AddTree(Item.Id, Item.Source, True)
+      else if Seen.Add(Item.Id) then
+        Add(Item.Id, Item.Source);
+    for var Commit in Commits do
+    begin
+      AddTree(Commit.Tree, '', True);
+      if Assigned(PerCommit) then
+        PerCommit(Lines.Count);
+    end;
+    Result := Lines.ToArray;
+  finally
+    Seen.Free;
+  end;
+end;
+
+function HumanSize(const Size: Int64): string;
+const
+  Units: array[0..2] of string = ('KiB', 'MiB', 'GiB');
+begin
+  if Size = 1 then
+    Exit('1 byte');
+  if Size < 1024 then
+    Exit(Size.ToString + ' bytes');
+  var Value: Double := Size;
+  var Index := -1;
+  while (Value >= 1024) and (Index < High(Units)) do
+  begin
+    Value := Value / 1024;
+    Inc(Index);
+  end;
+  Result := Format('%.2f', [Value]) + ' ' + Units[Index];
+end;
+
+procedure TRevLister.ShowCounts(const Items: TArray<TRevItem>; Objects: Integer);
+begin
+  var Left := 0;
+  var Right := 0;
+  var Same := 0;
+  var MarksCopies := FArgs.Has('cherry-mark') or FArgs.Has('cherry');
+  for var Item in Items do
+    if Item.IsCopy and MarksCopies then
+      Inc(Same)
+    else if Item.IsLeft then
+      Inc(Left)
+    else
+      Inc(Right);
+  var Line := (Left + Right + Objects).ToString;
+  if FArgs.Has('left-right') then
+    Line := Left.ToString + #9 + Right.ToString;
+  if MarksCopies then
+    Line := Line + #9 + Same.ToString;
+  EmitLine(Line);
+end;
+
+function TRevLister.Run: Integer;
+begin
+  Result := 0;
+  if FInput.IsEmpty and (Length(FInput.Objects) = 0) and not FArgs.Has('ignore-missing') then
+    raise EPit.CreateError('usage: pit rev-list [<options>] <commit>... [--] [<path>...]', 129);
+  var Walk := ParseRevOptions(FRepo, FArgs, FInput, FSpec);
+  var Bisects := FArgs.Has('bisect') or FArgs.Has('bisect-vars') or FArgs.Has('bisect-all');
+  if FArgs.LastOf('graph no-graph') = 'graph' then
+  begin
+    FGraph := TGraph.Create([]);
+    Walk.Graph := True;
+    Walk.Rewrite := True;
+    if Walk.Order = TRevOrder.ByDate then
+      Walk.Order := TRevOrder.Topological;
+  end;
+  var Options := ParseShowOptions(FRepo, FArgs);
+  FAbbrevSize := Options.AbbrevSize;
+  if FArgs.LastOf('oneline pretty format') <> '' then
+    FFormat := FormatFrom(FRepo, FArgs, Options);
+
+  // Everything else needs all commits first
+  var IsPlain := not Bisects and not FObjects and not FArgs.Has('count') and
+      not FArgs.Has('disk-usage') and not FArgs.Has('quiet');
+  var Found := TVec<TRevItem>.Create;
+  WalkRevisions(
+    FRepo,
+    Walk,
+    function(Item: TRevItem): Boolean
+    begin
+      Result := True;
+      if IsPlain then
+        ShowOne(Item)
+      else
+        Found.Add(Item);
+    end
+  );
+  if IsPlain then
+    Exit;
+  var Commits: TArray<TCommit> := [];
+  SetLength(Commits, Found.Count);
+  for var I := 0 to Found.Count - 1 do
+    Commits[I] := Found[I].Commit;
+  if Bisects then
+  begin
+    Bisect(Commits);
+    Exit;
+  end;
+  var Counts: TArray<Integer> := [];
+  var Objects: TArray<string> := [];
+  if FObjects then
+    Objects := ObjectsOf(
+      Commits,
+      procedure(Count: Integer)
+      begin
+        Counts := Counts + [Count];
+      end
+    );
+  if FArgs.Has('disk-usage') then
+  begin
+    var Total: Int64 := 0;
+    for var Commit in Commits do
+      Inc(Total, FRepo.Objects.DiskSize(Commit.Id));
+    for var Line in Objects do
+      Inc(Total, FRepo.Objects.DiskSize(TOid.Parse(Line.Substring(0, HexSize))));
+    case FArgs.Get('disk-usage') of
+      '': EmitLine(Total.ToString);
+      'human': EmitLine(HumanSize(Total));
+    else
+      raise EPit.CreateFmt(
+        'invalid value for ''--disk-usage'': ''%s'', the only allowed format is ''human''',
+        [FArgs.Get('disk-usage')]
+      );
+    end;
+    Exit;
+  end;
+  if FArgs.Has('count') then
+  begin
+    ShowCounts(Found.ToArray, Length(Objects));
+    Exit;
+  end;
+  if FArgs.Has('quiet') then
+    Exit;
+  if FArgs.Has('objects-edge') or FArgs.Has('objects-edge-aggressive') then
+  begin
+    // The hidden commits next to the shown ones
+    var Known := THashSet<TOid>.Create;
+    for var Commit in Commits do
+      Known.Add(Commit.Id);
+    for var Commit in Commits do
+      for var Parent in Commit.Parents do
+        if Known.Add(Parent) then
+          EmitLine('-' + IdText(Parent));
+    Known.Free;
+  end;
+  for var I := 0 to Found.Count - 1 do
+  begin
+    ShowOne(Found[I]);
+    if not FArgs.Has('in-commit-order') then
+      Continue;
+    var First := 0;
+    if I > 0 then
+      First := Counts[I - 1];
+    for var J := First to Counts[I] - 1 do
+      EmitLine(Objects[J]);
+  end;
+  if not FArgs.Has('in-commit-order') then
+    for var Line in Objects do
+      EmitLine(Line);
+end;
+
+function RunRevList(const Context: TContext): Integer;
+begin
+  Result := TRevLister.Create(Context).Run;
+end;
+
+procedure RegisterRevList;
+begin
+  RegisterCommand('rev-list', 'List the names of commits and objects', RunRevList);
+end;
+
+end.

@@ -55,7 +55,9 @@ implementation
 
 uses
   Pit.Dates,
-  Pit.Platform;
+  Pit.Platform,
+  System.Generics.Collections,
+  System.IOUtils;
 
 // Without the characters that would end a part of the identity
 function CleanIdent(const Text: string): string;
@@ -179,18 +181,59 @@ begin
       FileExists(Path + '/HEAD', False);
 end;
 
+// Opens a repository with the work tree GivenTree, the one of core.worktree or DefaultTree
+function OpenWithTree(
+  const GitDir, GivenTree, DefaultTree, Directory: string;
+  const Overrides: TArray<string>
+): TRepo;
+begin
+  var Tree := GivenTree;
+  var IsBare := False;
+  if Tree = '' then
+  begin
+    var Config := TConfig.Create;
+    Config.LoadAll(GitDir + '/config');
+    if Config.Get('core.worktree') <> '' then
+    begin
+      Tree := AbsolutePath(JoinPath(GitDir, SlashPath(Config.Get('core.worktree'))));
+      if not IsDirectory(Tree) then
+        raise EPit.CreateFmt(
+          'cannot chdir to ''%s'': No such file or directory',
+          [Config.Get('core.worktree')]
+        );
+    end
+    else if Config.GetBool('core.bare', False) then
+      IsBare := True
+    else
+      Tree := DefaultTree;
+  end;
+  if IsBare or (Tree = '') then
+    Exit(TRepo.Create(GitDir, '', '', Overrides));
+  // Outside of the tree there is no path from its top
+  var Prefix := '';
+  if Directory.StartsWith(Tree + '/') then
+    Prefix := Directory.Substring(Length(Tree) + 1) + '/';
+  Result := TRepo.Create(GitDir, Tree, Prefix, Overrides);
+  if GivenTree <> '' then
+    Result.FBare := False;
+end;
+
 function FindRepo(const Directory: string; const Overrides: TArray<string>): TRepo;
 begin
+  var GivenTree := EnvVar('GIT_WORK_TREE');
+  if GivenTree <> '' then
+    GivenTree := AbsolutePath(JoinPath(Directory, SlashPath(GivenTree)));
   var Given := EnvVar('GIT_DIR');
   if Given <> '' then
   begin
+    Given := AbsolutePath(JoinPath(Directory, SlashPath(Given)));
+    if IsFile(Given) and ReadText(Given).StartsWith('gitdir: ') then
+      Given := AbsolutePath(JoinPath(ParentOf(Given), ReadText(Given).Trim.Substring(8)));
     if not LooksLikeGitDir(Given) then
-      raise EPit.CreateFmt('not a git repository: ''%s''', [Given]);
-    var Tree := EnvVar('GIT_WORK_TREE');
-    if Tree = '' then
-      Tree := Directory;
-    Exit(TRepo.Create(JoinPath(Directory, Given), Tree, '', Overrides));
+      raise EPit.CreateFmt('not a git repository: ''%s''', [EnvVar('GIT_DIR')]);
+    Exit(OpenWithTree(Given, GivenTree, Directory, Directory, Overrides));
   end;
+  var Ceilings := SlashPath(EnvVar('GIT_CEILING_DIRECTORIES')).Split([TPath.PathSeparator]);
   var Current := Directory;
   while True do
   begin
@@ -203,17 +246,14 @@ begin
         Path := JoinPath(Current, Text.Substring(8));
     end;
     if LooksLikeGitDir(Path) then
-    begin
-      var Prefix := Directory.Substring(Length(Current));
-      if Prefix.StartsWith('/') then
-        Prefix := Prefix.Substring(1);
-      if Prefix <> '' then
-        Prefix := Prefix + '/';
-      Exit(TRepo.Create(Path, Current, Prefix, Overrides));
-    end;
+      Exit(OpenWithTree(Path, GivenTree, Current, Directory, Overrides));
     if LooksLikeGitDir(Current) then
-      Exit(TRepo.Create(Current, '', '', Overrides));
-    if (Current = '/') or (Current = '') or (ParentOf(Current) = Current) then
+      if GivenTree <> '' then
+        Exit(OpenWithTree(Current, GivenTree, '', Directory, Overrides))
+      else
+        Exit(TRepo.Create(Current, '', '', Overrides));
+    if (Current = '/') or (Current = '') or (ParentOf(Current) = Current) or
+        TArray.Contains<string>(Ceilings, ParentOf(Current)) then
       raise EPit.Create('not a git repository (or any of the parent directories): .git');
     Current := ParentOf(Current);
     if Current = '' then

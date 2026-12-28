@@ -6,6 +6,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.Config,
   Pit.Oid,
   Pit.Repo;
 
@@ -29,6 +30,8 @@ type
 function MakeCommit(const Repo: TRepo; const Details: TCommitDetails): TOid;
 // `[main 1234567] subject` and the changed files
 procedure ShowCommitted(const Repo: TRepo; const Id: TOid; ShowDate, IsInitial: Boolean);
+// Opens the editor of the settings for a file, whose name it gets as it is
+procedure RunEditor(const Config: TConfig; const Path: string);
 // Lets the user edit a text in an editor
 function EditText(const Repo: TRepo; const Path, Text: string): string;
 // Removes what an unfinished merge, cherry-pick or revert has left
@@ -119,12 +122,11 @@ begin
     ShowCommitted(Repo, Result, Details.ShowDate, IsInitial);
 end;
 
-function EditText(const Repo: TRepo; const Path, Text: string): string;
+procedure RunEditor(const Config: TConfig; const Path: string);
 begin
-  WriteText(Path, Text);
   var Editor := EnvVar('GIT_EDITOR');
   if Editor = '' then
-    Editor := Repo.Config.Get('core.editor', EnvVar('VISUAL'));
+    Editor := Config.Get('core.editor', EnvVar('VISUAL'));
   if Editor = '' then
     Editor := EnvVar('EDITOR');
   if Editor = '' then
@@ -137,6 +139,12 @@ begin
   var Status := Command.Stdin(TStdio.Inherit).Stdout(TStdio.Inherit).Stderr(TStdio.Inherit).Status;
   if not Status.Success then
     raise EPit.CreateError('There was a problem with the editor ''' + Editor + '''.');
+end;
+
+function EditText(const Repo: TRepo; const Path, Text: string): string;
+begin
+  WriteText(Path, Text);
+  RunEditor(Repo.Config, Path);
   Result := ReadText(Path);
 end;
 

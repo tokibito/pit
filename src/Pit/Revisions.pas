@@ -37,19 +37,35 @@ function TryAddRevision(
 function PreviousBranch(const Repo: TRepo; N: Integer): string;
 // The full name of the upstream of a branch, or an empty string
 function UpstreamOf(const Repo: TRepo; const Branch: string): string;
+// The remote-tracking branch `push` would change, or an empty string
+function PushTargetOf(const Repo: TRepo; const Branch: string): string;
+// The full name of `BRANCH@{upstream}`, `BRANCH@{push}` or `@{-1}`, or an empty string
+function RefOfSuffix(const Repo: TRepo; const Text: string): string;
+// Whether the name fits more than one reference
+function IsAmbiguousRef(const Repo: TRepo; const Text: string): Boolean;
+// The shortest name that still stands for the reference
+function UniqueRefName(const Repo: TRepo; const Name: string): string;
 
 function UnknownRevision(const Text: string): EPit;
 
 implementation
 
 uses
+  Pit.Dates,
   Pit.Files,
   Pit.History,
   Pit.Index,
   Pit.Objects,
+  Pit.Output,
   Pit.PathSpec,
   Pit.Refs,
+  System.Generics.Collections,
+  System.RegularExpressions,
   System.SysUtils;
+
+var
+  // The last name there was a warning about
+  AmbiguousName: string;
 
 function UnknownRevision(const Text: string): EPit;
 begin
@@ -116,6 +132,118 @@ begin
   Result := '';
 end;
 
+// Through the refspecs of a kind: what Name becomes, or an empty string
+function MapRef(const Repo: TRepo; const Key, Name: string): string;
+begin
+  for var Spec in Repo.Config.GetAll(Key) do
+  begin
+    var Parts := Spec.TrimLeft(['+']).Split([':']);
+    if Length(Parts) = 1 then
+      Parts := Parts + [Parts[0]];
+    if Parts[0] = Name then
+      Exit(Parts[1]);
+    if Parts[0].EndsWith('*') and Parts[1].EndsWith('*') then
+    begin
+      var Head := Parts[0].Substring(0, Length(Parts[0]) - 1);
+      if Name.StartsWith(Head) then
+        Exit(Parts[1].Substring(0, Length(Parts[1]) - 1) + Name.Substring(Length(Head)));
+    end;
+  end;
+  Result := '';
+end;
+
+function PushTargetOf(const Repo: TRepo; const Branch: string): string;
+begin
+  var Remote := Repo.Config.Get(
+    'branch.' + Branch + '.pushremote',
+    Repo.Config.Get('remote.pushdefault', Repo.Config.Get('branch.' + Branch + '.remote', 'origin'))
+  );
+  var Full := 'refs/heads/' + Branch;
+  var Target := MapRef(Repo, 'remote.' + Remote + '.push', Full);
+  if Target = '' then
+    case Repo.Config.Get('push.default', 'simple').ToLower of
+      'upstream', 'tracking': Exit(UpstreamOf(Repo, Branch));
+      'nothing': raise EPit.Create('push has no destination (push.default is ''nothing'')');
+      'simple':
+      begin
+        Target := Full;
+        // Only when the upstream has the same name
+        if Remote = Repo.Config.Get('branch.' + Branch + '.remote', 'origin') then
+        begin
+          var Merge := Repo.Config.Get('branch.' + Branch + '.merge');
+          if Merge = '' then
+            Exit('');
+          if Merge <> Full then
+            raise EPit.Create('cannot resolve ''simple'' push to a single destination');
+        end;
+      end;
+    else
+      Target := Full;
+    end;
+  Result := MapRef(Repo, 'remote.' + Remote + '.fetch', Target);
+end;
+
+function RefOfSuffix(const Repo: TRepo; const Text: string): string;
+begin
+  var At := Text.IndexOf('@{');
+  if (At < 0) or not Text.EndsWith('}') then
+    Exit('');
+  var Name := Text.Substring(0, At);
+  var Suffix := Text.Substring(At + 2, Length(Text) - At - 3);
+  if (Name = '') or (Name = 'HEAD') or (Name = '@') then
+    Name := ShortRefName(Repo.Refs.HeadBranch)
+  else
+    Name := ShortRefName(FullRefName(Repo, Name));
+  Result := '';
+  case Suffix.ToLower of
+    'u', 'upstream': Result := UpstreamOf(Repo, Name);
+    'push': Result := PushTargetOf(Repo, Name);
+  else
+    if (At = 0) and Suffix.StartsWith('-') and IsDigits(Suffix.Substring(1)) then
+    begin
+      var Previous := PreviousBranch(Repo, StrToInt(Suffix.Substring(1)));
+      if Previous <> '' then
+        Result := FullRefName(Repo, Previous);
+    end;
+  end;
+end;
+
+function IsAmbiguousRef(const Repo: TRepo; const Text: string): Boolean;
+begin
+  var Count := 0;
+  if IsValidRefName(Text) then
+    for var Pattern in SearchOrder do
+      if ((Pattern <> '%s') or Text.StartsWith('refs/') or (Text = Text.ToUpper)) and
+          Repo.Refs.Exists(Format(Pattern, [Text])) then
+        Inc(Count);
+  Result := Count > 1;
+end;
+
+function UniqueRefName(const Repo: TRepo; const Name: string): string;
+begin
+  Result := Name;
+  // Refs that would be found first under the short name make it ambiguous
+  for var I := High(SearchOrder) downto 1 do
+  begin
+    var Pattern := SearchOrder[I];
+    var Head := Pattern.Substring(0, Pattern.IndexOf('%'));
+    var Tail := Pattern.Substring(Pattern.IndexOf('%') + 2);
+    if not Name.StartsWith(Head) or not Name.EndsWith(Tail) or
+        (Length(Name) <= Length(Head) + Length(Tail)) then
+      Continue;
+    var Short := Name.Substring(Length(Head), Length(Name) - Length(Head) - Length(Tail));
+    var IsUnique := True;
+    for var J := 0 to High(SearchOrder) do
+      if J <> I then
+      begin
+        var Other := Format(SearchOrder[J], [Short]);
+        IsUnique := IsUnique and not ((Other <> Name) and Repo.Refs.Exists(Other));
+      end;
+    if IsUnique then
+      Exit(Short);
+  end;
+end;
+
 function FullRefName(const Repo: TRepo; const Text: string): string;
 begin
   Result := '';
@@ -141,7 +269,16 @@ begin
     Exit(True);
   var Name := FullRefName(Repo, Text);
   if (Name <> '') and Repo.Refs.TryRead(Name, Id) then
+  begin
+    if (Text <> 'HEAD') and (Text <> AmbiguousName) and IsAmbiguousRef(Repo, Text) and
+        Repo.Config.GetBool('core.warnambiguousrefs', True) then
+    begin
+      // Once is enough
+      AmbiguousName := Text;
+      Note('warning: refname ''' + Text + ''' is ambiguous.');
+    end;
     Exit(True);
+  end;
   if IsHex(Text) then
   begin
     var Found := Repo.Objects.FindByPrefix(Text);
@@ -177,23 +314,136 @@ begin
   Result := False;
 end;
 
+// `NAME@{DATE}`: the value at that time
+function ResolveAtTime(const Repo: TRepo; const Name, Date: string; out Id: TOid): Boolean;
+begin
+  Id := TOid.Zero;
+  var Full := Name;
+  if Name = '' then
+  begin
+    Full := Repo.Refs.HeadBranch;
+    if Full = '' then
+      Full := 'HEAD';
+  end
+  else
+    Full := FullRefName(Repo, Name);
+  if Full = '' then
+    Exit(False);
+  var Wanted: Int64 := 0;
+  try
+    Wanted := Int64.Parse(ParseDate(Date).Split([' '])[0]);
+  except
+    on EPit do
+      Exit(False);
+  end;
+  var Entries := Repo.Refs.ReadLog(Full);
+  if Length(Entries) = 0 then
+    Exit(False);
+  for var I := High(Entries) downto 0 do
+  begin
+    var Who: string;
+    var Email: string;
+    var Time: Int64;
+    var Zone: string;
+    SplitIdent(Entries[I].Who, Who, Email, Time, Zone);
+    if Time <= Wanted then
+    begin
+      Id := Entries[I].NewId;
+      Exit(True);
+    end;
+    if I = 0 then
+    begin
+      Note(
+        'warning: log for ''' + Name + ''' only goes back to ' + FormatDefaultDate(Time, Zone)
+      );
+      Id := Entries[0].OldId;
+      if Id.IsZero then
+        Id := Entries[0].NewId;
+    end;
+  end;
+  Result := True;
+end;
+
+// The youngest commit from the tips on whose message matches. `!-` in front turns it around.
+function FindMessage(
+  const Repo: TRepo;
+  const Tips: TArray<TOid>;
+  const Pattern: string;
+  out Id: TOid
+): Boolean;
+begin
+  Id := TOid.Zero;
+  var Text := Pattern;
+  var IsNegated := False;
+  if Text.StartsWith('!') then
+  begin
+    if Text.StartsWith('!-') then
+      IsNegated := True
+    else if not Text.StartsWith('!!') then
+      Exit(False);
+    Text := Text.Substring(1 + Ord(IsNegated));
+  end;
+  var Expression: TRegEx;
+  try
+    Expression := TRegEx.Create(Text, [TRegExOption.roMultiLine]);
+  except
+    on Exception do
+      Exit(False);
+  end;
+  var Queue := TCommitQueue.Create;
+  var Seen := THashSet<TOid>.Create;
+  try
+    for var Tip in Tips do
+      if Seen.Add(Tip) then
+        Queue.Push(Repo.Objects.ReadCommit(Tip));
+    while Queue.Count > 0 do
+    begin
+      var Commit := Queue.Pop;
+      if Expression.IsMatch(Commit.Message) <> IsNegated then
+      begin
+        Id := Commit.Id;
+        Exit(True);
+      end;
+      for var Parent in Commit.Parents do
+        if Seen.Add(Parent) then
+          Queue.Push(Repo.Objects.ReadCommit(Parent));
+    end;
+  finally
+    Seen.Free;
+  end;
+  Result := False;
+end;
+
 // `NAME@{...}`. Suffix is what is between the braces
 function ResolveAt(const Repo: TRepo; const Name, Suffix: string; out Id: TOid): Boolean;
 begin
   Id := TOid.Zero;
   var Number: Integer;
-  if (Suffix.ToLower = 'u') or (Suffix.ToLower = 'upstream') then
+  var IsPush := Suffix.ToLower = 'push';
+  if IsPush or (Suffix.ToLower = 'u') or (Suffix.ToLower = 'upstream') then
   begin
     var Branch := Name;
-    if (Branch = '') or (Branch = 'HEAD') then
+    if (Branch = '') or (Branch = 'HEAD') or (Branch = '@') then
+    begin
       Branch := ShortRefName(Repo.Refs.HeadBranch);
+      if Branch = '' then
+        raise EPit.Create('HEAD does not point to a branch');
+    end
+    else if not Repo.Refs.Exists('refs/heads/' + Branch) then
+      raise EPit.CreateFmt('no such branch: ''%s''', [Branch]);
+    if IsPush then
+    begin
+      var Target := PushTargetOf(Repo, Branch);
+      if Target <> '' then
+        Exit(Repo.Refs.TryRead(Target, Id));
+    end;
     var Upstream := UpstreamOf(Repo, Branch);
     if Upstream = '' then
       raise EPit.CreateFmt('no upstream configured for branch ''%s''', [Branch]);
     Exit(Repo.Refs.TryRead(Upstream, Id));
   end;
   if not TryStrToInt(Suffix, Number) then
-    Exit(False);
+    Exit(ResolveAtTime(Repo, Name, Suffix, Id));
   if (Number < 0) and (Name = '') then
   begin
     var Branch := PreviousBranch(Repo, -Number);
@@ -283,6 +533,19 @@ begin
   Id := TOid.Zero;
   if Text = '' then
     Exit(False);
+  if Text.StartsWith(':/') then
+  begin
+    var Tips: TArray<TOid> := [];
+    if not Repo.HeadCommit.IsZero then
+      Tips := [Repo.HeadCommit];
+    for var Item in Repo.Refs.List do
+    begin
+      var Tip: TOid;
+      if Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Tip) then
+        Tips := Tips + [Tip];
+    end;
+    Exit(FindMessage(Repo, Tips, Text.Substring(2), Id));
+  end;
   // `:path` and `:N:path` are in the index
   if Text.StartsWith(':') and not Text.StartsWith(':/') then
   begin
@@ -303,7 +566,15 @@ begin
       Id := Entry.Id;
     Exit;
   end;
+  // Not one in braces
   var Colon := Text.IndexOf(':');
+  var Brace := Text.IndexOf('{');
+  while (Colon > 0) and (Brace >= 0) and (Brace < Colon) and (Text.IndexOf('}', Brace) > Colon) do
+  begin
+    var Close := Text.IndexOf('}', Brace);
+    Colon := Text.IndexOf(':', Close);
+    Brace := Text.IndexOf('{', Close);
+  end;
   if Colon > 0 then
   begin
     var Tree: TOid;
@@ -358,6 +629,14 @@ begin
         At := Close + 2;
         if KindName = 'object' then
           Continue;
+        if KindName.StartsWith('/') then
+        begin
+          if not Repo.Objects.TryPeel(Id, TObjectKind.Commit, Id) then
+            Exit(False);
+          if (KindName <> '/') and not FindMessage(Repo, [Id], KindName.Substring(1), Id) then
+            Exit(False);
+          Continue;
+        end;
         var Kind := KindFromName(KindName);
         if (Kind = TObjectKind.Unknown) and (KindName <> '') then
           Exit(False);
@@ -440,6 +719,36 @@ begin
       Exit(False);
     Revisions.Hidden := Revisions.Hidden + [Id];
     Revisions.Shown := Revisions.Shown + [Other];
+    Exit(True);
+  end;
+  // All parents, a commit without them, and a commit without the history of one parent
+  for var Suffix in ['^@', '^!', '^-'] do
+  begin
+    var At := Text.LastIndexOf(Suffix);
+    if At <= 0 then
+      Continue;
+    var Rest := Text.Substring(At + 2);
+    var Number := 1;
+    if (Rest <> '') and ((Suffix <> '^-') or not TryStrToInt(Rest, Number)) then
+      Continue;
+    if not TryResolveCommit(Repo, Text.Substring(0, At).TrimLeft(['^']), Id) then
+      Exit(False);
+    var Parents := Repo.Objects.ReadCommit(Id).Parents;
+    if Suffix = '^@' then
+    begin
+      if Text.StartsWith('^') then
+        Revisions.Hidden := Revisions.Hidden + Parents
+      else
+        Revisions.Shown := Revisions.Shown + Parents;
+      Exit(True);
+    end;
+    if (Suffix = '^-') and (Number > Length(Parents)) then
+      Exit(False);
+    Revisions.Shown := Revisions.Shown + [Id];
+    if Suffix = '^!' then
+      Revisions.Hidden := Revisions.Hidden + Parents
+    else
+      Revisions.Hidden := Revisions.Hidden + [Parents[Number - 1]];
     Exit(True);
   end;
   if Text.StartsWith('^') then

@@ -17,6 +17,7 @@ uses
   Pit.Drivers,
   Pit.Files,
   Pit.Index,
+  Pit.Input,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,

@@ -35,6 +35,8 @@ type
 procedure RegisterCommand(const Name, Summary: string; const Proc: TCommandProc);
 function FindCommand(const Name: string; out Proc: TCommandProc): Boolean;
 function CommandList: string;
+function CommandSummary(const Name: string): string;
+function CommandNames: TArray<string>;
 
 implementation
 
@@ -101,6 +103,22 @@ begin
       Exit(True);
     end;
   Result := False;
+end;
+
+function CommandSummary(const Name: string): string;
+begin
+  Result := '';
+  for var Item in Commands do
+    if Item.Name = Name then
+      Result := Item.Summary;
+end;
+
+function CommandNames: TArray<string>;
+begin
+  Result := [];
+  for var Item in Commands do
+    Result := Result + [Item.Name];
+  TArray.Sort<string>(Result);
 end;
 
 function CommandList: string;

@@ -113,9 +113,9 @@ implementation
 
 uses
   Pit.Changes,
+  Pit.CommitPatch,
   Pit.History,
-  Pit.Pack,
-  Pit.PatchId;
+  Pit.Pack;
 
 class function TRevOptions.Default: TRevOptions;
 begin
@@ -420,7 +420,7 @@ end;
 procedure TWalker.FindCopies;
 begin
   // The commits of both sides by their changes
-  var Known := TDictionary<string, TArray<TRevItem>>.Create;
+  var Known := TDictionary<TOid, TArray<TRevItem>>.Create;
   try
     var Lefts := 0;
     var Rights := 0;
@@ -435,7 +435,10 @@ begin
     begin
       if Length(Item.Commit.Parents) > 1 then
         Continue;
-      var Name := PatchId(FRepo, Item.Commit);
+      var Name := PatchIdOf(FRepo, Item.Commit);
+      // Nothing has changed
+      if Name.IsZero then
+        Continue;
       var Old: TArray<TRevItem>;
       if not Known.TryGetValue(Name, Old) then
         Old := [];

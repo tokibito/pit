@@ -1,23 +1,30 @@
-unit Pit.Trailers;
+unit Pit.TrailerText;
 
-// The `Key: value` lines at the end of a message (git-interpret-trailers), and `%(trailers)`.
+// The lines `Name: value` at the end of messages (git-interpret-trailers), and `%(trailers)`.
 
 interface
 
 type
   TTrailer = record
-    // Empty for a line that is no trailer
-    Key: string;
-    // With the line breaks of a folded value
+    Name: string;
+    // In one line
     Value: string;
-    // As it is in the message
+    // With the line breaks it has in the message
+    Folded: string;
+    // The lines as they are in the message
     Text: string;
   end;
 
+// The trailers of a message, or none when its last part has other text
 function TrailersOf(const Message: string): TArray<TTrailer>;
+// The message with the trailer at its end, unless it is the last one already
+function AddTrailer(const Message, Line: string): string;
 
-// What `%(trailers:OPTIONS)` stands for. False when the options are not known
-function ExpandTrailers(const Message, Options: string; out Text: string): Boolean;
+// What `%(trailers:OPTIONS)` stands for. False when an option is not known, which is in Unknown
+function ExpandTrailers(
+  const Message, Options: string;
+  out Text, Unknown: string
+): Boolean;
 
 implementation
 
@@ -26,74 +33,96 @@ uses
   Pit.Config,
   System.SysUtils;
 
-function KeyEnd(const Line: string): Integer;
+// The length of the name of a trailer, or 0
+function NameLength(const Line: string): Integer;
 begin
   Result := 0;
-  for var I := 1 to Length(Line) do
+  while (Result < Length(Line)) and
+      CharInSet(Line[Result + 1], ['A'..'Z', 'a'..'z', '0'..'9', '-']) do
+    Inc(Result);
+  var Stop := Result;
+  while (Stop < Length(Line)) and ((Line[Stop + 1] = ' ') or (Line[Stop + 1] = #9)) do
+    Inc(Stop);
+  if (Stop >= Length(Line)) or (Line[Stop + 1] <> ':') then
+    Result := 0;
+end;
+
+function IsFold(const Line: string): Boolean;
+begin
+  Result := Line.StartsWith(' ') or Line.StartsWith(#9);
+end;
+
+// The last part when it has trailers. Other lines among them have no name
+function LinesOf(const Message: string): TArray<TTrailer>;
+begin
+  Result := [];
+  var Lines := Message.TrimRight.Split([NewLine]);
+  var Start := High(Lines);
+  while (Start >= 0) and (Lines[Start].Trim <> '') do
+    Dec(Start);
+  // The subject is no trailer
+  var HasSubject := False;
+  for var I := 0 to Start do
+    HasSubject := HasSubject or (Lines[I].Trim <> '');
+  if not HasSubject then
+    Exit;
+  var Count := 0;
+  var Others := 0;
+  var IsMade := False;
+  for var Line in Copy(Lines, Start + 1, Length(Lines)) do
   begin
-    var C := Line[I];
-    if C = ':' then
-      Exit(I);
-    if CharInSet(C, ['a'..'z', 'A'..'Z', '0'..'9', '-']) and
-        ((I = 1) or (Line[I - 1] <> ' ')) then
+    if Line.StartsWith('#') then
       Continue;
-    if (C = ' ') and (I > 1) then
+    if IsFold(Line) and (Length(Result) > 0) then
+    begin
+      var Last := High(Result);
+      Result[Last].Text := Result[Last].Text + NewLine + Line;
+      Result[Last].Value := Result[Last].Value + ' ' + Line.Trim;
+      Result[Last].Folded := Result[Last].Folded + NewLine + Line.TrimRight;
       Continue;
-    Exit(0);
+    end;
+    var Item := Default(TTrailer);
+    Item.Text := Line;
+    var Size := NameLength(Line);
+    if Size > 0 then
+    begin
+      Item.Name := Copy(Line, 1, Size);
+      Item.Value := Line.Substring(Line.IndexOf(':') + 1).Trim;
+      Item.Folded := Item.Value;
+    end;
+    if Line.StartsWith('Signed-off-by: ') or Line.StartsWith('(cherry picked from commit ') then
+      IsMade := True;
+    if (Size > 0) or Line.StartsWith('(cherry picked from commit ') then
+      Inc(Count)
+    else
+      Inc(Others);
+    Result := Result + [Item];
   end;
+  // Among lines that git has made, up to three quarters can be other ones
+  if (Count = 0) or (Others > 0) and not (IsMade and (Count * 3 >= Others)) then
+    Result := [];
 end;
 
 function TrailersOf(const Message: string): TArray<TTrailer>;
 begin
   Result := [];
-  var Lines := Message.TrimRight.Split([NewLine]);
-  // The last paragraph, which is not the first one
-  var Start := High(Lines);
-  while (Start >= 0) and (Lines[Start].Trim <> '') do
-    Dec(Start);
-  var HasTitle := False;
-  for var I := 0 to Start do
-    HasTitle := HasTitle or (Lines[I].Trim <> '');
-  if not HasTitle then
-    Exit;
-  var Known := 0;
-  var Others := 0;
-  var IsMade := False;
-  for var I := Start + 1 to High(Lines) do
-  begin
-    var Line := Lines[I];
-    if Line.StartsWith('#') then
-      Continue;
-    if (Line.StartsWith(' ') or Line.StartsWith(#9)) and (Length(Result) > 0) then
-    begin
-      Result[High(Result)].Value := Result[High(Result)].Value + NewLine + Line;
-      Result[High(Result)].Text := Result[High(Result)].Text + NewLine + Line;
-      Continue;
-    end;
-    var Item := Default(TTrailer);
-    Item.Text := Line;
-    var Stop := KeyEnd(Line);
-    if Stop > 1 then
-    begin
-      Item.Key := Copy(Line, 1, Stop - 1).Trim;
-      Item.Value := Copy(Line, Stop + 1, Length(Line)).Trim;
-      Inc(Known);
-    end
-    else
-      Inc(Others);
-    if Line.StartsWith('Signed-off-by: ') or Line.StartsWith('(cherry picked from commit ') then
-    begin
-      IsMade := True;
-      if Item.Key = '' then
-      begin
-        Dec(Others);
-        Inc(Known);
-      end;
-    end;
-    Result := Result + [Item];
-  end;
-  if (Others > 0) and not (IsMade and (Known * 3 >= Others)) or (Known = 0) then
-    Result := [];
+  for var Item in LinesOf(Message) do
+    if Item.Name <> '' then
+      Result := Result + [Item];
+end;
+
+function AddTrailer(const Message, Line: string): string;
+begin
+  var Lines := LinesOf(Message);
+  if (Length(Lines) > 0) and (Lines[High(Lines)].Text = Line) then
+    Exit(Message);
+  Result := Message.TrimRight([#10]);
+  if Result = '' then
+    Exit(NewLine + Line + NewLine);
+  Result := Result + NewLine;
+  if Length(Lines) = 0 then
+    Result := Result + NewLine;
+  Result := Result + Line + NewLine;
 end;
 
 // `%x2C` and `%n` in the texts of the options
@@ -123,20 +152,13 @@ begin
   end;
 end;
 
-function Unfold(const Text: string): string;
-begin
-  Result := '';
-  for var Line in Text.Split([NewLine]) do
-  begin
-    if Result <> '' then
-      Result := Result + ' ';
-    Result := Result + Line.Trim;
-  end;
-end;
-
-function ExpandTrailers(const Message, Options: string; out Text: string): Boolean;
+function ExpandTrailers(
+  const Message, Options: string;
+  out Text, Unknown: string
+): Boolean;
 begin
   Text := '';
+  Unknown := '';
   var Keys: TArray<string> := [];
   var Only := False;
   var OnlyGiven := False;
@@ -149,6 +171,9 @@ begin
   if Options <> '' then
     for var Item in Options.Split([',']) do
     begin
+      if Item = '' then
+        Continue;
+      Unknown := Item;
       var Name := Item;
       var Value := '';
       var Equal := Item.IndexOf('=');
@@ -193,33 +218,34 @@ begin
         Exit(False);
       end;
     end;
+  Unknown := '';
   Result := True;
   var IsFirst := True;
-  for var Item in TrailersOf(Message) do
+  for var Item in LinesOf(Message) do
   begin
-    if (Item.Key = '') and Only then
+    if (Item.Name = '') and Only then
       Continue;
     if Length(Keys) > 0 then
     begin
       var IsWanted := False;
       for var Key in Keys do
-        IsWanted := IsWanted or (Key = Item.Key.ToLower);
+        IsWanted := IsWanted or (Key = Item.Name.ToLower);
       if not IsWanted then
         Continue;
     end;
-    var Value := Item.Value;
+    var Value := Item.Folded;
     if Unfolds then
-      Value := Unfold(Value);
+      Value := Item.Value;
     var Line := Item.Text;
-    if Item.Key <> '' then
+    if Item.Name <> '' then
       if KeyOnly and ValueOnly then
         Line := ''
       else if KeyOnly then
-        Line := Item.Key
+        Line := Item.Name
       else if ValueOnly then
         Line := Value
       else
-        Line := Item.Key + Between + Value;
+        Line := Item.Name + Between + Value;
     if HasSeparator then
     begin
       if not IsFirst then

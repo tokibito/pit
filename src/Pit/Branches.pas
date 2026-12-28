@@ -43,6 +43,7 @@ uses
   Pit.Pack,
   Pit.PathSpec,
   Pit.RefList,
+  Pit.RefLogs,
   Pit.Refs,
   Pit.Revisions,
   Pit.Status,
@@ -809,6 +810,30 @@ begin
     Item.Id := Repo.HeadCommit;
     Detached := SelectRefs(Repo, Args, [Item]);
   end;
+  if Args.Has('format') then
+  begin
+    var Format := RefFormatFrom(Repo, Args, '');
+    var Shown := Detached;
+    for var Group in Groups do
+      for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group), 'branch.sort') do
+      begin
+        var Wanted := Length(Args.All) = 0;
+        for var Pattern in Args.All do
+          Wanted := Wanted or WildMatch(Pattern, ShortRefName(Item.Name), Args.Has('ignore-case'));
+        if Wanted then
+          Shown := Shown + [Item];
+      end;
+    for var Item in Shown do
+    begin
+      var Named := Item;
+      if Item.Name = 'HEAD' then
+        Named.Name := '(' + DetachedText(Repo) + ')';
+      var Line := Format.Render(Named);
+      if (Line <> '') or not Args.Has('omit-empty') then
+        EmitLine(Line);
+    end;
+    Exit;
+  end;
   if Length(Detached) > 0 then
   begin
     var Text := '(' + DetachedText(Repo) + ')';
@@ -824,7 +849,7 @@ begin
     Slots.Add('branch.current');
   end;
   for var Group in Groups do
-    for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group)) do
+    for var Item in SelectRefs(Repo, Args, Repo.Refs.List(Group), 'branch.sort') do
     begin
       var Text := ShortRefName(Item.Name);
       if (Group = 'refs/remotes/') and Args.Has('all') then
@@ -1107,9 +1132,10 @@ begin
     end;
     Exit;
   end;
-  if (Length(Names) = 0) or Args.Has('list') or HasRefFilter(Args) or Args.Has('n') then
+  if (Length(Names) = 0) or Args.Has('list') or HasRefFilter(Args) or
+      Args.Has('n') or Args.Has('format') then
   begin
-    for var Item in SelectRefs(Repo, Args, Repo.Refs.List('refs/tags/')) do
+    for var Item in SelectRefs(Repo, Args, Repo.Refs.List('refs/tags/'), 'tag.sort') do
     begin
       var Name := ShortRefName(Item.Name);
       var Wanted := Length(Names) = 0;
@@ -1117,6 +1143,13 @@ begin
         Wanted := Wanted or WildMatch(Pattern, Name, False);
       if not Wanted then
         Continue;
+      if Args.Has('format') then
+      begin
+        var Line := RefFormatFrom(Repo, Args, '').Render(Item);
+        if (Line <> '') or not Args.Has('omit-empty') then
+          EmitLine(Line);
+        Continue;
+      end;
       if not Args.Has('n') then
       begin
         EmitLine(Name);
@@ -1194,60 +1227,12 @@ begin
         Arguments := Copy(Arguments, 1, Length(Arguments));
       end;
     end;
-  var Args := TArgs.Create(
-    Arguments,
-    'n|max-count= # expire= all'
-  );
+  if Verb <> 'show' then
+    Exit(RunLogVerb(Context, Verb, Arguments));
+  var Args := TArgs.Create(Arguments, 'n|max-count= #');
   var Repo := Context.Repo;
   var Names := Args.All;
   Result := 0;
-  case Verb of
-    'exists':
-    begin
-      if (Length(Names) <> 1) or not Repo.Refs.HasLog(Names[0]) then
-        Exit(1);
-      Exit;
-    end;
-    'expire':
-    begin
-      if Args.Has('all') then
-      begin
-        Names := ['HEAD'];
-        for var Item in Repo.Refs.List do
-          Names := Names + [Item.Name];
-      end;
-      if Args.Get('expire') <> 'now' then
-        raise EPit.CreateError('only --expire=now is supported');
-      for var Name in Names do
-      begin
-        var Full := FullRefName(Repo, Name);
-        if (Full <> '') and Repo.Refs.HasLog(Full) then
-          Repo.Refs.RewriteLog(Full, Repo.Refs.ReadLog(Full), []);
-      end;
-      Exit;
-    end;
-    'delete':
-    begin
-      for var Name in Names do
-      begin
-        var Open := Name.IndexOf('@{');
-        var Number: Integer;
-        if (Open < 0) or
-            not TryStrToInt(Name.Substring(Open + 2, Length(Name) - Open - 3), Number) then
-          raise EPit.CreateError('not a reflog: ' + Name);
-        var Full := FullRefName(Repo, Name.Substring(0, Open));
-        var Entries := Repo.Refs.ReadLog(Full);
-        var At := High(Entries) - Number;
-        if (At >= 0) and (Number >= 0) then
-          Repo.Refs.RewriteLog(
-            Full,
-            Entries,
-            Copy(Entries, 0, At) + Copy(Entries, At + 1, Length(Entries))
-          );
-      end;
-      Exit;
-    end;
-  end;
   var Name := 'HEAD';
   if Length(Names) > 0 then
     Name := Names[0];

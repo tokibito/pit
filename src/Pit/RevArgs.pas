@@ -10,7 +10,6 @@ uses
   Pit.Oid,
   Pit.Output,
   Pit.PathSpec,
-  Pit.Refs,
   Pit.Repo,
   Pit.RevWalk;
 
@@ -22,7 +21,35 @@ const
       'all branches=? tags=? remotes=? glob= exclude= not boundary left-right left-only ' +
       'right-only cherry-pick cherry-mark cherry topo-order date-order author-date-order ' +
       'reverse no-walk=? do-walk full-history dense sparse simplify-merges ' +
-      'simplify-by-decoration show-pulls ancestry-path=? parents children ignore-missing ';
+      'simplify-by-decoration show-pulls ancestry-path=? parents children ignore-missing ' +
+      'stdin bisect ';
+
+type
+  // The revisions and paths of a command, in the order in which they are given
+  TRevInput = class(TRefObject)
+  private
+    FRepo: TRepo;
+    FKeepsObjects: Boolean;
+    FIgnoresMissing: Boolean;
+    procedure AddObject(const Id: TOid; const Path: string);
+    procedure ReadItems(const Args: TArgs);
+  public
+    Tips: TArray<TWalkTip>;
+    Hidden: TArray<TOid>;
+    Paths: TArray<string>;
+    // As they were given, those after `--not` with `^`. References of groups are among them
+    Names: TArray<string>;
+    // Tags, trees and files that were named, with what `--objects` shows after them
+    Objects: TArray<TWalkTip>;
+    // Options have named references, even if there are none
+    HasGroups: Boolean;
+    // `A...B`
+    IsSymmetric: Boolean;
+    constructor Create(const ARepo: TRepo; const Args: TArgs; KeepsObjects: Boolean = False);
+    procedure AddName(const Name: string; Negated: Boolean = False);
+    // Whether nothing says where to start
+    function IsEmpty: Boolean;
+  end;
 
 // Splits the free arguments into revisions and paths
 procedure SplitArguments(
@@ -31,18 +58,10 @@ procedure SplitArguments(
   out Names, Paths: TArray<string>
 );
 
-// Whether options name references to start from
-function HasGroups(const Args: TArgs): Boolean;
-// The references of these options. Before is empty, or `not:` for those after `--not`
-function GroupRefs(
-  const Repo: TRepo;
-  const Args: TArgs;
-  const Before: string = ''
-): TArray<TRef>;
 function ParseRevOptions(
   const Repo: TRepo;
   const Args: TArgs;
-  const Names: TArray<string>;
+  const Input: TRevInput;
   const Spec: TPathSpec
 ): TRevOptions;
 // The condition of `--author`, `--grep` and so on, or nil
@@ -53,10 +72,22 @@ implementation
 uses
   Pit.DateFormat,
   Pit.Files,
+  Pit.Input,
   Pit.Pack,
   Pit.Regex,
   Pit.Revisions,
   Pit.Wild;
+
+const
+  // What the standard input may have
+  GroupFlags = 'all branches=? tags=? remotes=? glob= exclude= not';
+
+procedure CheckPath(const Repo: TRepo; const Path: string);
+begin
+  if not Path.StartsWith(':') and not HasWildcards(Path) and
+      ((Repo.WorkTree = '') or not StateOf(Repo.FullPath(RepoPath(Repo, Path))).Exists) then
+    raise UnknownRevision(Path);
+end;
 
 procedure SplitArguments(
   const Repo: TRepo;
@@ -81,72 +112,180 @@ begin
     // From the first path on there are only paths
     for var Path in Copy(Args.Free, I, Length(Args.Free)) do
     begin
-      if not Path.StartsWith(':') and not HasWildcards(Path) and
-          not StateOf(Repo.FullPath(RepoPath(Repo, Path))).Exists then
-        raise UnknownRevision(Path);
+      CheckPath(Repo, Path);
       Paths := Paths + [Path];
     end;
     Exit;
   end;
 end;
 
-function HasGroups(const Args: TArgs): Boolean;
+{ TRevInput }
+
+constructor TRevInput.Create(const ARepo: TRepo; const Args: TArgs; KeepsObjects: Boolean);
 begin
-  Result := False;
-  var Options: TArray<string> := ['all', 'branches', 'tags', 'remotes', 'glob'];
-  for var Name in Options do
-    Result := Result or Args.Has(Name) or Args.Has('not:' + Name);
+  inherited Create;
+  FRepo := ARepo;
+  FKeepsObjects := KeepsObjects;
+  FIgnoresMissing := Args.Has('ignore-missing');
+  if Args.Has('bisect') then
+    for var Item in FRepo.Refs.List('refs/bisect/') do
+      AddName(Item.Name, not Item.Name.StartsWith('refs/bisect/bad'));
+  ReadItems(Args);
+  if not Args.Has('stdin') then
+    Exit;
+  HasGroups := True;
+  var Lines: TArray<string> := [];
+  for var Line in InputLines do
+  begin
+    if Line = '' then
+      Break;
+    Lines := Lines + [Line];
+  end;
+  try
+    ReadItems(TArgs.Create(Lines, GroupFlags));
+  except
+    on E: EPit do
+      if E.ExitCode = 129 then
+        raise EPit.Create(
+          E.Message.Replace('unknown option `', 'invalid option ''--') + ' in --stdin mode'
+        )
+      else
+        raise;
+  end;
 end;
 
-function GroupRefs(const Repo: TRepo; const Args: TArgs; const Before: string): TArray<TRef>;
+procedure TRevInput.AddObject(const Id: TOid; const Path: string);
 begin
-  Result := [];
-  var Patterns: TArray<string> := [];
-  if Args.Has(Before + 'all') then
-    Patterns := ['refs/*'];
-  var Options: TArray<string> := ['branches', 'tags', 'remotes'];
-  var Folders: TArray<string> := ['refs/heads/', 'refs/tags/', 'refs/remotes/'];
-  for var I := 0 to 2 do
-    for var Value in Args.GetAll(Before + Options[I]) do
-      if Value = '' then
-        Patterns := Patterns + [Folders[I] + '*']
-      else if HasWildcards(Value) then
-        Patterns := Patterns + [Folders[I] + Value]
-      else
-        Patterns := Patterns + [Folders[I] + Value + '/*'];
-  for var Value in Args.GetAll(Before + 'glob') do
-  begin
-    var Full := Value;
-    if not Full.StartsWith('refs/') then
-      Full := 'refs/' + Full;
-    if HasWildcards(Full) then
-      Patterns := Patterns + [Full]
-    else
-      Patterns := Patterns + [Full.TrimRight(['/']) + '/*'];
-  end;
-  if Length(Patterns) = 0 then
+  if not FKeepsObjects then
     Exit;
-  for var Pattern in Patterns do
-    for var Item in Repo.Refs.List do
+  var Item := Default(TWalkTip);
+  Item.Id := Id;
+  Item.Source := Path;
+  Objects := Objects + [Item];
+end;
+
+procedure TRevInput.AddName(const Name: string; Negated: Boolean);
+begin
+  var Found := Default(TRevisionSet);
+  var Id: TOid;
+  if Negated then
+    Names := Names + ['^' + Name]
+  else
+    Names := Names + [Name];
+  if not TryAddRevision(FRepo, Name, Found) then
+  begin
+    var IsHidden := Name.StartsWith('^');
+    if TryResolve(FRepo, Name.TrimLeft(['^']), Id) then
     begin
-      if not WildMatch(Pattern, Item.Name, False) then
+      // Only of interest for the list of objects
+      if IsHidden = Negated then
+        AddObject(Id, Name.Substring(Name.IndexOf(':') + 1).Replace(Name, ''));
+      Exit;
+    end;
+    if FIgnoresMissing then
+      Exit;
+    raise UnknownRevision(Name);
+  end;
+  if Negated then
+  begin
+    Hidden := Hidden + Found.Shown;
+    Found.Shown := Found.Hidden;
+    Found.Hidden := [];
+    Found.Symmetric := False;
+  end
+    // A tag that was named is an object of its own
+  else if FKeepsObjects and (Length(Found.Shown) = 1) and TryResolve(FRepo, Name, Id) then
+    while FRepo.Objects.Read(Id).Kind = TObjectKind.Tag do
+    begin
+      var Tag := FRepo.Objects.ReadTag(Id);
+      AddObject(Id, Tag.Name);
+      Id := Tag.Target;
+    end;
+  IsSymmetric := IsSymmetric or Found.Symmetric;
+  Hidden := Hidden + Found.Hidden;
+  for var I := 0 to High(Found.Shown) do
+  begin
+    var Tip := Default(TWalkTip);
+    Tip.Id := Found.Shown[I];
+    Tip.IsLeft := Found.Symmetric and (I = 0);
+    Tip.Source := Name;
+    Tips := Tips + [Tip];
+  end;
+end;
+
+procedure TRevInput.ReadItems(const Args: TArgs);
+begin
+  var Excluded: TArray<string> := [];
+  var InPaths := False;
+  for var Item in Args.Items do
+  begin
+    var Prefix := '';
+    var Pattern := Item.Value;
+    case Item.Name of
+      '':
+      begin
+        if not InPaths then
+        begin
+          var Probe := Default(TRevisionSet);
+          var Id: TOid;
+          if TryAddRevision(FRepo, Item.Value, Probe) or
+              TryResolve(FRepo, Item.Value.TrimLeft(['^']), Id) or FIgnoresMissing then
+          begin
+            AddName(Item.Value, Item.IsNegated);
+            Continue;
+          end;
+          if Args.HasDashes then
+            raise EPit.CreateFmt('bad revision ''%s''', [Item.Value]);
+          // From the first path on there are only paths
+          InPaths := True;
+        end;
+        CheckPath(FRepo, Item.Value);
+        Paths := Paths + [Item.Value];
+        Continue;
+      end;
+      'exclude':
+      begin
+        Excluded := Excluded + [Item.Value];
+        Continue;
+      end;
+      'all': Pattern := '*';
+      'glob': ;
+      'branches': Prefix := 'refs/heads/';
+      'tags': Prefix := 'refs/tags/';
+      'remotes': Prefix := 'refs/remotes/';
+    else
+      Continue;
+    end;
+    HasGroups := True;
+    if Prefix = '' then
+      Prefix := 'refs/'
+    else if Pattern = '' then
+      Pattern := '*';
+    if not Pattern.StartsWith(Prefix) then
+      Pattern := Prefix + Pattern;
+    if not HasWildcards(Pattern) then
+      Pattern := Pattern.TrimRight(['/']) + '/*';
+    for var Ref in FRepo.Refs.List(Prefix) do
+    begin
+      if not WildMatch(Pattern, Ref.Name, False) then
         Continue;
       var IsLeftOut := False;
-      for var Value in Args.GetAll('exclude') do
-        IsLeftOut := IsLeftOut or WildMatch(Value, Item.Name, False) or
-            WildMatch('refs/heads/' + Value, Item.Name, False) and Args.Has(Before + 'branches') or
-            WildMatch('refs/tags/' + Value, Item.Name, False) and Args.Has(Before + 'tags') or
-            WildMatch('refs/remotes/' + Value, Item.Name, False) and Args.Has(Before + 'remotes');
+      for var Text in Excluded do
+        IsLeftOut := IsLeftOut or WildMatch(Text, Ref.Name, False) or
+            (Prefix <> 'refs/') and WildMatch(Prefix + Text, Ref.Name, False);
       if not IsLeftOut then
-        Result := Result + [Item];
+        AddName(Ref.Name, Item.IsNegated);
     end;
-  if Args.Has(Before + 'all') and not Repo.HeadCommit.IsZero then
-  begin
-    var Head := Default(TRef);
-    Head.Name := 'HEAD';
-    Head.Id := Repo.HeadCommit;
-    Result := Result + [Head];
+    if (Item.Name = 'all') and not FRepo.HeadCommit.IsZero then
+      AddName('HEAD', Item.IsNegated);
+    Excluded := [];
   end;
+  Paths := Paths + Args.AfterDashes;
+end;
+
+function TRevInput.IsEmpty: Boolean;
+begin
+  Result := not HasGroups and (Length(Names) = 0);
 end;
 
 function MakePatterns(const Repo: TRepo; const Args: TArgs; const Name: string): TArray<TPattern>;
@@ -212,32 +351,13 @@ end;
 function ParseRevOptions(
   const Repo: TRepo;
   const Args: TArgs;
-  const Names: TArray<string>;
+  const Input: TRevInput;
   const Spec: TPathSpec
 ): TRevOptions;
 begin
   Result := TRevOptions.Default;
-  for var Name in Names do
-  begin
-    var Revisions := Default(TRevisionSet);
-    if not TryAddRevision(Repo, Name, Revisions) then
-    begin
-      if Args.Has('ignore-missing') then
-        Continue;
-      raise UnknownRevision(Name);
-    end;
-    for var I := 0 to High(Revisions.Shown) do
-      Result.AddTip(Revisions.Shown[I], Revisions.Symmetric and (I = 0), Name);
-    Result.Hidden := Result.Hidden + Revisions.Hidden;
-  end;
-  var Id: TOid;
-  for var Item in GroupRefs(Repo, Args, '') do
-    if Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) then
-      Result.AddTip(Id, False, Item.Name);
-  for var Item in GroupRefs(Repo, Args, 'not:') do
-    if Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) then
-      Result.Hidden := Result.Hidden + [Id];
-
+  Result.Tips := Input.Tips;
+  Result.Hidden := Input.Hidden;
   case Args.LastOf('topo-order date-order author-date-order') of
     'topo-order': Result.Order := TRevOrder.Topological;
     'date-order': Result.Order := TRevOrder.TopologicalByDate;

@@ -16,18 +16,23 @@ procedure EmitBytes(const Bytes: TBytes);
 procedure FlushOutput;
 // What Proc writes, which does not reach the output
 function Capture(const Proc: TProc): TBytes;
+// Keeps what is written from now on for EndCapture, which returns it. They can be nested.
+procedure BeginCapture;
+function EndCapture: TBytes;
 // Everything goes to the stream from now on, such as the input of a pager; nil for the output again
 procedure RedirectOutput(const Target: TStream; WithErrors: Boolean);
 // To the error output, after what was written to the standard output
 procedure Note(const Text: string);
 
-// The standard input as bytes, and split at line breaks or zeros
-function ReadInput: TBytes;
-// Lines may be in quotes
-function InputItems(WithZeros: Boolean): TArray<string>;
-function SplitItems(const Text: string; WithZeros: Boolean): TArray<string>;
-
 type
+  // An option with its value, or an argument without a name
+  TArgItem = record
+    Name: string;
+    Value: string;
+    // After an odd number of `--not`
+    IsNegated: Boolean;
+  end;
+
   // The arguments of a command in the style of git. Options lists them separated by spaces:
   // `a|all` takes no value, `m|message=` takes one, `abbrev=?` takes one only after `=`, and
   // `contains=*` takes the next argument unless it is the last one.
@@ -35,13 +40,18 @@ type
   // becomes the option `not:all`.
   // `#` allows a number as an option (`-3`), given as the option `#`.
   TArgs = class(TRefObject)
+  public
+    // The command that runs, for `-h` alone, which shows its options
+    class var
+      Command: string;
+    class var
+      Summary: string;
   private
     FValues: TDictionary<string, TArray<string>>;
     FFree: TArray<string>;
     FAfterDashes: TArray<string>;
     FHasDashes: Boolean;
-    // The names of the options in the order in which they came
-    FOrder: TArray<string>;
+    FItems: TArray<TArgItem>;
     // After an odd number of `--not`
     FNegated: Boolean;
   public
@@ -50,6 +60,8 @@ type
     function Has(const Name: string): Boolean;
     function Get(const Name: string; const DefaultValue: string = ''): string;
     function GetAll(const Name: string): TArray<string>;
+    // The values that were given after the last one of the option Reset
+    function GetSince(const Name, Reset: string): TArray<string>;
     // Which of the options, separated by spaces, came last, or an empty string
     function LastOf(const Names: string): string;
     function GetInt(const Name: string; DefaultValue: Integer): Integer;
@@ -57,6 +69,8 @@ type
     property Free: TArray<string> read FFree;
     property AfterDashes: TArray<string> read FAfterDashes;
     property HasDashes: Boolean read FHasDashes;
+    // Everything before `--` as it was given, in order
+    property Items: TArray<TArgItem> read FItems;
     // Both together
     function All: TArray<string>;
   end;
@@ -71,14 +85,27 @@ const
 
 var
   Pending: TByteBuilder;
-  // How many calls of Capture are running
-  Captures: Integer;
   Redirected: TStream;
   RedirectsErrors: Boolean;
+  // What was pending when each capture started
+  Outer: TArray<TByteBuilder>;
+
+procedure BeginCapture;
+begin
+  Outer := Outer + [Pending];
+  Pending := TByteBuilder.Create;
+end;
+
+function EndCapture: TBytes;
+begin
+  Result := Pending.ToBytes;
+  Pending := Outer[High(Outer)];
+  SetLength(Outer, Length(Outer) - 1);
+end;
 
 procedure FlushOutput;
 begin
-  if (Pending = nil) or (Pending.Size = 0) or (Captures > 0) then
+  if (Pending = nil) or (Pending.Size = 0) or (Length(Outer) > 0) then
     Exit;
   var Bytes := Pending.ToBytes;
   Pending.Clear;
@@ -99,15 +126,11 @@ end;
 
 function Capture(const Proc: TProc): TBytes;
 begin
-  var Outer := Pending;
-  Pending := TByteBuilder.Create;
-  Inc(Captures);
+  BeginCapture;
   try
     Proc();
-    Result := Pending.ToBytes;
   finally
-    Dec(Captures);
-    Pending := Outer;
+    Result := EndCapture;
   end;
 end;
 
@@ -154,56 +177,51 @@ begin
     WriteLn(ErrOutput, Text);
 end;
 
-function ReadInput: TBytes;
-begin
-  FlushOutput;
-  var Target := TByteBuilder.Create;
-  var Buffer: TBytes;
-  SetLength(Buffer, FlushSize);
-  while True do
-  begin
-    var Count := TConsole.Input.Read(Buffer, 0, Length(Buffer));
-    if Count <= 0 then
-      Break;
-    Target.Add(Buffer, 0, Count);
-  end;
-  Result := Target.ToBytes;
-end;
-
-function SplitItems(const Text: string; WithZeros: Boolean): TArray<string>;
-begin
-  var Mark := NewLine;
-  if WithZeros then
-    Mark := #0;
-  Result := Text.Split([Mark]);
-  if (Length(Result) > 0) and (Result[High(Result)] = '') then
-    SetLength(Result, High(Result));
-  if WithZeros then
-    Exit;
-  for var I := 0 to High(Result) do
-  begin
-    if Result[I].EndsWith(#13) then
-      Result[I] := Copy(Result[I], 1, Length(Result[I]) - 1);
-    var Value: string;
-    var Rest := Result[I];
-    if TakeQuoted(Rest, Value) and (Rest = '') then
-      Result[I] := Value;
-  end;
-end;
-
-function InputItems(WithZeros: Boolean): TArray<string>;
-begin
-  Result := SplitItems(TextOf(ReadInput), WithZeros);
-end;
-
 { TArgs }
 
 type
   TOptionKind = (Flag, Value, OptionalValue, ValueUnlessLast);
 
+// A command with its options, one to a line
+function UsageOf(const Options: string): string;
+begin
+  Result := 'usage: git ' + TArgs.Command + ' [<options>] [<args>]' + NewLine + NewLine;
+  if TArgs.Summary <> '' then
+    Result := Result + '    ' + TArgs.Summary + NewLine + NewLine;
+  for var Item in Options.Split([' ']) do
+  begin
+    if (Item = '') or (Item = 'not') then
+      Continue;
+    var Value := '';
+    var Text := Item;
+    if Text.EndsWith('=?') then
+      Value := '[=<value>]'
+    else if Text.EndsWith('=*') then
+      Value := ' [<value>]'
+    else if Text.EndsWith('=') then
+      Value := ' <value>';
+    Text := Text.TrimRight(['=', '?', '*']);
+    var Names: TArray<string> := [];
+    for var Name in Text.Split(['|']) do
+      if Name = '#' then
+        Names := Names + ['-<number>']
+      else if Length(Name) = 1 then
+        Names := Names + ['-' + Name]
+      else
+        Names := Names + ['--' + Name];
+    Result := Result + '    ' + string.Join(', ', Names) + Value + NewLine;
+  end;
+  Result := Result + NewLine;
+end;
+
 constructor TArgs.Create(const Arguments: TArray<string>; const Options: string);
 begin
   inherited Create;
+  if (Length(Arguments) = 1) and (Arguments[0] = '-h') and (Command <> '') then
+  begin
+    Emit(UsageOf(Options));
+    raise EPit.CreateSilent(129);
+  end;
   FValues := TDictionary<string, TArray<string>>.Create;
   var Kinds := TDictionary<string, TOptionKind>.Create;
   // The name under which an option is kept: the last of its names
@@ -238,10 +256,20 @@ begin
       end;
     end;
 
+    var Remember: TProc<string, string> :=
+        procedure(Name, Text: string)
+        begin
+          var Item := Default(TArgItem);
+          Item.Name := Name;
+          Item.Value := Text;
+          Item.IsNegated := FNegated;
+          FItems := FItems + [Item];
+        end;
     var Store: TProc<string, string> :=
         procedure(Name, Text: string)
         begin
           var Key := Names[Name];
+          Remember(Key, Text);
           if FNegated and
               ((Key = 'all') or (Key = 'branches') or (Key = 'tags') or (Key = 'remotes') or
               (Key = 'glob')) then
@@ -250,7 +278,6 @@ begin
           if not FValues.TryGetValue(Key, Old) then
             Old := [];
           FValues.AddOrSetValue(Key, Old + [Text]);
-          FOrder := FOrder + [Key];
         end;
 
     var I := 0;
@@ -266,6 +293,7 @@ begin
       end;
       if (Text = '-') or not Text.StartsWith('-') then
       begin
+        Remember('', Text);
         if not FNegated then
           FFree := FFree + [Text]
         else if Text.StartsWith('^') then
@@ -387,12 +415,26 @@ begin
   Result := Values[High(Values)];
 end;
 
+function TArgs.GetSince(const Name, Reset: string): TArray<string>;
+begin
+  var Values := GetAll(Name);
+  var Count := 0;
+  for var I := High(FItems) downto 0 do
+  begin
+    if FItems[I].Name = Reset then
+      Break;
+    if FItems[I].Name = Name then
+      Inc(Count);
+  end;
+  Result := Copy(Values, Length(Values) - Count, Count);
+end;
+
 function TArgs.LastOf(const Names: string): string;
 begin
   var Known := Names.Split([' ']);
-  for var I := High(FOrder) downto 0 do
-    if TArray.Contains<string>(Known, FOrder[I]) and FValues.ContainsKey(FOrder[I]) then
-      Exit(FOrder[I]);
+  for var I := High(FItems) downto 0 do
+    if TArray.Contains<string>(Known, FItems[I].Name) and FValues.ContainsKey(FItems[I].Name) then
+      Exit(FItems[I].Name);
   Result := '';
 end;
 

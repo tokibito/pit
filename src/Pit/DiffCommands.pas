@@ -19,6 +19,7 @@ uses
   Pit.Format,
   Pit.History,
   Pit.Index,
+  Pit.Input,
   Pit.Log,
   Pit.Objects,
   Pit.Oid,

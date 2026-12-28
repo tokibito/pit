@@ -98,6 +98,8 @@ function HasEnvVar(const Name: string): Boolean;
 
 // A path as git shows it: in quotes with C escapes when it has special characters
 function QuotePath(const Path: string; AlsoSpaces: Boolean = False): string;
+// Each line with Indent before it
+function IndentText(const Text, Indent: string): string;
 // Takes a text in quotes with C escapes from the start of Text. Returns False when it is not one.
 function TakeQuoted(var Text: string; out Value: string): Boolean;
 
@@ -528,6 +530,13 @@ begin
     end;
   end;
   Result := False;
+end;
+
+function IndentText(const Text, Indent: string): string;
+begin
+  if Text = '' then
+    Exit('');
+  Result := Indent + Chomp(Text).Replace(NewLine, NewLine + Indent) + NewLine;
 end;
 
 end.
