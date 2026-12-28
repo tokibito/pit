@@ -850,7 +850,7 @@ begin
   end;
   if not CheckBases(Bad, Goods, Result) then
     Exit;
-  var Paths := SplitCommandLine(Load('NAMES').Trim);
+  var Paths := SplitQuoted(Load('NAMES').Trim);
   var Chooser := TChooser.Create(
     FRepo,
     Bad,
@@ -944,7 +944,7 @@ begin
   Reset([]);
   for var Item in Text.Split([NewLine]) do
   begin
-    var Words := SplitCommandLine(Item.Trim([#13, ' ']));
+    var Words := SplitQuoted(Item.Trim([#13, ' ']));
     // `git bisect start` or `git-bisect start`
     if (Length(Words) > 1) and (Words[0] = 'git') and (Words[1] = 'bisect') then
       Words := Copy(Words, 2, Length(Words))
@@ -1076,7 +1076,7 @@ begin
   var Args := Arguments + [Folder + FBad];
   for var Id in Marked(FGood) do
     Args := Args + ['^' + Id.ToHex];
-  Result := RunOther('log', Args + SplitCommandLine(Load('NAMES').Trim));
+  Result := RunOther('log', Args + SplitQuoted(Load('NAMES').Trim));
 end;
 
 const

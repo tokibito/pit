@@ -344,7 +344,7 @@ begin
   if Has('allow_rerere_autoupdate') then
     FAutoUpdate := Load('allow_rerere_autoupdate').Trim = '--rerere-autoupdate';
   FChoices := [];
-  for var Word in SplitCommandLine(Load('strategy_opts').Trim) do
+  for var Word in SplitQuoted(Load('strategy_opts').Trim) do
     FChoices := FChoices + [Word.TrimLeft(['-'])];
   if Load('strategy').Trim = 'subtree' then
     FChoices := FChoices + ['subtree'];

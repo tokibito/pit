@@ -562,7 +562,7 @@ begin
       Add(Key, EnvVar('GIT_CONFIG_VALUE_' + I.ToString), False);
     end;
   end;
-  for var Item in SplitCommandLine(EnvVar('GIT_CONFIG_PARAMETERS')) do
+  for var Item in SplitQuoted(EnvVar('GIT_CONFIG_PARAMETERS')) do
   begin
     var Equal := Item.IndexOf('=');
     // The key can have `=` in its middle part, when it was quoted alone

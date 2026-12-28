@@ -65,20 +65,23 @@ jobs:
           mkdir -p /d/t
           echo 'TEMP=D:\t' >> "$GITHUB_ENV"
           echo 'TMP=D:\t' >> "$GITHUB_ENV"
+      - name: Install PCRE for git
+        if: runner.os == 'macOS'
+        run: brew list pcre2 > /dev/null 2>&1 || brew install pcre2
       - name: Restore git 2.43
         if: runner.os == 'macOS'
         id: git-cache
         uses: actions/cache@v5
         with:
           path: ~/git243
-          key: git-2.43.0-${{ matrix.runner }}
+          key: git-2.43.0-pcre-${{ matrix.runner }}
       - name: Build git 2.43
         if: runner.os == 'macOS' && steps.git-cache.outputs.cache-hit != 'true'
         run: |
           curl -fsSL https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.0.tar.gz | tar xz -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/git-2.43.0"
-          make -j4 prefix="$HOME/git243" NO_GETTEXT=1 NO_TCLTK=1 NO_PYTHON=1 NO_EXPAT=1 NO_FINK=1 NO_DARWIN_PORTS=1 all > build.log 2>&1 || { tail -50 build.log; exit 1; }
-          make prefix="$HOME/git243" NO_GETTEXT=1 NO_TCLTK=1 NO_PYTHON=1 NO_EXPAT=1 NO_FINK=1 NO_DARWIN_PORTS=1 install > /dev/null 2>&1
+          make -j4 prefix="$HOME/git243" NO_GETTEXT=1 NO_TCLTK=1 NO_PYTHON=1 NO_EXPAT=1 NO_FINK=1 NO_DARWIN_PORTS=1 USE_LIBPCRE=1 LIBPCREDIR="$(brew --prefix pcre2)" all > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          make prefix="$HOME/git243" NO_GETTEXT=1 NO_TCLTK=1 NO_PYTHON=1 NO_EXPAT=1 NO_FINK=1 NO_DARWIN_PORTS=1 USE_LIBPCRE=1 LIBPCREDIR="$(brew --prefix pcre2)" install > /dev/null 2>&1
       - name: Use git 2.43
         if: runner.os == 'macOS'
         run: echo "$HOME/git243/bin" >> "$GITHUB_PATH"

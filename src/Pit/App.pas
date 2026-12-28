@@ -414,7 +414,7 @@ begin
   end;
   if Alias.StartsWith('!') then
     Exit(RunShellAlias(Context, Alias.Substring(1), Rest));
-  var Words := SplitCommandLine(Alias);
+  var Words := SplitQuoted(Alias);
   if Length(Words) = 0 then
   begin
     Note('expansion of alias ''' + Name + ''' failed; '''' is not a git command');

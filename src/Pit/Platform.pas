@@ -37,7 +37,9 @@ function FindProgram(const Name: string): string;
 
 // Characters that the shell would change are put into quotes
 function QuoteForShell(const Text: string): string;
-// The words of a command line with quotes and `\` as the shell splits them
+// The words of a text with quotes and `\` as the shell splits them
+function SplitQuoted(const Text: string): TArray<string>;
+// The same for a command from the user, where `\` is part of a path on Windows
 function SplitCommandLine(const Text: string): TArray<string>;
 
 implementation
@@ -182,7 +184,7 @@ begin
   Result := '''' + Text.Replace('''', '''\''''').Replace('!', '''\!''') + '''';
 end;
 
-function SplitCommandLine(const Text: string): TArray<string>;
+function SplitWords(const Text: string; HasEscapes: Boolean): TArray<string>;
 begin
   Result := [];
   var Word := '';
@@ -210,7 +212,7 @@ begin
       Quote := C;
       InWord := True;
     end
-    else if (C = '\') and not IsWindows and (I < Length(Text)) then
+    else if (C = '\') and HasEscapes and (I < Length(Text)) then
     begin
       Inc(I);
       Word := Word + Text[I];
@@ -232,6 +234,16 @@ begin
   end;
   if InWord then
     Result := Result + [Word];
+end;
+
+function SplitQuoted(const Text: string): TArray<string>;
+begin
+  Result := SplitWords(Text, True);
+end;
+
+function SplitCommandLine(const Text: string): TArray<string>;
+begin
+  Result := SplitWords(Text, not IsWindows);
 end;
 
 end.

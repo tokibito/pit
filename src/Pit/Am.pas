@@ -237,7 +237,7 @@ begin
     FMail.Scissors := True;
   if ReadState('scissors') = 'f' then
     FMail.Scissors := False;
-  FApplyOptions := SplitCommandLine(ReadState('apply-opt'));
+  FApplyOptions := SplitQuoted(ReadState('apply-opt'));
   FMessage := '';
   if IsFile(StatePath('final-commit')) then
     FMessage := ReadText(StatePath('final-commit'));
@@ -249,7 +249,7 @@ begin
     var Email := '';
     var Date := '';
     // A name can have a line break, so that not each line is one assignment
-    for var Word in SplitCommandLine(ReadText(StatePath('author-script'))) do
+    for var Word in SplitQuoted(ReadText(StatePath('author-script'))) do
       if Word.StartsWith('GIT_AUTHOR_NAME=') then
         Name := Word.Substring(16)
       else if Word.StartsWith('GIT_AUTHOR_EMAIL=') then
