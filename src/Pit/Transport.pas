@@ -1649,7 +1649,16 @@ begin
   end;
   var Repo: TRepo := nil;
   try
-    Repo := OpenServed(Path, False);
+    // The variables of this process speak of the repository here
+    HideRepoVariables(True);
+    try
+      Repo := OpenServed(Path, False);
+      // Found now, while they are hidden
+      for var Store in Repo.Objects.Alternates do
+        Store.Reload;
+    finally
+      HideRepoVariables(False);
+    end;
   except
     on E: EPit do
     begin
@@ -1658,6 +1667,8 @@ begin
           '''%s'' does not appear to be a git repository'#10'fatal: %s',
           [Location.Path, Unreadable]
         );
+      if E.Message.StartsWith('detected dubious ownership') then
+        raise EPit.CreateFmt('%s'#10'fatal: %s', [E.Message, Unreadable]);
       raise;
     end;
   end;

@@ -496,7 +496,7 @@ procedure WriteCommitGraph(
 );
 begin
   // The parents of a shallow or replaced commit are not the ones of the commit itself
-  if IsFile(Repo.GitPath('shallow')) or HasReplacements(Repo.GitDir) or
+  if IsFile(Repo.GitPath('shallow')) or Repo.Objects.HasReplacements or
       not Repo.Config.GetBool('core.commitgraph', True) then
     Exit;
   TGraphWriter.Create(Repo, Options).Run(Tips);
@@ -532,7 +532,11 @@ end;
 
 procedure DropStaleGraph(const Repo: TRepo);
 begin
-  var Graph := Repo.Objects.Graph;
+  // Also one that is not used at the moment
+  if not IsFile(Repo.Objects.Directory + '/info/commit-graph') and
+      (Length(GraphChain(Repo.Objects.Directory)) = 0) then
+    Exit;
+  var Graph := LoadCommitGraph(Repo.Objects.Directory);
   if Graph = nil then
     Exit;
   for var I := 0 to Graph.Count - 1 do
@@ -665,6 +669,7 @@ begin
     );
   if Verb = 'verify' then
   begin
+    Repo.Objects.IgnoresReplacements := True;
     // Also when it would not be used
     var Graph := LoadCommitGraph(Repo.Objects.Directory);
     if Graph = nil then

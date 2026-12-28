@@ -102,6 +102,8 @@ type
     Entry: TTreeEntry;
   end;
 
+  // The objects that others stand in for, and those (git-replace)
+  TReplacements = TDictionary<TOid, TOid>;
   // Gets objects that a partial clone has left out
   TPromisor = class abstract(TRefObject)
   public
@@ -111,6 +113,10 @@ type
 
   TObjectStore = class(TBaseSource)
   private
+    // Nil when there are none
+    FReplacements: TReplacements;
+    FReplacementsLoaded: Boolean;
+    FIgnores: Boolean;
     FDirectory: string;
     FPacks: TArray<TPack>;
     FPacksLoaded: Boolean;
@@ -146,6 +152,11 @@ type
     function TryHeadHere(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
     function LoosePath(const Id: TOid): string;
     function GetPacks: TArray<TPack>;
+    function GetIgnores: Boolean;
+    procedure SetIgnores(Value: Boolean);
+    function Replaced(const Id: TOid): TOid;
+    function TryHeadStored(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
+    function TryReadStored(const Id: TOid; out Item: TRawObject): Boolean;
     procedure StoreLoose(const Id: TOid; Kind: TObjectKind; const Data: TBytes);
     function TryReadLoose(const Id: TOid; out Item: TRawObject): Boolean;
     function LooseNames(First: Integer): TArray<TOid>;
@@ -154,6 +165,8 @@ type
     function CommitAt(Position: Integer): TCommit;
     function ParentsAt(Position: Integer): TArray<TOid>;
   public
+    // Asked for the replacements before the first object is read
+    LoadReplacements: TFunc<TReplacements>;
     // Set for a partial clone
     Promisor: TPromisor;
     constructor Create(const ADirectory: string);
@@ -196,6 +209,10 @@ type
     // Changes the file `shallow`, which goes away when nothing is left
     procedure UpdateShallow(const Added, Removed: TArray<TOid>);
     function PathOfLoose(const Id: TOid): string;
+    // Whether some objects are replaced, also while that is ignored
+    function HasReplacements: Boolean;
+    // While this is set every object is what is stored under its name: for packs and checks
+    property IgnoresReplacements: Boolean read GetIgnores write SetIgnores;
     property Directory: string read FDirectory;
     // Without those of the alternates
     property Packs: TArray<TPack> read GetPacks;
@@ -206,7 +223,7 @@ type
     // Nil when there is none
     property Graph: TCommitGraph read GetGraph;
     // Whether the commit graph may be used: it has what the commits say, not what a shallow
-    // repository or a replacement makes of them. Without a test it is not used.
+    // repository makes of them. Without a test it is not used, and never with replacements.
     property GraphTest: TFunc<Boolean> write FGraphTest;
     // How many commits were read
     property CommitCount: Integer read FCommitCount;
@@ -644,6 +661,8 @@ begin
   FCommits.Free;
   FTrees.Free;
   FLoose.Free;
+  if FReplacements <> nil then
+    FReplacements.Free;
   if FShallow <> nil then
     FShallow.Free;
   inherited Destroy;
@@ -989,7 +1008,59 @@ begin
   Result := TryReadLoose(Id, Item);
 end;
 
+function TObjectStore.GetIgnores: Boolean;
+begin
+  Result := FIgnores;
+end;
+
+procedure TObjectStore.SetIgnores(Value: Boolean);
+begin
+  if Value = FIgnores then
+    Exit;
+  FIgnores := Value;
+  // What was read before may stand for something else now
+  if FReplacementsLoaded and (FReplacements = nil) then
+    Exit;
+  ForgetCommits;
+  FTrees.Clear;
+  FLookups := nil;
+end;
+
+function TObjectStore.HasReplacements: Boolean;
+begin
+  if not FReplacementsLoaded then
+  begin
+    FReplacementsLoaded := True;
+    if Assigned(LoadReplacements) then
+      FReplacements := LoadReplacements();
+  end;
+  Result := FReplacements <> nil;
+end;
+
+function TObjectStore.Replaced(const Id: TOid): TOid;
+begin
+  Result := Id;
+  if FIgnores then
+    Exit;
+  if not HasReplacements then
+    Exit;
+  var Other: TOid;
+  var Depth := 0;
+  while FReplacements.TryGetValue(Result, Other) do
+  begin
+    Result := Other;
+    Inc(Depth);
+    if Depth > 5 then
+      raise EPit.CreateFmt('replace depth too high for object %s', [Id.ToHex]);
+  end;
+end;
+
 function TObjectStore.TryRead(const Id: TOid; out Item: TRawObject): Boolean;
+begin
+  Result := TryReadStored(Replaced(Id), Item);
+end;
+
+function TObjectStore.TryReadStored(const Id: TOid; out Item: TRawObject): Boolean;
 begin
   if TryReadHere(Id, Item) then
     Exit(True);
@@ -1018,7 +1089,8 @@ end;
 
 function TObjectStore.ReadBase(const Id: TOid): TRawObject;
 begin
-  Result := Read(Id);
+  if not TryReadStored(Id, Result) then
+    raise EPit.CreateFmt('unable to read %s', [Id.ToHex]);
 end;
 
 function TObjectStore.ReadKind(const Id: TOid; Kind: TObjectKind): TBytes;
@@ -1058,6 +1130,15 @@ begin
 end;
 
 function TObjectStore.TryHead(const Id: TOid; out Kind: TObjectKind; out Size: Integer): Boolean;
+begin
+  Result := TryHeadStored(Replaced(Id), Kind, Size);
+end;
+
+function TObjectStore.TryHeadStored(
+  const Id: TOid;
+  out Kind: TObjectKind;
+  out Size: Integer
+): Boolean;
 begin
   if TryHeadHere(Id, Kind, Size) then
     Exit(True);
@@ -1205,7 +1286,8 @@ begin
   if not FGraphLoaded then
   begin
     FGraphLoaded := True;
-    if Assigned(FGraphTest) and FGraphTest() then
+    // It has what the commits say themselves
+    if (FIgnores or not HasReplacements) and Assigned(FGraphTest) and FGraphTest() then
       FGraph := LoadCommitGraph(FDirectory);
     if FGraph <> nil then
       SetLength(FGraphCommits, FGraph.Count);

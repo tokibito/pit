@@ -613,7 +613,7 @@ begin
     x fetch --unshallow
     state .
     cd .
-    x clone -q ssh://u@h:2222$ROOT/r.git b
+    x clone -q ssh://u@h:2222/$ROOT/r.git b
     x ls-remote [h:22]:$ROOT/r.git
     x ls-remote h:nope
     x ls-remote ssh://-oProxyCommand=x/y

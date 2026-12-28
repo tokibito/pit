@@ -25,6 +25,10 @@ type
     procedure OnlyGit(const Words: TArray<string>);
     procedure Commit(const Folder, Text: string);
     procedure CheckState(const Folder: string);
+    procedure ChangeFile(const Verb, Folder: string; const Args: TArray<string>);
+    procedure RunAndLook(const Words: TArray<string>; IsExact: Boolean);
+    // All files of a side whose contents have to be the same
+    function Contents(const Side: string): string;
   public
     constructor Create;
     // `$NAME` in a script, the same for both sides or with `$ROOT`
@@ -32,10 +36,17 @@ type
     // Each line is one of
     //   x ARGUMENTS         git and pit, which must agree on the output and the exit code
     //   x? ARGUMENTS        only on the exit code being 0 or not
+    //   pit ARGUMENTS       git and pit, which must agree on the exit code, the output without the
+    //                       messages, and all files that they leave
+    //   pit? ARGUMENTS      as pit, without the output
     //   git ARGUMENTS       git on both sides, to prepare something
     //   cd FOLDER           from the root of the side
     //   commit FOLDER TEXT  a commit that changes files
-    //   write PATH TEXT     with \n for line breaks
+    //   write PATH TEXT     with \n and \t for line breaks and tabs
+    //   append PATH TEXT
+    //   rm PATH             a file or a directory
+    //   mkdir PATH
+    //   mv PATH PATH
     //   state FOLDER        compares references, configuration, index, logs and objects
     //   env NAME=VALUE
     // `$ROOT` is the directory of the side. Arguments can be in single quotes.
@@ -60,6 +71,11 @@ begin
   FBox := TSandbox.Create;
   for var Side in Sides do
     TDirectory.CreateDirectory(FBox.PathOf(Side));
+  // Submodules may come from a directory
+  FBox.WriteFile(
+    'home/.gitconfig',
+    FBox.ReadFile('home/.gitconfig') + '[protocol "file"]'#10#9'allow = always'#10
+  );
 end;
 
 procedure TTwin.Fail(const Message: string);
@@ -137,6 +153,11 @@ begin
     end;
   if HasWord then
     Result := Result + [Word];
+end;
+
+function Unescape(const Text: string): string;
+begin
+  Result := Text.Replace('\n', #10).Replace('\t', #9);
 end;
 
 procedure TTwin.RunBoth(const Words: TArray<string>; IsExact: Boolean);
@@ -255,6 +276,103 @@ begin
   Compare('state of ' + Folder, Texts[0], Texts[1]);
 end;
 
+procedure TTwin.ChangeFile(const Verb, Folder: string; const Args: TArray<string>);
+begin
+  var Path := FBox.PathOf(Folder + Args[0]);
+  case Verb of
+    'write': FBox.WriteFile(Folder + Args[0], Unescape(Args[1]));
+    'append':
+      FBox.WriteFile(Folder + Args[0], FBox.ReadFile(Folder + Args[0]) + Unescape(Args[1]));
+    'rm':
+      if DirectoryExists(Path) then
+        TDirectory.Delete(Path, True)
+      else
+        TFile.Delete(Path);
+    'mkdir': TDirectory.CreateDirectory(Path);
+    'mv': TFileSystem.Host.Rename(Path, FBox.PathOf(Folder + Args[1]));
+  end;
+end;
+
+procedure TTwin.RunAndLook(const Words: TArray<string>; IsExact: Boolean);
+begin
+  FBox.Tick;
+  var Results: TArray<TRunResult> := [];
+  for var Side in Sides do
+  begin
+    var Args: TArray<string> := [];
+    for var Word in Words do
+      Args := Args + [Unescape(Expand(Word, Side))];
+    if Side = 'g' then
+      Results := Results + [FBox.Git(Side + FFolder, Args)]
+    else
+      Results := Results + [FBox.Pit(Side + FFolder, Args)];
+  end;
+  var Line := string.Join(' ', Words);
+  if Results[0].Code <> Results[1].Code then
+    Fail(
+      Format(
+        'exit code of `%s`: git %d, pit %d'#10'--- git'#10'%s%s'#10'--- pit'#10'%s%s',
+        [
+          Line,
+          Results[0].Code,
+          Results[1].Code,
+          Results[0].Output,
+          Results[0].Error,
+          Results[1].Output,
+          Results[1].Error
+        ]
+      )
+    );
+  if IsExact then
+    Compare(
+      'output of `' + Line + '`',
+      Results[0].Output.Replace(FBox.PathOf('g'), 'ROOT'),
+      Results[1].Output.Replace(FBox.PathOf('p'), 'ROOT')
+    );
+  Compare('files after `' + Line + '`', Contents('g'), Contents('p'));
+end;
+
+function TTwin.Contents(const Side: string): string;
+begin
+  Result := '';
+  var Root := FBox.PathOf(Side);
+  var Paths := TDirectory.GetFiles(Root, TSearchOption.soAllDirectories);
+  for var I := 0 to High(Paths) do
+    Paths[I] := Paths[I].Replace('\', '/').Substring(Length(Root) + 1);
+  TArray.Sort<string>(Paths);
+  for var Path in Paths do
+  begin
+    var Name := '/' + Path;
+    var Skip := False;
+    // Two of them are made by fetch and merge, which are not what this is about
+    var Others: TArray<string> := [
+      '/objects/',
+      '/hooks/',
+      '/info/',
+      '/COMMIT_EDITMSG',
+      '/description',
+      '/FETCH_HEAD',
+      '/AUTO_MERGE',
+      '/reftable/'
+    ];
+    for var Part in Others do
+      Skip := Skip or Name.Contains(Part);
+    if Skip then
+      Continue;
+    Result := Result + Path + #10;
+    if Name.EndsWith('/index') then
+      Continue;
+    var Text := TFile.ReadAllText(Root + '/' + Path);
+    // git leaves one without references in more places
+    if Name.EndsWith('/packed-refs') and (Length(Text.Trim.Split([#10])) < 2) then
+    begin
+      Result := Result.Substring(0, Length(Result) - Length(Path) - 1);
+      Continue;
+    end;
+    Result := Result + Text.Replace(Root, '$ROOT') + #10;
+  end;
+end;
+
 procedure TTwin.Run(const Script: string);
 begin
   for var Item in Script.Split([#10]) do
@@ -271,9 +389,11 @@ begin
       'git': OnlyGit(Rest);
       'cd': FFolder := IfThen(Rest[0] = '.', '', '/' + Rest[0]);
       'commit': Commit(Rest[0], Rest[1]);
-      'write':
+      'pit': RunAndLook(Rest, True);
+      'pit?': RunAndLook(Rest, False);
+      'write', 'append', 'rm', 'mkdir', 'mv':
         for var Side in Sides do
-          FBox.WriteFile(Side + FFolder + '/' + Rest[0], Rest[1].Replace('\n', #10));
+          ChangeFile(Words[0], Side + FFolder + '/', Rest);
       'state': CheckState(Rest[0]);
       'env':
       begin

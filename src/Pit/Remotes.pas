@@ -34,8 +34,10 @@ uses
   Pit.Revisions,
   Pit.Sparse,
   Pit.SparseCheckout,
+  Pit.SubmoduleCommands,
   Pit.Transport,
   Pit.Urls,
+  Pit.Worktrees,
   System.Generics.Collections,
   System.IOUtils,
   System.Math,
@@ -785,20 +787,34 @@ begin
   else
     PlanConfigured;
   PlanTags;
-  if not FRepo.Bare and not FOptions.UpdatesHead then
+  if not FOptions.UpdatesHead then
     for var Pair in FPairs.ToArray do
-      if (Pair.Target <> '') and (Pair.Target = FRepo.Refs.HeadBranch) then
+    begin
+      var User: string;
+      if Pair.Target.StartsWith('refs/heads/') and
+          FindBranchUser(FRepo, Pair.Target, True, User) then
+      begin
+        // What an earlier fetch has got no longer counts
+        if FOptions.WritesHead and not FOptions.Append and not FOptions.DryRun then
+          WriteText(FRepo.GitPath('FETCH_HEAD'), '');
         raise EPit.CreateFmt(
           'refusing to fetch into branch ''%s'' checked out at ''%s''',
-          [Pair.Target, FRepo.WorkTree]
+          [Pair.Target, User]
         );
+      end;
+    end;
   // What is in the way of new names goes first
   if FOptions.Prune then
   begin
     var Pruned := Given;
     if Length(Given) = 0 then
       Pruned := FOptions.Settings.FetchSpecs;
-    PruneRefs(Pruned);
+    FRepo.Refs.BeginBatch;
+    try
+      PruneRefs(Pruned);
+    finally
+      FRepo.Refs.EndBatch;
+    end;
   end;
   // In the order of the other side, which matters to servers of git that look for a depth
   var Wanted := TVec<TRemoteRef>.Create;
@@ -830,11 +846,16 @@ begin
   if FTags = '' then
     Load(PlanTags, Default(TDepthLimit));
   FRemote.Close;
-  for var Pair in FPairs.ToArray do
-    Update(Pair);
-  if FOptions.Atomic and not FHasFailed then
-    for var Change in Changes.ToArray do
-      Change();
+  FRepo.Refs.BeginBatch;
+  try
+    for var Pair in FPairs.ToArray do
+      Update(Pair);
+    if FOptions.Atomic and not FHasFailed then
+      for var Change in Changes.ToArray do
+        Change();
+  finally
+    FRepo.Refs.EndBatch;
+  end;
 
   if FOptions.Porcelain then
   begin
@@ -867,7 +888,7 @@ const
       'dry-run progress a|append atomic porcelain refmap= upload-pack= o|server-option= ' +
       'k|keep u|update-head-ok update-shallow set-upstream write-fetch-head filter= refetch ' +
       'negotiation-tip= show-forced-updates auto-gc auto-maintenance write-commit-graph ' +
-      'j|jobs= 4|ipv4 6|ipv6 ' + DepthOptions;
+      'j|jobs= 4|ipv4 6|ipv6 recurse-submodules=? no-recurse-submodules ' + DepthOptions;
 
 // What the arguments say, for any remote
 function FetchOptionsOf(
@@ -985,7 +1006,21 @@ begin
     Result := Result + ' --ipv6';
 end;
 
-function FetchNamed(const Context: TContext): Integer;
+// What all references stand for, when there are submodules that this matters to
+function TipsOf(const Repo: TRepo): TArray<TOid>;
+begin
+  Result := [];
+  if not IsDirectory(Repo.GitPath('modules')) and not IsFile(Repo.FullPath('.gitmodules')) then
+    Exit;
+  var Id: TOid;
+  for var Item in Repo.Refs.List do
+    if Repo.Objects.TryPeel(Item.Id, TObjectKind.Commit, Id) then
+      Result := Result + [Id];
+  if not Repo.HeadCommit.IsZero then
+    Result := Result + [Repo.HeadCommit];
+end;
+
+function FetchHere(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, FetchFlags);
   var Repo := Context.Repo;
@@ -1077,8 +1112,18 @@ end;
 
 function RunFetch(const Context: TContext): Integer;
 begin
-  Result := FetchNamed(Context);
-  if not TArray.Contains<string>(Context.Arguments, '--dry-run') then
+  var Known := TipsOf(Context.Repo);
+  Result := FetchHere(Context);
+  var Args := TArgs.Create(Context.Arguments, FetchFlags);
+  if (Result = 0) and not Args.Has('dry-run') then
+    Result := FetchSubmodules(
+      Context,
+      RecursionOption(Args),
+      TipsOf(Context.Repo),
+      Known,
+      Args.Has('quiet')
+    );
+  if not Args.Has('dry-run') then
     UpdateCommitGraph(Context.Repo, 'fetch.writecommitgraph', False, True);
 end;
 
@@ -1098,7 +1143,17 @@ begin
   // The branch that is checked out is moved by the merge
   Options.UpdatesHead := False;
   var Action := Options.Action;
+  var Known := TipsOf(Repo);
   Result := DoFetch(Context, Args, Options);
+  if Result <> 0 then
+    Exit;
+  Result := FetchSubmodules(
+    Context,
+    RecursionOption(Args),
+    TipsOf(Repo),
+    Known,
+    Args.Has('quiet')
+  );
   if Result <> 0 then
     Exit;
   // What FETCH_HEAD says is for a merge
@@ -1138,10 +1193,20 @@ begin
     if not IsTold then
       raise EPit.Create('Need to specify how to reconcile divergent branches.');
   end;
+  // Afterwards the submodules get the commits of the new index
+  var UpdateSubmodules: TFunc<Integer, Integer> :=
+      function(Code: Integer): Integer
+      begin
+        Result := Code;
+        if (Code <> 0) or not WantsRecursion(Repo, RecursionOption(Args)) then
+          Exit;
+        var Rest: TArray<string> := ['submodule', 'update', '--recursive'];
+        if WantsRebase then
+          Rest := Rest + ['--rebase'];
+        Result := RunInside(Context, Repo.WorkTree, Rest);
+      end;
   if WantsRebase and not CanForward then
-  begin
-    Exit(RebaseForPull(Context, Target, Action));
-  end;
+    Exit(UpdateSubmodules(RebaseForPull(Context, Target, Action)));
   var Branch := Repo.Refs.HeadBranch;
   var Message := 'Merge ' + Words;
   if (Branch <> 'refs/heads/main') and (Branch <> 'refs/heads/master') then
@@ -1154,6 +1219,7 @@ begin
     Args.Has('no-ff'),
     Args.Has('quiet')
   );
+  Result := UpdateSubmodules(Result);
 end;
 
 { clone }
@@ -1187,15 +1253,12 @@ begin
   for var Ending in Endings do
   begin
     var Folder := Path + Ending;
-    if IsFile(Folder) then
+    if IsFile(Folder) and ReadText(Folder).StartsWith('gitdir: ') then
+      Folder := ReadGitFile(Folder);
+    if (Folder <> '') and LooksLikeGitDir(Folder) then
     begin
-      var Text := ReadText(Folder).Trim;
-      if Text.StartsWith('gitdir: ') then
-        Folder := JoinPath(ParentOf(Folder), Text.Substring(8));
-    end;
-    if IsFile(Folder + '/HEAD') and IsDirectory(Folder + '/objects') then
-    begin
-      Objects := AbsolutePath(Folder + '/objects');
+      // Those of a linked work tree are in the main repository
+      Objects := AbsolutePath(CommonDirOf(Folder) + '/objects');
       Exit(True);
     end;
   end;
@@ -1320,7 +1383,9 @@ const
   CloneFlags = 'q|quiet bare n|no-checkout b|branch= o|origin= u|upload-pack= l|local tags ' +
       'v|verbose single-branch mirror progress c|config= hardlinks s|shared reference= ' +
       'reference-if-able= dissociate separate-git-dir= template= filter= server-option= ' +
-      'reject-shallow j|jobs= 4|ipv4 6|ipv6 sparse ' + DepthOptions;
+      'reject-shallow j|jobs= 4|ipv4 6|ipv6 ref-format= recurse-submodules|recursive=? ' +
+      'shallow-submodules no-shallow-submodules remote-submodules no-remote-submodules ' +
+      'also-filter-submodules sparse ' + DepthOptions;
 
 function UsageError(const Message: string): EPit;
 begin
@@ -1406,6 +1471,15 @@ begin
         [Args.Get('separate-git-dir')]
       );
     GitDir := SeparateDir;
+  end;
+  if Args.Has('also-filter-submodules') then
+  begin
+    if not Args.Has('filter') then
+      raise EPit.Create('the option ''--also-filter-submodules'' requires ''--filter''');
+    if not Args.Has('recursive') then
+      raise EPit.Create(
+        'the option ''--also-filter-submodules'' requires ''--recurse-submodules'''
+      );
   end;
   Result := 0;
   var Limit := TDepthLimit.FromArgs(Args, nil);
@@ -1496,7 +1570,7 @@ begin
     if HeadBranch.StartsWith('refs/heads/') then
       DefaultBranch := ShortRefName(HeadBranch);
     MakeDirectories(Target);
-    InitRepo(GitDir, IsBare, DefaultBranch);
+    InitRepo(GitDir, IsBare, DefaultBranch, ChooseRefFormat(Args.Get('ref-format'), Global));
     if SeparateDir <> '' then
       WriteText(Target + '/.git', 'gitdir: ' + SeparateDir + NewLine);
     var Template := EnvVar('GIT_TEMPLATE_DIR');
@@ -1507,6 +1581,17 @@ begin
     else if Template <> '' then
       CopyTemplate(GitDir, Context.FullPath(Template));
     var ConfigPath := GitDir + '/config';
+    for var Pattern in Args.GetAll('recursive') do
+      SetConfigValue(ConfigPath, 'submodule.active', IfThen(Pattern = '', '.', Pattern), True);
+    if Args.Has('recursive') and (Args.Has('reference') or Args.Has('reference-if-able')) then
+    begin
+      SetConfigValue(ConfigPath, 'submodule.alternatelocation', 'superproject');
+      SetConfigValue(
+        ConfigPath,
+        'submodule.alternateerrorstrategy',
+        IfThen(Args.Has('reference'), 'die', 'info')
+      );
+    end;
     for var Text in Args.GetAll('config') do
       if Text.Contains('=') then
         SetConfigValue(
@@ -1665,54 +1750,72 @@ begin
       Context.Reopen;
       Repo := Context.Repo;
     end;
-    var Reason := 'clone: from ' + PublicUrl(Url);
-    if IsBare then
-    begin
-      if not HeadBranch.StartsWith('refs/heads/') and not HeadId.IsZero then
-        Repo.Refs.UpdateDirect('HEAD', Repo.Objects.Peel(HeadId, TObjectKind.Commit), '');
-      Exit;
-    end;
-    var TrackedHead := 'refs/remotes/' + OriginName + '/HEAD';
-    if RemoteHead.StartsWith('refs/heads/') then
-    begin
-      var Tracking := 'refs/remotes/' + OriginName + '/' + ShortRefName(RemoteHead);
-      var Id: TOid;
-      if Repo.Refs.TryRead(Tracking, Id) then
+    Repo.Refs.BeginBatch;
+    try
+      var Reason := 'clone: from ' + PublicUrl(Url);
+      if IsBare then
       begin
-        Repo.Refs.SetSymbolic(TrackedHead, Tracking);
-        Repo.Refs.LogOnly(TrackedHead, TOid.Zero, Id, Reason);
+        if not HeadBranch.StartsWith('refs/heads/') and not HeadId.IsZero then
+          Repo.Refs.UpdateDirect('HEAD', Repo.Objects.Peel(HeadId, TObjectKind.Commit), '');
+        Exit;
       end;
+      var TrackedHead := 'refs/remotes/' + OriginName + '/HEAD';
+      if RemoteHead.StartsWith('refs/heads/') then
+      begin
+        var Tracking := 'refs/remotes/' + OriginName + '/' + ShortRefName(RemoteHead);
+        var Id: TOid;
+        if Repo.Refs.TryRead(Tracking, Id) then
+        begin
+          Repo.Refs.SetSymbolic(TrackedHead, Tracking);
+          Repo.Refs.LogOnly(TrackedHead, TOid.Zero, Id, Reason);
+        end;
+      end;
+      if HeadId.IsZero then
+      begin
+        Note('warning: remote HEAD refers to nonexistent ref, unable to checkout');
+        SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.remote', OriginName);
+        SetConfigValue(
+          ConfigPath,
+          'branch.' + DefaultBranch + '.merge',
+          'refs/heads/' + DefaultBranch
+        );
+        Exit;
+      end;
+      if Args.Has('sparse') then
+        StartSparse(Repo);
+      var Commit := Repo.Objects.Peel(HeadId, TObjectKind.Commit);
+      if HeadBranch.StartsWith('refs/heads/') then
+      begin
+        Repo.Refs.Update('HEAD', Commit, Reason);
+        SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.remote', OriginName);
+        SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.merge', HeadBranch);
+      end
+      else
+        Repo.Refs.UpdateDirect('HEAD', Commit, Reason);
+    finally
+      Repo.Refs.EndBatch;
     end;
-    if HeadId.IsZero then
-    begin
-      Note('warning: remote HEAD refers to nonexistent ref, unable to checkout');
-      SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.remote', OriginName);
-      SetConfigValue(
-        ConfigPath,
-        'branch.' + DefaultBranch + '.merge',
-        'refs/heads/' + DefaultBranch
-      );
-      Exit;
-    end;
-    if Args.Has('sparse') then
-      StartSparse(Repo);
-    var Commit := Repo.Objects.Peel(HeadId, TObjectKind.Commit);
-    if HeadBranch.StartsWith('refs/heads/') then
-    begin
-      Repo.Refs.Update('HEAD', Commit, Reason);
-      SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.remote', OriginName);
-      SetConfigValue(ConfigPath, 'branch.' + DefaultBranch + '.merge', HeadBranch);
-    end
-    else
-      Repo.Refs.UpdateDirect('HEAD', Commit, Reason);
     if not Args.Has('no-checkout') then
     begin
       var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
       var Checkout := TCheckout.Create(Repo, Index);
       if Args.Has('sparse') then
         Checkout.Sparse := TSparse.Create(ConeLines([]), True);
-      Checkout.Force(Repo.Objects.ReadCommit(Commit).Tree);
+      Checkout.Force(Repo.HeadTree);
       Index.Save;
+      if Args.Has('recursive') then
+      begin
+        var Rest: TArray<string> := [];
+        if IsQuiet then
+          Rest := Rest + ['--quiet'];
+        if Args.Has('shallow-submodules') then
+          Rest := Rest + ['--depth', '1'];
+        if Args.Has('remote-submodules') then
+          Rest := Rest + ['--remote', '--no-fetch'];
+        if Args.Has('also-filter-submodules') then
+          Rest := Rest + ['--filter', LaterFilter];
+        Result := CloneSubmodules(Context, Rest);
+      end;
     end;
   except
     // Nothing is left of a clone that has failed
@@ -1787,6 +1890,8 @@ type
     procedure GiveAdvice;
     function TrackingOf(const Name: string): string;
   public
+    // Called with the commits that are sent and those of the other side. Returns whether to go on
+    BeforeSend: TFunc<TArray<TOid>, TArray<TOid>, Boolean>;
     constructor Create(
       const ARepo: TRepo;
       const ARemote: TRemote;
@@ -2399,6 +2504,31 @@ begin
     Judge(Item);
     FItems[I] := Item;
   end;
+  if Assigned(BeforeSend) and not FOptions.DryRun then
+  begin
+    var Commits: TArray<TOid> := [];
+    var Theirs: TArray<TOid> := [];
+    var IsNeeded := False;
+    var Id: TOid;
+    for var Item in FItems.ToArray do
+    begin
+      if Item.IsRejected or Item.IsUpToDate then
+        Continue;
+      IsNeeded := True;
+      if not Item.Update.NewId.IsZero and
+          FRepo.Objects.TryPeel(Item.Update.NewId, TObjectKind.Commit, Id) then
+        Commits := Commits + [Id];
+    end;
+    for var Ref in FRefs do
+      if FRepo.Objects.Exists(Ref.Id) and
+          FRepo.Objects.TryPeel(Ref.Id, TObjectKind.Commit, Id) then
+        Theirs := Theirs + [Id];
+    if IsNeeded and not BeforeSend(Commits, Theirs) then
+    begin
+      FRemote.Close;
+      Exit(0);
+    end;
+  end;
   Send;
   FRemote.Close;
   var HasFailed := False;
@@ -2410,6 +2540,7 @@ begin
   end;
   Report;
   // The tracking references are now as those of the other side
+  FRepo.Refs.BeginBatch;
   if not FOptions.DryRun then
     for var Item in FItems.ToArray do
     begin
@@ -2430,6 +2561,7 @@ begin
       else if not Old.IsZero then
         FRepo.Refs.Delete(Tracking);
     end;
+  FRepo.Refs.EndBatch;
   if FOptions.Porcelain then
     EmitLine('Done')
   else if not HasFailed and not HasChanged and not FOptions.Quiet then
@@ -2570,7 +2702,8 @@ end;
 const
   PushFlags = 'f|force d|delete u|set-upstream all branches tags mirror n|dry-run porcelain ' +
       'q|quiet v|verbose force-with-lease=? force-if-includes atomic prune follow-tags ' +
-      'o|push-option= progress repo= receive-pack= exec= thin 4|ipv4 6|ipv6';
+      'o|push-option= progress repo= receive-pack= exec= thin 4|ipv4 6|ipv6 ' +
+      'recurse-submodules= no-recurse-submodules';
 
 function RunPush(const Context: TContext): Integer;
 begin
@@ -2669,6 +2802,12 @@ begin
   end;
 
   Result := 0;
+  var Recursion := RecursionOption(Args);
+  if Recursion = '' then
+    Recursion := Repo.Config.Get(
+      'push.recursesubmodules',
+      IfThen(Repo.Config.GetBool('submodule.recurse', False), 'on-demand', 'no')
+    );
   for var Url in Options.Settings.PushUrls do
   begin
     var Transport := DefaultOptions;
@@ -2686,7 +2825,15 @@ begin
       Repo.Config,
       Transport
     );
-    if TPusher.Create(Repo, Remote, Url, Options).Run <> 0 then
+    var Pusher := TPusher.Create(Repo, Remote, Url, Options);
+    if Recursion <> 'no' then
+      Pusher.BeforeSend :=
+          function(Commits, Theirs: TArray<TOid>): Boolean
+          begin
+            PushSubmodules(Context, Recursion, Commits, Theirs, RemoteName, Options.Quiet);
+            Result := Recursion <> 'only';
+          end;
+    if Pusher.Run <> 0 then
       Result := 1;
   end;
 end;

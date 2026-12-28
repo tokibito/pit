@@ -138,6 +138,8 @@ function CheckConnected(
 ): TConnection;
 begin
   Result := Default(TConnection);
+  var Old := Objects.IgnoresReplacements;
+  Objects.IgnoresReplacements := True;
   var Hidden: TArray<TOid> := [];
   for var Id in Known do
   begin
@@ -211,6 +213,7 @@ begin
       end;
     end;
   finally
+    Objects.IgnoresReplacements := Old;
     Seen.Free;
   end;
   Result.IsComplete := True;

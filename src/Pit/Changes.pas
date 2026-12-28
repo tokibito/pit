@@ -28,10 +28,15 @@ type
     OldId, NewId: TOid;
     // Percent of a rename
     Score: Integer;
+    // Of a submodule in the work tree: a sum of the constants below
+    Dirt: Integer;
   end;
 
 const
   DefaultRenameScore = 50;
+  DirtCommits = 1;
+  DirtModified = 2;
+  DirtUntracked = 4;
 
 // The files of a tree in the order of the index
 function FlattenTree(const Objects: TObjectStore; const Tree: TOid): TArray<TFileEntry>;
@@ -60,14 +65,15 @@ type
 
 // Joins deleted and added files that are alike to renames. Empty files count only when
 // RenameEmpty is set. Only the sources Relevant accepts are compared by contents; files that are
-// exactly the same are always found.
+// exactly the same are always found. Submodules are only joined when they have the same commit.
 function DetectRenames(
   const Objects: TObjectStore;
   const Changes: TArray<TChange>;
   MinScore: Integer = DefaultRenameScore;
   RenameEmpty: Boolean = True;
   const Relevant: TSourceFilter = nil;
-  const ReadNew: TContentReader = nil
+  const ReadNew: TContentReader = nil;
+  WithSubmodules: Boolean = True
 ): TArray<TChange>;
 
 // In a partial clone, gets the contents of all the files in one go
@@ -534,7 +540,8 @@ function DetectRenames(
   MinScore: Integer;
   RenameEmpty: Boolean;
   const Relevant: TSourceFilter;
-  const ReadNew: TContentReader
+  const ReadNew: TContentReader;
+  WithSubmodules: Boolean
 ): TArray<TChange>;
 begin
   var Sources := TVec<Integer>.Create;
@@ -542,10 +549,10 @@ begin
   var EmptyBlob := HashObject(TObjectKind.Blob, []);
   for var I := 0 to High(Changes) do
   begin
-    if (Changes[I].Status = 'D') and (Changes[I].OldMode <> ModeSubmodule) and
+    if (Changes[I].Status = 'D') and (WithSubmodules or (Changes[I].OldMode <> ModeSubmodule)) and
         (RenameEmpty or (Changes[I].OldId <> EmptyBlob)) then
       Sources.Add(I);
-    if (Changes[I].Status = 'A') and (Changes[I].NewMode <> ModeSubmodule) and
+    if (Changes[I].Status = 'A') and (WithSubmodules or (Changes[I].NewMode <> ModeSubmodule)) and
         (RenameEmpty or (Changes[I].NewId <> EmptyBlob)) then
       Targets.Add(I);
   end;
@@ -644,6 +651,9 @@ begin
       var ScoreOf: TFunc<Integer, Integer, Integer> :=
           function(Source, Target: Integer): Integer
           begin
+            // These have no contents here
+            if Changes[Source].OldMode = ModeSubmodule then
+              Exit(0);
             var A := ChunksOf(Changes[Source].OldId);
             var B: TChunks;
             if Assigned(ReadNew) and not Cache.TryGetValue(Changes[Target].NewId, B) then

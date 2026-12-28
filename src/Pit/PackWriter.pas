@@ -960,10 +960,16 @@ begin
   var Target := TMemoryStream.Create;
   var Whole := Settings;
   Whole.MaxSize := 0;
-  var Builder := TPackBuilder.Create(Objects, Whole);
-  Builder.Prepare(Items);
-  var IsFull: Boolean;
-  Result := Builder.Run(Target, IsFull);
+  var Old := Objects.IgnoresReplacements;
+  Objects.IgnoresReplacements := True;
+  try
+    var Builder := TPackBuilder.Create(Objects, Whole);
+    Builder.Prepare(Items);
+    var IsFull: Boolean;
+    Result := Builder.Run(Target, IsFull);
+  finally
+    Objects.IgnoresReplacements := Old;
+  end;
   Result.Pack := Target.ToBytes;
 end;
 
@@ -1004,51 +1010,57 @@ function WritePackFiles(
 begin
   Result := [];
   MakeDirectories(ParentOf(Prefix));
-  var Builder := TPackBuilder.Create(Objects, Settings);
-  Builder.Prepare(Items);
-  // git removes files with such a name when they are old
-  var Temp := ParentOf(Prefix) + '/tmp_pack_' + Int64(GetProcessId).ToString;
-  repeat
-    try
-      var Written: TPackResult;
-      var Hash: TBytes;
-      var Target := TFileStream.Create(Temp, fmCreate);
+  var Old := Objects.IgnoresReplacements;
+  Objects.IgnoresReplacements := True;
+  try
+    var Builder := TPackBuilder.Create(Objects, Settings);
+    Builder.Prepare(Items);
+    // git removes files with such a name when they are old
+    var Temp := ParentOf(Prefix) + '/tmp_pack_' + Int64(GetProcessId).ToString;
+    repeat
       try
-        var IsFull: Boolean;
-        Written := Builder.Run(Target, IsFull);
-        if IsFull then
-          Written := ResultOf(
-            Builder.Items.ToArray,
-            CorrectCount(Target, Builder.Items.Count)
-          );
-        Hash := Copy(Written.Index, Length(Written.Index) - 2 * OidSize, OidSize);
-      finally
-        Target.Close;
-      end;
-      Written.Path := Prefix + '-' + Written.Name;
-      Result := Result + [Written];
-      if not IsFile(Written.Path + '.idx') then
-      begin
-        // The mark first, so that the pack is never without it
-        if Settings.IsPromised then
-          WriteText(Written.Path + '.promisor', '');
-        TFileSystem.Host.Rename(Temp, Written.Path + '.pack');
-        SetReadOnly(Written.Path + '.pack');
-        WriteFile(Written.Path + '.rev', Written.Reverse);
-        SetReadOnly(Written.Path + '.rev');
-        if Times <> nil then
-        begin
-          WriteFile(Written.Path + '.mtimes', BuildTimes(Builder.Items.ToArray, Hash, Times));
-          SetReadOnly(Written.Path + '.mtimes');
+        var Written: TPackResult;
+        var Hash: TBytes;
+        var Target := TFileStream.Create(Temp, fmCreate);
+        try
+          var IsFull: Boolean;
+          Written := Builder.Run(Target, IsFull);
+          if IsFull then
+            Written := ResultOf(
+              Builder.Items.ToArray,
+              CorrectCount(Target, Builder.Items.Count)
+            );
+          Hash := Copy(Written.Index, Length(Written.Index) - 2 * OidSize, OidSize);
+        finally
+          Target.Close;
         end;
-        // The index last: git looks for it first
-        WriteFile(Written.Path + '.idx', Written.Index);
-        SetReadOnly(Written.Path + '.idx');
+        Written.Path := Prefix + '-' + Written.Name;
+        Result := Result + [Written];
+        if not IsFile(Written.Path + '.idx') then
+        begin
+          // The mark first, so that the pack is never without it
+          if Settings.IsPromised then
+            WriteText(Written.Path + '.promisor', '');
+          TFileSystem.Host.Rename(Temp, Written.Path + '.pack');
+          SetReadOnly(Written.Path + '.pack');
+          WriteFile(Written.Path + '.rev', Written.Reverse);
+          SetReadOnly(Written.Path + '.rev');
+          if Times <> nil then
+          begin
+            WriteFile(Written.Path + '.mtimes', BuildTimes(Builder.Items.ToArray, Hash, Times));
+            SetReadOnly(Written.Path + '.mtimes');
+          end;
+          // The index last: git looks for it first
+          WriteFile(Written.Path + '.idx', Written.Index);
+          SetReadOnly(Written.Path + '.idx');
+        end;
+      finally
+        RemoveFile(Temp);
       end;
-    finally
-      RemoveFile(Temp);
-    end;
-  until Builder.IsDone;
+    until Builder.IsDone;
+  finally
+    Objects.IgnoresReplacements := Old;
+  end;
 end;
 
 { Indexing }
@@ -1090,7 +1102,7 @@ begin
     Exit(Pack.ReadAt(Offset));
   if Borrowed.TryGetValue(Id, Result) then
     Exit;
-  Result := Objects.Read(Id);
+  Result := Objects.ReadBase(Id);
   Borrowed.Add(Id, Result);
 end;
 
@@ -1896,7 +1908,13 @@ function CollectObjects(
   const Options: TCollectOptions
 ): TArray<TPackItem>;
 begin
-  Result := TCollector.Create(Objects, Options).Run(Tips, Hidden);
+  var Old := Objects.IgnoresReplacements;
+  Objects.IgnoresReplacements := True;
+  try
+    Result := TCollector.Create(Objects, Options).Run(Tips, Hidden);
+  finally
+    Objects.IgnoresReplacements := Old;
+  end;
 end;
 
 end.

@@ -38,6 +38,7 @@ uses
   Pit.Pack,
   Pit.Promisors,
   Pit.Revisions,
+  Pit.Worktrees,
   Puy.Console,
   System.Classes,
   System.Generics.Collections,
@@ -234,6 +235,7 @@ procedure PruneLoose(const Repo: TRepo; const Before: Int64; Show, DryRun: Boole
 begin
   if Length(Repo.Objects.LooseIds) = 0 then
     Exit;
+  Repo.Objects.IgnoresReplacements := True;
   var HasDeleted := False;
   var Known := THashSet<TOid>.Create;
   var Times: TDictionary<TOid, Int64> := nil;
@@ -336,6 +338,7 @@ type
     function TakeFiltered(const Items: TVec<TPackItem>): TArray<TPackItem>;
     // The packs that together are too small for the progression
     function SmallPacks: TArray<TPack>;
+    procedure MakePacks;
     procedure HandleUnreachable(const Reachable: TArray<TPackItem>; const Written: TVec<string>);
   public
     constructor Create(const ARepo: TRepo; const AOptions: TRepackOptions);
@@ -504,6 +507,18 @@ begin
 end;
 
 procedure TRepacker.Run;
+begin
+  // Both an object and what replaces it are kept
+  var Old := FRepo.Objects.IgnoresReplacements;
+  FRepo.Objects.IgnoresReplacements := True;
+  try
+    MakePacks;
+  finally
+    FRepo.Objects.IgnoresReplacements := Old;
+  end;
+end;
+
+procedure TRepacker.MakePacks;
 begin
   var Written := TVec<string>.Create;
   var Items := TVec<TPackItem>.Create;
@@ -851,6 +866,12 @@ begin
   if Repo.Config.GetBool('gc.packrefs', True) then
     PackRefs(Repo);
   ExpireLogs(Repo);
+  PruneWorktrees(
+    Repo,
+    ExpiryTime(Repo.Config.Get('gc.worktreepruneexpire', '3.months.ago')),
+    False,
+    False
+  );
   TRepacker.Create(Repo, Options).Run;
   if Limit >= 0 then
     PruneLoose(Repo, Limit, False, False);

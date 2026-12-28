@@ -59,12 +59,13 @@ var
 
 procedure FlushOutput;
 begin
-  if (Pending = nil) or (Pending.Size = 0) then
-    Exit;
-  var Bytes := Pending.ToBytes;
-  Pending.Clear;
-  TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes));
-  // Someone at the other end of a pipe may be waiting
+  if (Pending <> nil) and (Pending.Size > 0) then
+  begin
+    var Bytes := Pending.ToBytes;
+    Pending.Clear;
+    TConsole.Output.WriteBuffer(Bytes, 0, Length(Bytes));
+  end;
+  // Another program may write to it next
   Flush(Output);
 end;
 

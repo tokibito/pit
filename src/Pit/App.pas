@@ -28,11 +28,15 @@ uses
   Pit.Platform,
   Pit.Plumbing,
   Pit.Promisors,
+  Pit.RefCommands,
   Pit.RemoteCommands,
   Pit.Remotes,
   Pit.Repacking,
   Pit.Serving,
   Pit.SparseCheckout,
+  Pit.SubmoduleCommands,
+  Pit.WorktreeCommands,
+  Puy.OS,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -52,6 +56,9 @@ begin
   RegisterMultiPack;
   RegisterRepacking;
   RegisterSparse;
+  RegisterRefCommands;
+  RegisterWorktreeCommands;
+  RegisterSubmoduleCommands;
 end;
 
 function UsageText: string;
@@ -64,6 +71,7 @@ function RunCommand(const Arguments: TArray<string>): Integer;
 begin
   var Context := TContext.Create;
   Context.Directory := CurrentDirectory;
+  KnowSubmodules(Context);
   var I := 0;
   while (I < Length(Arguments)) and Arguments[I].StartsWith('-') do
   begin
@@ -88,6 +96,7 @@ begin
           Context.Overrides := Context.Overrides + [Arguments[I]];
       end;
       '--no-pager': ;
+      '--no-replace-objects': SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1');
       '--version', '-v':
       begin
         EmitLine('pit version ' + PitVersion);

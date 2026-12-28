@@ -85,7 +85,7 @@ type
     procedure Tell(const Text: string);
     // The reason why a command is refused, or an empty string
     function Refusal(const Item: TPushCommand): string;
-    function UpdateWorkTree(const Item: TPushCommand): string;
+    function UpdateWorkTree(const Path: string; const Item: TPushCommand): string;
     procedure Apply(var Item: TPushCommand);
     procedure Execute(var Commands: TArray<TPushCommand>);
   public
@@ -123,6 +123,7 @@ uses
   Pit.Platform,
   Pit.Revisions,
   Pit.WorkTree,
+  Pit.Worktrees,
   Puy.Console,
   System.Classes;
 
@@ -135,17 +136,15 @@ function TryOpen(const Path: string; out Repo: TRepo): Boolean;
 begin
   Repo := nil;
   var Folder := Path;
-  // `gitdir: PATH`
+  // `gitdir: PATH`, as in a submodule and in a linked work tree
   if IsFile(Folder) then
-  begin
-    var Text := ReadText(Folder).Trim;
-    if not Text.StartsWith('gitdir: ') then
+    if ReadText(Folder).StartsWith('gitdir: ') then
+      Folder := ReadGitFile(Folder)
+    else
       Exit(False);
-    Folder := JoinPath(ParentOf(Folder), Text.Substring(8));
-  end;
-  if not IsFile(Folder + '/HEAD') or not IsDirectory(Folder + '/objects') or
-      not IsDirectory(Folder + '/refs') then
+  if (Folder = '') or not LooksLikeGitDir(Folder) then
     Exit(False);
+  CheckOwner(Folder, [Folder], []);
   var Tree := '';
   if NameOf(Folder) = '.git' then
     Tree := ParentOf(Folder);
@@ -954,7 +953,9 @@ end;
 function TReceivePack.Refusal(const Item: TPushCommand): string;
 begin
   Result := '';
-  var IsCurrent := (Item.Name <> '') and (FRepo.Refs.HeadBranch = Item.Name);
+  // Checked out here or in another work tree
+  var User: string;
+  var IsCurrent := (Item.Name <> '') and FindBranchUser(FRepo, Item.Name, True, User);
   if not Item.Name.StartsWith('refs/') or not IsValidRefName(Item.Name) then
   begin
     Tell('error: refusing to update funny ref ''' + Item.Name + ''' remotely');
@@ -965,10 +966,13 @@ begin
       Exit('deny deleting a hidden ref')
     else
       Exit('deny updating a hidden ref');
-  if IsCurrent and not FRepo.Bare and not Item.NewId.IsZero then
+  // Deleting the branch of another work tree counts as well
+  if IsCurrent and (not Item.NewId.IsZero or (User <> FRepo.WorkTree)) then
     case FRepo.Config.Get('receive.denycurrentbranch', 'refuse').ToLower of
       'ignore', 'false', 'no', 'off', '0': ;
-      'updateinstead': Exit(UpdateWorkTree(Item));
+      'updateinstead':
+        if not Item.NewId.IsZero then
+          Exit(UpdateWorkTree(User, Item));
       'warn': Tell('warning: updating the current branch');
     else
       Tell('error: refusing to update checked out branch: ' + Item.Name);
@@ -996,7 +1000,7 @@ begin
       Tell('error: denying ref deletion for ' + Item.Name);
       Exit('deletion prohibited');
     end;
-    if IsCurrent and not Item.OldId.IsZero then
+    if (IsCurrent or (FRepo.Refs.HeadBranch = Item.Name)) and not Item.OldId.IsZero then
       case FRepo.Config.Get('receive.denydeletecurrent', 'refuse').ToLower of
         'ignore', 'false', 'no', 'off', '0': ;
         'warn': Tell('warning: deleting the current branch');
@@ -1016,12 +1020,18 @@ begin
 end;
 
 // receive.denyCurrentBranch=updateInstead: only when nothing has been changed
-function TReceivePack.UpdateWorkTree(const Item: TPushCommand): string;
+function TReceivePack.UpdateWorkTree(
+  const Path: string;
+  const Item: TPushCommand
+): string;
 begin
   Result := '';
   try
-    var Index := TIndex.Create(FRepo.GitPath('index'), FRepo.WorkTree, True);
-    var Checkout := TCheckout.Create(FRepo, Index);
+    var Repo := FRepo;
+    if Path <> FRepo.WorkTree then
+      Repo := TRepo.Create(ReadGitFile(Path + '/.git'), Path, '', []);
+    var Index := TIndex.Create(Repo.IndexPathOf(Repo.GitDir), Repo.WorkTree, True);
+    var Checkout := TCheckout.Create(Repo, Index);
     for var Listed in Index.Entries do
     begin
       var Entry := Listed;
@@ -1031,9 +1041,9 @@ begin
       if Checkout.Tree.Check(Index, Entry, NewMode, NewId, Refreshed) <> TWorkState.Same then
         Exit('Working directory has unstaged changes');
     end;
-    if Length(DiffTreeIndex(FRepo.Objects, FRepo.HeadTree, Index)) > 0 then
+    if Length(DiffTreeIndex(Repo.Objects, Repo.HeadTree, Index)) > 0 then
       Exit('Working directory has staged changes');
-    Checkout.Move(FRepo.HeadTree, FRepo.Objects.ReadCommit(Item.NewId).Tree);
+    Checkout.Move(Repo.HeadTree, Repo.Objects.ReadCommit(Item.NewId).Tree);
     Index.Save;
   except
     on E: EPit do

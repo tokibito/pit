@@ -127,7 +127,9 @@ begin
   begin
     var Name := Format(Pattern, [Text]);
     // Only names such as HEAD and MERGE_HEAD are outside of refs/
-    if (Pattern = '%s') and not Name.StartsWith('refs/') and (Name <> Name.ToUpper) then
+    if (Pattern = '%s') and not Name.StartsWith('refs/') and
+        not Name.StartsWith('main-worktree/') and not Name.StartsWith('worktrees/') and
+        (Name <> Name.ToUpper) then
       Continue;
     if Repo.Refs.Exists(Name) then
       Exit(Name);

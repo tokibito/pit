@@ -22,6 +22,7 @@ type
     procedure Header(ForCommit: Boolean);
     procedure TrackingLines(const Branch: string);
     procedure OperationLines;
+    procedure SubmoduleLines;
     procedure TodoLines(const Folder: string);
     procedure ShowPath(const Mark, Path: string);
   public
@@ -38,7 +39,9 @@ type
       ShowUntracked: Boolean;
       Mode: TUntrackedMode;
       ShowIgnored: Boolean;
-      const AIndex: TIndex = nil
+      const AIndex: TIndex = nil;
+      // Which changes in submodules do not count: none, untracked, dirty or all
+      const IgnoreInSubmodules: string = ''
     );
     function HasStaged: Boolean;
     // ForCommit is set when a commit fails because there is nothing to commit
@@ -46,6 +49,15 @@ type
     // Porcelain paths are from the top of the work tree
     procedure ShowShort(WithBranch, Porcelain, WithZeros: Boolean);
   end;
+
+var
+  // Shows the commits of changed submodules. Set by the unit for them, which depends on this one
+  ShowModules: procedure(
+    const Repo: TRepo;
+    const Changes: TArray<TChange>;
+    Limit: Integer;
+    const Title: string
+  );
 
 function CurrentOperation(const Repo: TRepo): TOperation;
 // The two letters of an unmerged path, such as UU
@@ -58,6 +70,7 @@ function DetachedText(const Repo: TRepo): string;
 implementation
 
 uses
+  Pit.Config,
   Pit.Files,
   Pit.History,
   Pit.Oid,
@@ -75,9 +88,9 @@ begin
     Result := TOperation.Rebasing
   else if IsFile(Repo.GitPath('MERGE_HEAD')) then
     Result := TOperation.Merging
-  else if IsFile(Repo.GitPath('CHERRY_PICK_HEAD')) then
+  else if Repo.Refs.Exists('CHERRY_PICK_HEAD') then
     Result := TOperation.CherryPicking
-  else if IsFile(Repo.GitPath('REVERT_HEAD')) then
+  else if Repo.Refs.Exists('REVERT_HEAD') then
     Result := TOperation.Reverting
   else
     Result := TOperation.None;
@@ -108,7 +121,8 @@ constructor TStatus.Create(
   ShowUntracked: Boolean;
   Mode: TUntrackedMode;
   ShowIgnored: Boolean;
-  const AIndex: TIndex
+  const AIndex: TIndex;
+  const IgnoreInSubmodules: string
 );
 begin
   inherited Create;
@@ -129,6 +143,8 @@ begin
   end;
   Staged := DetectRenames(ARepo.Objects, Staged);
   var Tree := TWorkTree.Create(ARepo);
+  Tree.DefaultIgnore := 'none';
+  Tree.IgnoreInSubmodules := IgnoreInSubmodules;
   Unstaged := DetectRenames(
     ARepo.Objects,
     Tree.Changes(Index, Spec, True),
@@ -357,7 +373,7 @@ begin
         Text := 'reverting';
         Path := 'REVERT_HEAD';
       end;
-      var Id := TOid.Parse(ReadText(FRepo.GitPath(Path)).Trim);
+      var Id := Resolve(FRepo, Path);
       EmitLine('You are currently ' + Text + ' commit ' + FRepo.Objects.Abbreviate(Id) + '.');
       if HasConflicts then
         EmitLine('  (fix conflicts and run "git ' + Name + ' --continue")')
@@ -400,6 +416,20 @@ begin
   EmitLine(#9 + Mark + QuotePath(RelativeTo(FRepo.Prefix, Path)));
 end;
 
+// What is different in a submodule, in parentheses
+function DirtText(const Change: TChange): string;
+begin
+  Result := '';
+  if (Change.Dirt and DirtCommits) <> 0 then
+    Result := ', new commits';
+  if (Change.Dirt and DirtModified) <> 0 then
+    Result := Result + ', modified content';
+  if (Change.Dirt and DirtUntracked) <> 0 then
+    Result := Result + ', untracked content';
+  if Result <> '' then
+    Result := ' (' + Result.Substring(2) + ')';
+end;
+
 function LongMark(const Change: TChange): string;
 begin
   case Change.Status of
@@ -422,7 +452,33 @@ begin
             QuotePath(RelativeTo(FRepo.Prefix, Change.Path))
       )
     else
-      ShowPath(LongMark(Change), Change.Path);
+      EmitLine(
+        #9 + LongMark(Change) + QuotePath(RelativeTo(FRepo.Prefix, Change.Path)) +
+            DirtText(Change)
+      );
+end;
+
+// status.submoduleSummary: yes, no or how many commits
+procedure TStatus.SubmoduleLines;
+begin
+  var Setting := FRepo.Config.Get('status.submodulesummary', 'false');
+  var Limit := -1;
+  var IsOn: Boolean;
+  if not TryStrToInt(Setting, Limit) then
+  begin
+    Limit := -1;
+    if not ParseConfigBool(Setting, IsOn) then
+      raise EPit.CreateFmt(
+        'bad boolean config value ''%s'' for ''status.submodulesummary''',
+        [Setting]
+      );
+    if not IsOn then
+      Exit;
+  end;
+  if (Limit = 0) or not Assigned(ShowModules) then
+    Exit;
+  ShowModules(FRepo, Staged, Limit, 'Submodule changes to be committed:');
+  ShowModules(FRepo, Unstaged, Limit, 'Submodules changed but not updated:');
 end;
 
 procedure TStatus.ShowLong(ForCommit: Boolean);
@@ -491,9 +547,15 @@ begin
     else
       EmitLine('  (use "git add <file>..." to update what will be committed)');
     EmitLine('  (use "git restore <file>..." to discard changes in working directory)');
+    var HasDirt := False;
+    for var Change in Unstaged do
+      HasDirt := HasDirt or ((Change.Dirt and not DirtCommits) <> 0);
+    if HasDirt then
+      EmitLine('  (commit or discard the untracked or modified content in submodules)');
     ShowChanges(Unstaged);
     EmitLine('');
   end;
+  SubmoduleLines;
   if Length(Untracked) > 0 then
   begin
     EmitLine('Untracked files:');
@@ -577,11 +639,18 @@ begin
     end;
     for var Change in Unstaged do
     begin
+      var Letter := Change.Status;
+      // Only for people: a submodule without new commits
+      if not Porcelain and (Change.Dirt <> 0) and ((Change.Dirt and DirtCommits) = 0) then
+        if (Change.Dirt and DirtModified) <> 0 then
+          Letter := 'm'
+        else
+          Letter := '?';
       var Old: string;
       if Codes.TryGetValue(Change.Path, Old) then
-        Codes[Change.Path] := Old[1] + Change.Status
+        Codes[Change.Path] := Old[1] + Letter
       else
-        Codes.Add(Change.Path, ' ' + Change.Status);
+        Codes.Add(Change.Path, ' ' + Letter);
       if Change.Status = 'R' then
         OldNames.AddOrSetValue(Change.Path, Change.OldPath);
     end;

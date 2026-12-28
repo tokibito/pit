@@ -183,6 +183,9 @@ begin
   // Runs any test with the other format
   if GetEnvironmentVariable('PIT_TEST_FORMAT') = 'sha256' then
     UseSha256;
+  // The same for the storage of references. It needs a git that knows the format in PATH
+  if GetEnvironmentVariable('PIT_TEST_REFS') <> '' then
+    SetVariable('GIT_DEFAULT_REF_FORMAT', GetEnvironmentVariable('PIT_TEST_REFS'));
   Tick(0);
 end;
 

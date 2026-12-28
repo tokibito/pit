@@ -247,7 +247,23 @@ procedure SetSparseConfig(const Repo: TRepo; IsOn, IsCone: Boolean);
 begin
   // Each work tree has its own
   if not Repo.Config.GetBool('extensions.worktreeconfig', False) then
+  begin
     SetConfigValue(Repo.Config.LocalPath, 'extensions.worktreeConfig', 'true');
+    // What is only true for the main one goes there, or it would count for all from now on
+    var Shared := TConfig.Create;
+    Shared.LoadFile(Repo.Config.LocalPath);
+    var Main := Repo.CommonDir + '/config.worktree';
+    if Shared.GetBool('core.bare', False) then
+    begin
+      SetConfigValue(Main, 'core.bare', 'true');
+      UnsetConfigValue(Repo.Config.LocalPath, 'core.bare');
+    end;
+    if Shared.Get('core.worktree') <> '' then
+    begin
+      SetConfigValue(Main, 'core.worktree', Shared.Get('core.worktree'));
+      UnsetConfigValue(Repo.Config.LocalPath, 'core.worktree');
+    end;
+  end;
   var Path := Repo.GitPath('config.worktree');
   SetConfigValue(Path, 'core.sparseCheckout', LowerCase(IsOn.ToString));
   SetConfigValue(Path, 'core.sparseCheckoutCone', LowerCase(IsCone.ToString));

@@ -198,8 +198,8 @@ function LooksLikeUrl(const Text: string): Boolean;
 begin
   if Text.Contains('://') then
     Exit(True);
-  // `C:/x` is a path on Windows
-  if IsRooted(Text) then
+  // `C:/x` is a path on Windows, but `h:C:/x` is one on the host `h`
+  if IsRooted(Text) and (Text.LastIndexOf(':') <= 1) then
     Exit(False);
   var Colon := Text.IndexOf(':');
   var Slash := Text.IndexOf('/');
