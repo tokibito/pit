@@ -86,5 +86,9 @@ jobs:
       - run: puy build
       - name: Test
         run: |
+          # The shell of Windows puts its own git first
+          if [ -d "$RUNNER_TEMP/git243/cmd" ]; then
+            export PATH="$(cygpath "$RUNNER_TEMP/git243/cmd"):$PATH"
+          fi
           git --version
-          puy test
+          puy test --timeout 300
