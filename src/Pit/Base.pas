@@ -101,6 +101,10 @@ function QuotePath(const Path: string; AlsoSpaces: Boolean = False): string;
 
 implementation
 
+uses
+  Puy.Bytes,
+  System.Generics.Collections;
+
 { EPit }
 
 constructor EPit.Create(const Message: string);
@@ -232,11 +236,14 @@ procedure TByteBuilder.Add(const Bytes: TBytes; Offset, Count: Integer);
 begin
   if Count <= 0 then
     Exit;
-  // Below about 32 bytes the loop is faster than two calls to the stream
-  if (Count < 32) and (FUsed + Count <= SmallSize) then
+  if FUsed + Count <= SmallSize then
   begin
-    for var I := 0 to Count - 1 do
-      FSmall[FUsed + I] := Bytes[Offset + I];
+    // Below about 16 bytes the loop is faster
+    if Count < 16 then
+      for var I := 0 to Count - 1 do
+        FSmall[FUsed + I] := Bytes[Offset + I]
+    else
+      TArray.Copy<Byte>(Bytes, FSmall, Offset, FUsed, Count);
     Inc(FUsed, Count);
     Exit;
   end;
@@ -332,10 +339,9 @@ end;
 
 function IndexOfByte(const B: TBytes; Value: Integer; Offset: Integer): Integer;
 begin
-  for var I := Offset to High(B) do
-    if B[I] = Value then
-      Exit(I);
   Result := -1;
+  if Offset < Length(B) then
+    Result := BytesIndexOf(B, Byte(Value), Offset);
 end;
 
 function IsUtf8(const Bytes: TBytes): Boolean;

@@ -52,9 +52,18 @@ begin
   Pair.SetMode('run.sh', '755');
   Pair.Link('a.txt', 'link');
   Pair.CompareOutput := True;
-  Pair.Run(
-    ['update-index', '--add', 'a.txt', 'a/x', 'a/y/z', 'a-b', 'a0', 'run.sh', 'link', '日本語.txt']
-  );
+  Pair.Run([
+    'update-index',
+    '--add',
+    'a.txt',
+    'a/x',
+    'a/y/z',
+    'a-b',
+    'a0',
+    'run.sh',
+    'link',
+    '日本語.txt'
+  ]);
   Pair.Compare;
   var Tree := Pair.Ok('write-tree').Text;
   Pair.Ok('cat-file -p ' + Tree);

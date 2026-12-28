@@ -78,18 +78,6 @@ begin
   );
 end;
 
-[Test]
-procedure ComputesCrc32;
-begin
-  Assert(Crc32(BytesOf('123456789'), 0, 9) = $CBF43926);
-  // Both ways, for small and for large data
-  var Large := RandomBytes(TRandom.Create(1), 1000, 256);
-  var Expected := Crc32(Large, 0, 1000);
-  Large[999] := Large[999] xor 1;
-  Assert(Crc32(Large, 0, 1000) <> Expected);
-  Assert(Crc32(BytesOf(StringOfChar('a', 1000)), 0, 1000) = $9A38DA03);
-end;
-
 // A repository with some history, made by git
 function MakeHistory(const Box: TSandbox; const Name: string): Integer;
 begin

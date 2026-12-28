@@ -1,11 +1,38 @@
 # FRICTION
 
-Puy 0.3.0 で `pit` を書いていて見つけた不具合、不足している API、書きにくい点。
+Puy 0.3.0 で `pit` を書いていて見つけた不具合、不足している API、書きにくい点と、0.4.0 での状態。
 見つけた順に番号を振る。重要度順のまとめは `REPORT.md` にある。
 
 - 種類: **不足**(API や機能がない) / **不具合**(仕様か挙動がおかしい) / **性能** / **書きにくさ**
 - 影響: 高(外部コマンドや大きな迂回が必要) / 中(迂回できるが手間か損失がある) / 低
 - 再現コードは `puy run ファイル` でそのまま動く。コンパイルエラーになるものは、その旨を書いた
+
+## 0.4.0 での状態
+
+再現コードをすべて 0.4.0 で動かして確かめた。本文は 0.3.0 のときの記述のまま残す。
+
+| 番号 | 状態 | 0.4.0 で使えるもの、`pit` での対応 |
+| --- | --- | --- |
+| F-01 | 解消 | `TFile.GetInfo`、`SetPermissions`、`CreateSymLink`、`GetSymLinkTarget`。`find`、`chmod`、`ln` を呼ばなくなった |
+| F-02 | 解消 | `fmCreateNew` が調べるのと作るのを 1 回で行う。ロックファイルの隙がなくなった |
+| F-03 | 残る | |
+| F-04 | 解消 | `TArray.Copy<T>`(1 回 約 0.2 µs)。16 バイト以上で使う |
+| F-05 | 一部 | `ZDecompress` は 300 バイトで約 3 µs になった。`TZDecompressionStream` は 20 µs 以上のまま(下の F-21) |
+| F-06 | 解消 | `TEncoding.Latin1`、`GetEncoding(28591)`。`pit` は自作の関数のまま |
+| F-07 | 残る | メッセージが `KeyEquals` を教えるようになった |
+| F-08 | 残る | |
+| F-09 | 解消 | |
+| F-10 | 残る | |
+| F-11 | 残る | |
+| F-12 | 残る | |
+| F-13 | 残る | |
+| F-14 | 残る | |
+| F-15 | 解消 | 2 万回の追加が 2 ms |
+| F-16 | 解消 | `[AfterDoubleDash]`。`pit` は `-3` なども扱うので自作の `TArgs` のまま |
+| F-17 | 解消 | |
+| F-18 | 解消 | `THashCRC32`。自作の CRC-32 を消した |
+| F-19 | 一部 | 2 つの変数は交換できないが、メッセージが正しい形を示すようになった |
+| F-20 | 解消 | `TArray.Contains<T>`、`StrToInt64Def` |
 
 ## F-01 不足・高: ファイルの実行ビット、シンボリックリンク、inode、ctime を扱う API がない
 
@@ -367,3 +394,32 @@ end.
 ```
 
 迂回: ループを書く。数値は `Int64.TryParse` を使う。
+
+## F-21 性能・中: 圧縮データの終わりの位置が要ると、小さな展開が遅いまま(0.4.0)
+
+`ZDecompress` は 0.4.0 で速くなったが、どこまで読んだかを返さない。索引のないパックを先頭から読むには
+終わりの位置が要るので、1 回 20 µs 以上かかる `TZDecompressionStream` を使うしかない。
+
+```pascal
+program F21;
+uses System.Classes, System.Diagnostics, System.SysUtils, System.ZLib;
+begin
+  var Plain: TBytes;
+  SetLength(Plain, 300);
+  for var I := 0 to 299 do Plain[I] := I * 7 and 255;
+  var Packed_: TBytes;
+  ZCompress(Plain, Packed_);
+  var Watch := TStopwatch.StartNew;
+  for var I := 1 to 10000 do ZDecompress(Packed_, Plain);
+  WriteLn('ZDecompress: ', Watch.ElapsedMilliseconds / 10:0:1, ' us');
+  Watch := TStopwatch.StartNew;
+  for var I := 1 to 10000 do
+  begin
+    SetLength(Plain, 301);
+    TZDecompressionStream.Create(TBytesStream.Create(Packed_)).Read(Plain, 0, 301);
+  end;
+  WriteLn('TZDecompressionStream: ', Watch.ElapsedMilliseconds / 10:0:1, ' us');
+end.
+```
+
+迂回: 位置が要らない読み方(索引のあるパック)では `ZDecompress` を使う。`index-pack` と `fsck` はストリームのまま。

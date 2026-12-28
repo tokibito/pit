@@ -27,9 +27,7 @@ type
   TWorkTree = class(TRefObject)
   private
     FRepo: TRepo;
-    FModes: THostModes;
     FFileMode: Boolean;
-    FExecutables: TVec<string>;
     procedure Walk(
       const Directory: string;
       Inside: Boolean;
@@ -42,11 +40,9 @@ type
     function HasFilesBelow(const Directory: string; const Ignore: TIgnore): Boolean;
   public
     constructor Create(const ARepo: TRepo);
-    // Forgets what is known about executable files and links
-    procedure Refresh;
     function FullPath(const Path: string): string;
-    // The mode git gives the file. Entry is used where the file system has no executable bit
-    function ModeOf(const Path: string; const State: TFileState; KnownMode: Integer = 0): Integer;
+    // The mode git gives the file. KnownMode is used where the file system has no executable bit
+    function ModeOf(const State: TFileState; KnownMode: Integer = 0): Integer;
     // The contents as they are stored: for a link its target
     function ReadContents(const Path: string; const State: TFileState): TBytes;
     // Compares a file with its entry. Refreshed is set when only the time was different, and
@@ -70,11 +66,9 @@ type
     ): TArray<string>;
     // Stores the file and returns its entry
     function StoreFile(const Path: string; KnownMode: Integer = 0): TIndexEntry;
-    // Writes a file, replacing one that is there, and returns its entry. FinishWrites must follow.
+    // Writes a file, replacing one that is there, and returns its entry
     function WriteEntry(const Path: string; Mode: Integer; const Id: TOid): TIndexEntry;
     function WriteContents(const Path: string; Mode: Integer; const Contents: TBytes): TFileState;
-    // Sets the executable bits of the files written so far
-    procedure FinishWrites;
     procedure Remove(const Path: string);
     // Deletes files that are in the way of Path: one instead of a parent directory, or what is in
     // a directory at Path
@@ -95,12 +89,6 @@ begin
   inherited Create;
   FRepo := ARepo;
   FFileMode := ARepo.Config.GetBool('core.filemode', True);
-  FExecutables := TVec<string>.Create;
-end;
-
-procedure TWorkTree.Refresh;
-begin
-  FModes := nil;
 end;
 
 function TWorkTree.FullPath(const Path: string): string;
@@ -108,7 +96,7 @@ begin
   Result := FRepo.FullPath(Path);
 end;
 
-function TWorkTree.ModeOf(const Path: string; const State: TFileState; KnownMode: Integer): Integer;
+function TWorkTree.ModeOf(const State: TFileState; KnownMode: Integer): Integer;
 begin
   case State.Kind of
     TFileKind.fkSymLink: Exit(ModeLink);
@@ -120,21 +108,15 @@ begin
       Exit(KnownMode);
     Exit(ModeFile);
   end;
-  if FModes = nil then
-    FModes := ReadModes(FRepo.WorkTree, []);
   Result := ModeFile;
-  if FModes.IsExecutable(Path) then
+  if State.Executable then
     Result := ModeExecutable;
 end;
 
 function TWorkTree.ReadContents(const Path: string; const State: TFileState): TBytes;
 begin
   if State.Kind = TFileKind.fkSymLink then
-  begin
-    if FModes = nil then
-      FModes := ReadModes(FRepo.WorkTree, []);
-    Exit(BytesOf(FModes.LinkTarget(Path)));
-  end;
+    Exit(BytesOf(ReadLink(FRepo.FullPath(Path))));
   Result := ReadFile(FRepo.FullPath(Path));
 end;
 
@@ -164,9 +146,8 @@ begin
   if not State.Exists or (State.Kind = TFileKind.fkDirectory) or
       (State.Kind = TFileKind.fkOther) then
     Exit(TWorkState.Deleted);
-  NewMode := ModeOf(Entry.Path, State, Entry.Mode);
-  if (State.Size = Entry.Size) and (State.Modified = Entry.Modified) and
-      not Index.IsRacy(Entry) and not Entry.IntentToAdd and
+  NewMode := ModeOf(State, Entry.Mode);
+  if Entry.HasState(State) and not Index.IsRacy(Entry) and not Entry.IntentToAdd and
       ((NewMode and $F000) = (Entry.Mode and $F000)) then
   begin
     NewId := Entry.Id;
@@ -179,8 +160,7 @@ begin
     Exit(TWorkState.TypeChanged);
   if (NewId <> Entry.Id) or (NewMode <> Entry.Mode) or Entry.IntentToAdd then
     Exit(TWorkState.Modified);
-  if (State.Size <> Entry.Size) or (State.Modified <> Entry.Modified) or
-      Index.IsTouched(Entry.Path) then
+  if not Entry.HasState(State) then
   begin
     Entry.SetState(State);
     Refreshed := True;
@@ -351,7 +331,7 @@ end;
 function TWorkTree.StoreFile(const Path: string; KnownMode: Integer): TIndexEntry;
 begin
   var State := StateOf(FRepo.FullPath(Path));
-  Result := MakeEntry(Path, ModeOf(Path, State, KnownMode), TOid.Zero);
+  Result := MakeEntry(Path, ModeOf(State, KnownMode), TOid.Zero);
   Result.Id := FRepo.Objects.Write(TObjectKind.Blob, ReadContents(Path, State));
   Result.SetState(State);
 end;
@@ -374,7 +354,7 @@ begin
   begin
     WriteNewFile(Full, Contents);
     if (Mode = ModeExecutable) and FFileMode then
-      FExecutables.Add(Path);
+      SetExecutable(Full);
   end;
   Result := StateOf(Full);
 end;
@@ -388,14 +368,6 @@ begin
     Exit;
   end;
   Result.SetState(WriteContents(Path, Mode, FRepo.Objects.ReadBlob(Id)));
-end;
-
-procedure TWorkTree.FinishWrites;
-begin
-  if FExecutables.Count > 0 then
-    SetExecutable(FRepo.WorkTree, FExecutables.ToArray, True);
-  FExecutables.Clear;
-  FModes := nil;
 end;
 
 procedure TWorkTree.Remove(const Path: string);

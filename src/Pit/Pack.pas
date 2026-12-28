@@ -74,6 +74,8 @@ type
     function ReadEntry(Offset: Integer): TPackEntry;
     // The contents of the entry as stored; Stop is after it then
     function ReadStored(const Entry: TPackEntry): TBytes;
+    // The same when the end does not matter, which is faster
+    function ReadContents(const Entry: TPackEntry): TBytes;
     function ReadAt(Offset: Integer): TRawObject;
     // The kind, which is the one of the first base
     function KindAt(Offset: Integer): TObjectKind;
@@ -133,16 +135,14 @@ end;
 
 function ApplyDelta(const Base, Delta: TBytes): TBytes;
 const
-  // Below this many bytes a loop is faster
-  LoopSize = 64;
+  // Below this many bytes a loop is faster than TArray.Copy
+  LoopSize = 16;
 begin
   var At := 0;
   if ReadDeltaSize(Delta, At) <> Length(Base) then
     raise EPit.Create('delta does not fit its base');
   var Size := ReadDeltaSize(Delta, At);
   SetLength(Result, Size);
-  // Reading a stream is the only way to copy a block into an array (FRICTION.md F-04)
-  var Blocks: TBytesStream := nil;
   var Used := 0;
   var Last := High(Delta);
   while At <= Last do
@@ -198,20 +198,18 @@ begin
         for var I := 0 to Count - 1 do
           Result[Used + I] := Base[Offset + I]
       else
-      begin
-        if Blocks = nil then
-          Blocks := TBytesStream.Create(Base);
-        Blocks.Position := Offset;
-        Blocks.ReadBuffer(Result, Used, Count);
-      end;
+        TArray.Copy<Byte>(Base, Result, Offset, Used, Count);
       Inc(Used, Count);
     end
     else
     begin
       if (Op = 0) or (At + Op > Length(Delta)) or (Used + Op > Size) then
         raise EPit.Create('corrupt delta');
-      for var I := 0 to Op - 1 do
-        Result[Used + I] := Delta[At + I];
+      if Op < LoopSize then
+        for var I := 0 to Op - 1 do
+          Result[Used + I] := Delta[At + I]
+      else
+        TArray.Copy<Byte>(Delta, Result, At, Used, Op);
       Inc(Used, Op);
       Inc(At, Op);
     end;
@@ -390,6 +388,11 @@ begin
   Result := InflateAt(Bytes, FStop, Length(FBytes) - 20, Entry.Size);
 end;
 
+function TPack.ReadContents(const Entry: TPackEntry): TBytes;
+begin
+  Result := InflateFrom(Bytes, Entry.DataOffset, Length(FBytes) - 20, Entry.Size);
+end;
+
 procedure TPack.Remember(Offset: Integer; const Item: TRawObject);
 begin
   if Length(Item.Data) > MaxCacheSize div 8 then
@@ -420,10 +423,10 @@ begin
     if Entry.EntryKind = TPackEntryKind.Whole then
     begin
       Result.Kind := Entry.Kind;
-      Result.Data := ReadStored(Entry);
+      Result.Data := ReadContents(Entry);
       Break;
     end;
-    Deltas.Add(ReadStored(Entry));
+    Deltas.Add(ReadContents(Entry));
     Offsets.Add(At);
     if Entry.EntryKind = TPackEntryKind.OffsetDelta then
       At := Entry.BaseOffset
@@ -480,7 +483,7 @@ begin
   if Entry.EntryKind = TPackEntryKind.Whole then
     Exit(Entry.Size);
   // A delta starts with the sizes of its base and of its result
-  var Delta := ReadStored(Entry);
+  var Delta := ReadContents(Entry);
   var At := 0;
   ReadDeltaSize(Delta, At);
   Result := ReadDeltaSize(Delta, At);

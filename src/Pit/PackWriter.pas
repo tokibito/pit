@@ -75,8 +75,6 @@ function CollectObjects(const Objects: TObjectStore; const Tips, Hidden: TArray<
 // The operations that make Target from Base, or an empty array when they take more than Limit
 function MakeDelta(const Base, Target: TBytes; Limit: Integer): TBytes;
 
-function Crc32(const Data: TBytes; Offset, Count: Integer): Cardinal;
-
 implementation
 
 uses
@@ -89,56 +87,12 @@ uses
   System.Math,
   System.ZLib;
 
-var
-  CrcTable: TArray<Cardinal>;
-
 class function TPackSettings.Default: TPackSettings;
 begin
   Result := System.Default(TPackSettings);
   Result.Window := 6;
   Result.Depth := 50;
   Result.Reuse := True;
-end;
-
-function Crc32(const Data: TBytes; Offset, Count: Integer): Cardinal;
-const
-  // From here on the stream is faster than the table
-  LargeSize = 400;
-begin
-  if Count >= LargeSize then
-  begin
-    // The library has no function for it, but writes it at the end of gzip data (F-18)
-    var Target := TMemoryStream.Create;
-    var Stream := TZCompressionStream.Create(TZCompressionLevel.zcNone, Target, 31);
-    Stream.WriteBuffer(Data, Offset, Count);
-    Stream.Close;
-    var Zipped := Target.ToBytes;
-    var At := Length(Zipped) - 8;
-    Exit(
-      Cardinal(Zipped[At]) or Cardinal(Zipped[At + 1]) shl 8 or Cardinal(Zipped[At + 2]) shl 16 or
-          Cardinal(Zipped[At + 3]) shl 24
-    );
-  end;
-  var Table := CrcTable;
-  if Table = nil then
-  begin
-    SetLength(Table, 256);
-    for var I := 0 to 255 do
-    begin
-      var Value := Cardinal(I);
-      for var Bit := 1 to 8 do
-        if Odd(Value) then
-          Value := Value shr 1 xor $EDB88320
-        else
-          Value := Value shr 1;
-      Table[I] := Value;
-    end;
-    CrcTable := Table;
-  end;
-  Result := $FFFFFFFF;
-  for var I := Offset to Offset + Count - 1 do
-    Result := Table[(Result xor Data[I]) and $FF] xor (Result shr 8);
-  Result := Result xor $FFFFFFFF;
 end;
 
 { Deltas }
@@ -645,7 +599,7 @@ begin
     var Item := Default(TIndexItem);
     Item.Id := Current.Id;
     Item.Offset := Current.Offset;
-    Item.Crc := Crc32(Bytes, 0, Length(Bytes));
+    Item.Crc := THashCRC32.GetHashValue(Bytes);
     FItems.Add(Item);
     FTarget.Add(Bytes);
   end;
@@ -857,7 +811,7 @@ begin
       if Stop > Body then
         raise EPit.Create('pack is too short');
       Items[I].Offset := At;
-      Items[I].Crc := Crc32(Contents, At, Stop - At);
+      Items[I].Crc := THashCRC32.GetHashValue(Contents, At, Stop - At);
       At := Stop;
       if Entries[I].EntryKind = TPackEntryKind.Whole then
       begin
@@ -931,7 +885,7 @@ begin
             var Delta := Deltas[I];
             Deltas[I] := nil;
             if Delta = nil then
-              Delta := Pack.ReadStored(Entries[I]);
+              Delta := Pack.ReadContents(Entries[I]);
             Item.Data := ApplyDelta(Item.Data, Delta);
             Items[I].Id := HashObject(Item.Kind, Item.Data);
             if Assigned(Visit) then
@@ -946,7 +900,7 @@ begin
       begin
         var Item := Default(TRawObject);
         Item.Kind := Entries[I].Kind;
-        Item.Data := Pack.ReadStored(Entries[I]);
+        Item.Data := Pack.ReadContents(Entries[I]);
         Follow(Items[I].Offset, Items[I].Id, Item);
         Finish();
       end;
@@ -988,7 +942,7 @@ begin
       var Extra := Default(TIndexItem);
       Extra.Id := Id;
       Extra.Offset := Target.Size;
-      Extra.Crc := Crc32(Bytes, 0, Length(Bytes));
+      Extra.Crc := THashCRC32.GetHashValue(Bytes);
       Items := Items + [Extra];
       Target.Add(Bytes);
     end;
