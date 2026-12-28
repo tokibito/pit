@@ -22,6 +22,7 @@ uses
   Pit.Output,
   Pit.Pack,
   Pit.PathSpec,
+  Pit.Platform,
   Pit.RefList,
   Pit.Refs,
   Pit.Repo,
@@ -30,7 +31,6 @@ uses
   Puy.Console,
   System.Classes,
   System.Generics.Collections,
-  System.IOUtils,
   System.SysUtils;
 
 function ReadInput: TBytes;
@@ -58,10 +58,10 @@ end;
 
 function RunInit(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'bare q|quiet b|initial-branch=');
+  var Args := TArgs.Create(Context.Arguments, 'bare q|quiet b|initial-branch= object-format=');
   var Directory := Context.Directory;
   if Length(Args.Free) > 0 then
-    Directory := TPath.GetFullPath(Context.FullPath(Args.Free[0]));
+    Directory := AbsolutePath(Context.FullPath(Args.Free[0]));
   MakeDirectories(Directory);
   var GitDir := Directory;
   if not Args.Has('bare') then
@@ -71,6 +71,9 @@ begin
   var Branch := Args.Get('initial-branch', Config.Get('init.defaultbranch', 'master'));
   if not IsValidRefName('refs/heads/' + Branch) then
     raise EPit.CreateFmt('invalid initial branch name: ''%s''', [Branch]);
+  var Format := Args.Get('object-format', EnvVar('GIT_DEFAULT_HASH'));
+  if Format <> '' then
+    UseObjectFormat(Format);
   var IsNew := InitRepo(GitDir, Args.Has('bare'), Branch);
   if not Args.Has('quiet') then
     if IsNew then
@@ -83,6 +86,7 @@ end;
 function RunHashObject(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(Context.Arguments, 'w stdin t= no-filters stdin-paths');
+  Context.AdoptObjectFormat;
   var Kind := KindFromName(Args.Get('t', 'blob'));
   if Kind = TObjectKind.Unknown then
     raise EPit.CreateFmt('invalid object type "%s"', [Args.Get('t')]);
@@ -455,8 +459,8 @@ begin
       var First := Names[0].IndexOf(',');
       Parts := [
         Names[0].Substring(0, First),
-        Names[0].Substring(First + 1, 40),
-        Names[0].Substring(First + 42)
+        Names[0].Substring(First + 1, HexSize),
+        Names[0].Substring(First + 2 + HexSize)
       ];
     end;
     if Length(Parts) <> 3 then

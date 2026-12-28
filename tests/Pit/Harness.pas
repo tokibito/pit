@@ -41,6 +41,8 @@ type
     // Moves the time of the commits on
     procedure Tick(Seconds: Integer = 1);
     procedure SetVariable(const Name, Value: string);
+    // Makes new repositories with SHA-256
+    procedure UseSha256;
     function Git(
       const Directory: string;
       const Args: TArray<string>;
@@ -125,9 +127,24 @@ function PitProgram: string;
 begin
   Result := GetEnvironmentVariable('PIT_BIN');
   if Result = '' then
-    Result := TPath.GetFullPath('dist/linux-x64/pit');
+  begin
+    // The build for this computer
+    var Targets: TArray<string> := ['linux-x64', 'linux-arm64'];
+    case TOSVersion.Platform of
+      TOSVersion.TPlatform.pfMacOS: Targets := ['macos-arm64', 'macos-x64'];
+      TOSVersion.TPlatform.pfWindows: Targets := ['windows-x64', 'windows-arm64'];
+    end;
+    for var Target in Targets do
+    begin
+      var Path := TPath.GetFullPath('dist/' + Target + '/pit');
+      if Target.StartsWith('windows') then
+        Path := Path + '.exe';
+      if (Result = '') and FileExists(Path) then
+        Result := Path;
+    end;
+  end;
   if not FileExists(Result) then
-    raise Exception.Create('build pit first (puy build): there is no ' + Result);
+    raise Exception.Create('build pit first (puy build): there is no program in dist');
 end;
 
 function TRunResult.Text: string;
@@ -141,10 +158,10 @@ constructor TSandbox.Create;
 begin
   inherited Create;
   FRoot := TPath.Combine(
-    TPath.GetTempPath,
+    TPath.GetTempPath.Replace('\', '/'),
     'pit-test-' + Int64(GetProcessId).ToString + '-' +
         TRandom.Create.NextInt64(High(Int64)).ToString
-  );
+  ).Replace('\', '/');
   TDirectory.CreateDirectory(FRoot + '/home');
   FClock := 1700000000;
   TFile.WriteAllText(
@@ -160,6 +177,9 @@ begin
   SetVariable('GIT_EDITOR', 'true');
   SetVariable('LC_ALL', 'C');
   SetVariable('TZ', 'UTC');
+  // Runs any test with the other format
+  if GetEnvironmentVariable('PIT_TEST_FORMAT') = 'sha256' then
+    UseSha256;
   Tick(0);
 end;
 
@@ -187,6 +207,11 @@ begin
   FEnvironment := FEnvironment + [Name + '=' + Value];
 end;
 
+procedure TSandbox.UseSha256;
+begin
+  SetVariable('GIT_DEFAULT_HASH', 'sha256');
+end;
+
 procedure TSandbox.Tick(Seconds: Integer);
 begin
   Inc(FClock, Seconds);
@@ -201,7 +226,11 @@ function TSandbox.CommandFor(
 begin
   Result := TCommand.Create(Name).Args(Args).Dir(PathOf(Directory));
   Result.EnvClear;
-  Result.Env('PATH', GetEnvironmentVariable('PATH'));
+  // Windows needs some of them to start programs
+  var Kept: TArray<string> := ['PATH', 'SystemRoot', 'PATHEXT', 'ProgramFiles', 'TEMP', 'TMP'];
+  for var Name in Kept do
+    if GetEnvironmentVariable(Name) <> '' then
+      Result.Env(Name, GetEnvironmentVariable(Name));
   for var Item in FEnvironment do
     if not Item.EndsWith('=') then
       Result.Env(

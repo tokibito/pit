@@ -102,8 +102,7 @@ function WriteTreeOf(const Index: TIndex; const Objects: TObjectStore): TOid;
 implementation
 
 uses
-  Pit.Pack,
-  System.Hash;
+  Pit.Pack;
 
 const
   Second = 1000000000;
@@ -176,11 +175,11 @@ begin
   var Version := Integer(BE32(Data, 4));
   if (Version < 2) or (Version > 3) then
     raise EPit.CreateFmt('index version %d is not supported', [Version]);
-  var Body := Length(Data) - 20;
-  var Hash := THashSHA1.Create;
+  var Body := Length(Data) - OidSize;
+  var Hash := THasher.Create;
   Hash.Update(Data, Body);
   var Expected := TOid.FromBytes(Data, Body);
-  if not Expected.IsZero and (TOid.FromBytes(Hash.HashAsBytes, 0) <> Expected) then
+  if not Expected.IsZero and (Hash.Id <> Expected) then
     raise EPit.Create('index file corrupt: bad signature');
   var Count := Integer(BE32(Data, 8));
   SetLength(FSorted, Count);
@@ -198,10 +197,10 @@ begin
     Entry.Group := Cardinal(BE32(Data, At + 32));
     Entry.Size := BE32(Data, At + 36);
     Entry.Id := TOid.FromBytes(Data, At + 40);
-    var Flags := BE16(Data, At + 60);
+    var Flags := BE16(Data, At + 40 + OidSize);
     Entry.AssumeValid := Flags and $8000 <> 0;
     Entry.Stage := Flags shr 12 and 3;
-    var Start := At + 62;
+    var Start := At + 42 + OidSize;
     if Flags and $4000 <> 0 then
     begin
       Entry.IntentToAdd := BE16(Data, Start) and $2000 <> 0;
@@ -282,7 +281,7 @@ begin
       Flags := Flags or Length(Name)
     else
       Flags := Flags or $FFF;
-    var Size := 62 + Length(Name);
+    var Size := 42 + OidSize + Length(Name);
     if Entry.IntentToAdd then
     begin
       Target.AddBE16(Flags or $4000);
@@ -294,9 +293,7 @@ begin
     Target.Add(Name);
     Target.Add(Padding, 0, 8 - Size mod 8);
   end;
-  var Hash := THashSHA1.Create;
-  Hash.Update(Target.ToBytes);
-  Target.Add(Hash.HashAsBytes);
+  Target.Add(ChecksumOf(Target.ToBytes));
   Result := Target.ToBytes;
 end;
 

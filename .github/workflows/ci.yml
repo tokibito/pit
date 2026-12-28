@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 24.04 has git 2.43, which the tests expect
+          - { runner: ubuntu-24.04, target: linux-x64 }
+          - { runner: macos-15, target: macos-arm64 }
+          - { runner: windows-2025, target: windows-x64 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Keep in step with `toolchain` in puy.toml
+      PUY_VERSION: 0.4.0
+    steps:
+      - name: Keep line breaks
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - name: Install Puy
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://github.com/puy-lang/puy/releases/download/v${PUY_VERSION}/install.sh" | sh
+          echo "$HOME/.puy/bin" >> "$GITHUB_PATH"
+      - name: Install Puy
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm "https://github.com/puy-lang/puy/releases/download/v$env:PUY_VERSION/install.ps1" | iex
+          "$HOME/.puy/bin" >> $env:GITHUB_PATH
+      - name: Install git 2.43
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          version="$(apt-cache madison git | awk '$3 ~ /^1:2\.43\./ { print $3; exit }')"
+          test -n "$version"
+          sudo apt-get install -y --allow-downgrades "git=$version" "git-man=$version"
+      - run: puy fmt --check
+      - run: puy build
+      - name: Test
+        run: |
+          git --version
+          puy test

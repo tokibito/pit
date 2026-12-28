@@ -57,6 +57,7 @@ uses
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
+  Pit.Platform,
   Pit.Refs,
   Puy.Net.Http,
   Puy.Net.HttpClient,
@@ -185,6 +186,8 @@ type
       WithVersion: Boolean
     ): TBytes;
     function HasCapability(const Name: string): Boolean;
+    // Uses the object names of the server, which must be those of the repository when there is one
+    procedure AdoptFormat;
     function ReadAdvertisement(const Reader: TPacketReader): TArray<TRemoteRef>;
     function ListRefsV2: TArray<TRemoteRef>;
   public
@@ -289,6 +292,15 @@ begin
   end;
 end;
 
+procedure THttpRemote.AdoptFormat;
+begin
+  var Name := 'sha1';
+  for var Item in FCapabilities do
+    if Item.StartsWith('object-format=') then
+      Name := Item.Substring(14);
+  FixObjectFormat(Name);
+end;
+
 function THttpRemote.HasCapability(const Name: string): Boolean;
 begin
   Result := False;
@@ -316,11 +328,12 @@ begin
         FCapabilities := Line.Substring(Zero + 1).Trim.Split([' ']);
         Line := Line.Substring(0, Zero);
       end;
+      AdoptFormat;
     end;
     var Item := Default(TRemoteRef);
-    if not TOid.TryParse(Line.Substring(0, 40), Item.Id) then
+    if not TOid.TryParse(Line.Substring(0, HexSize), Item.Id) then
       raise EPit.CreateFmt('protocol error: unexpected ''%s''', [Line]);
-    Item.Name := Line.Substring(41);
+    Item.Name := Line.Substring(HexSize + 1);
     if Item.Name = 'capabilities^{}' then
       Continue;
     if Item.Name.EndsWith('^{}') then
@@ -349,6 +362,8 @@ begin
   var Body := TByteBuilder.Create;
   AddPacket(Body, 'command=ls-refs'#10);
   AddPacket(Body, 'agent=' + Agent + #10);
+  if HasCapability('object-format') then
+    AddPacket(Body, 'object-format=' + ObjectFormat + #10);
   Body.AddText(DelimiterPacket);
   AddPacket(Body, 'peel'#10);
   AddPacket(Body, 'symrefs'#10);
@@ -421,6 +436,7 @@ begin
     Reader.NextLine(Line);
     while Reader.NextLine(Line) do
       FCapabilities := FCapabilities + [Line];
+    AdoptFormat;
     Exit(ListRefsV2);
   end;
   Result := ReadAdvertisement(Reader);
@@ -433,6 +449,8 @@ begin
   begin
     AddPacket(Body, 'command=fetch'#10);
     AddPacket(Body, 'agent=' + Agent + #10);
+    if HasCapability('object-format') then
+      AddPacket(Body, 'object-format=' + ObjectFormat + #10);
     Body.AddText(DelimiterPacket);
     AddPacket(Body, 'thin-pack'#10);
     AddPacket(Body, 'ofs-delta'#10);
@@ -454,6 +472,8 @@ begin
     for var Name in Wanted do
       if HasCapability(Name) then
         Options := Options + ' ' + Name;
+    if HasCapability('object-format') then
+      Options := Options + ' object-format=' + ObjectFormat;
     Options := Options + ' agent=' + Agent;
     for var Id in Wants do
     begin
@@ -525,6 +545,8 @@ begin
     Options := Options + ' side-band-64k';
   if HasCapability('delete-refs') then
     Options := Options + ' delete-refs';
+  if HasCapability('object-format') then
+    Options := Options + ' object-format=' + ObjectFormat;
   Options := Options + ' agent=' + Agent;
   for var Item in Updates do
   begin
@@ -583,6 +605,10 @@ begin
   var Path := AUrl;
   if Path.StartsWith('file://') then
     Path := Path.Substring(7);
+  // file:///C:/x
+  if IsWindows and Path.StartsWith('/') and IsRooted(Path.Substring(1)) and
+      not Path.StartsWith('//') then
+    Path := Path.Substring(1);
   Path := JoinPath(Directory, Path);
   if not IsDirectory(Path) and IsDirectory(Path + '.git') then
     Path := Path + '.git';
@@ -664,6 +690,8 @@ end;
 
 function OpenRemote(const Url, Directory: string; const Config: TConfig): TRemote;
 begin
+  if IsRooted(Url) then
+    Exit(TLocalRemote.Create(Url, Directory));
   if Url.StartsWith('http://') or Url.StartsWith('https://') then
     Exit(THttpRemote.Create(Url, Config));
   if Url.Contains('://') and not Url.StartsWith('file://') or

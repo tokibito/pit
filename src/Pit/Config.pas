@@ -51,11 +51,13 @@ function RemoveConfigSection(const Path, Section: string): Boolean;
 function RenameConfigSection(const Path, OldSection, NewSection: string): Boolean;
 
 function GlobalConfigPath: string;
+function SystemConfigPath: string;
 
 implementation
 
 uses
-  Pit.Files;
+  Pit.Files,
+  Pit.Platform;
 
 function NormalizeKey(const Key: string): string;
 begin
@@ -244,23 +246,33 @@ begin
     LoadText(ReadText(Path), Path);
 end;
 
+function SystemConfigPath: string;
+begin
+  Result := EnvVar('GIT_CONFIG_SYSTEM');
+  if Result <> '' then
+    Exit;
+  if IsWindows then
+    Exit(SlashPath(EnvVar('ProgramFiles')) + '/Git/etc/gitconfig');
+  Result := '/etc/gitconfig';
+end;
+
 function GlobalConfigPath: string;
 begin
   Result := EnvVar('GIT_CONFIG_GLOBAL');
-  if (Result = '') and (EnvVar('HOME') <> '') then
-    Result := JoinPath(EnvVar('HOME'), '.gitconfig');
+  if (Result = '') and (HomeDirectory <> '') then
+    Result := JoinPath(HomeDirectory, '.gitconfig');
 end;
 
 procedure TConfig.LoadAll(const LocalPath: string);
 begin
   FLocalPath := LocalPath;
   if EnvVar('GIT_CONFIG_NOSYSTEM') = '' then
-    LoadFile('/etc/gitconfig');
-  if (EnvVar('GIT_CONFIG_GLOBAL') = '') and (EnvVar('HOME') <> '') then
+    LoadFile(SystemConfigPath);
+  if (EnvVar('GIT_CONFIG_GLOBAL') = '') and (HomeDirectory <> '') then
   begin
     var Home := EnvVar('XDG_CONFIG_HOME');
     if Home = '' then
-      Home := JoinPath(EnvVar('HOME'), '.config');
+      Home := JoinPath(HomeDirectory, '.config');
     LoadFile(JoinPath(Home, 'git/config'));
   end;
   if GlobalConfigPath <> '' then

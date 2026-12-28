@@ -41,6 +41,7 @@ implementation
 
 uses
   Pit.Files,
+  Pit.Platform,
   Pit.Wild,
   System.SysUtils;
 
@@ -102,11 +103,11 @@ begin
   begin
     Path := EnvVar('XDG_CONFIG_HOME');
     if Path = '' then
-      Path := JoinPath(EnvVar('HOME'), '.config');
+      Path := JoinPath(HomeDirectory, '.config');
     Path := Path + '/git/ignore';
   end
-  else if Path.StartsWith('~/') then
-    Path := JoinPath(EnvVar('HOME'), Path.Substring(2));
+  else
+    Path := ExpandHome(Path);
   var Files: TArray<string> := [Path, ARepo.GitPath('info/exclude')];
   // The later one has the higher precedence
   for var Name in Files do

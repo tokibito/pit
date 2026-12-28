@@ -45,14 +45,16 @@ implementation
 
 uses
   Pit.Files,
+  Pit.Platform,
   Pit.Wild,
   System.SysUtils;
 
 function RepoPath(const Repo: TRepo; const Argument: string): string;
 begin
-  var Source := Argument;
-  if Source.StartsWith('/') then
+  var Source := SlashPath(Argument);
+  if IsRooted(Source) then
   begin
+    Source := AbsolutePath(Source);
     if (Source = Repo.WorkTree) or Source.StartsWith(Repo.WorkTree + '/') then
       Source := Source.Substring(Length(Repo.WorkTree) + 1)
     else

@@ -28,6 +28,10 @@ type
   private
     FRepo: TRepo;
     FFileMode: Boolean;
+    FLinks: Boolean;
+    // The last directory whose parents were seen to be no links
+    FSafeParent: string;
+    procedure CheckParents(const Path: string);
     procedure Walk(
       const Directory: string;
       Inside: Boolean;
@@ -77,18 +81,41 @@ type
     function FilesBelow(const Directory: string): TArray<string>;
   end;
 
+// Whether a file of a repository may be written to the work tree
+function IsSafePath(const Path: string): Boolean;
+
 implementation
 
 uses
   Pit.Objects,
   Pit.Pack,
+  Pit.Platform,
   System.Generics.Collections;
+
+function IsSafePath(const Path: string): Boolean;
+begin
+  for var Part in Path.Split(['/']) do
+  begin
+    if (Part = '') or (Part = '.') or (Part = '..') then
+      Exit(False);
+    var Name := Part.ToLower;
+    // Windows takes these for .git
+    if Name.StartsWith('.git') and
+        (Name.Substring(4).TrimLeft([' ', '.']) = '') or (Name = 'git~1') or
+        Name.StartsWith('.git::') or Name.StartsWith('.git\') then
+      Exit(False);
+    if IsWindows and (Name.Contains('\') or Name.Contains(':')) then
+      Exit(False);
+  end;
+  Result := True;
+end;
 
 constructor TWorkTree.Create(const ARepo: TRepo);
 begin
   inherited Create;
   FRepo := ARepo;
-  FFileMode := ARepo.Config.GetBool('core.filemode', True);
+  FFileMode := ARepo.Config.GetBool('core.filemode', not IsWindows);
+  FLinks := ARepo.Config.GetBool('core.symlinks', not IsWindows);
 end;
 
 function TWorkTree.FullPath(const Path: string): string;
@@ -102,6 +129,9 @@ begin
     TFileKind.fkSymLink: Exit(ModeLink);
     TFileKind.fkDirectory: Exit(ModeSubmodule);
   end;
+  // A link is a file with its target where there are no links
+  if not FLinks and (KnownMode = ModeLink) then
+    Exit(ModeLink);
   if not FFileMode then
   begin
     if (KnownMode = ModeExecutable) or (KnownMode = ModeFile) then
@@ -330,19 +360,42 @@ begin
   Result.SetState(State);
 end;
 
+// A tree of others must not reach the directory of the repository, or follow a link out of the
+// work tree
+procedure TWorkTree.CheckParents(const Path: string);
+begin
+  if not IsSafePath(Path) then
+    raise EPit.CreateFmt('invalid path ''%s''', [Path]);
+  var Parent := ParentOf(Path);
+  if (Parent = '') or (Parent = FSafeParent) then
+    Exit;
+  var Slash := 0;
+  while Slash < Length(Parent) do
+  begin
+    Slash := Parent.IndexOf('/', Slash + 1);
+    if Slash < 0 then
+      Slash := Length(Parent);
+    var Folder := FRepo.FullPath(Parent.Substring(0, Slash));
+    if StateOf(Folder).Kind = TFileKind.fkSymLink then
+      RemoveFile(Folder);
+  end;
+  FSafeParent := Parent;
+end;
+
 function TWorkTree.WriteContents(
   const Path: string;
   Mode: Integer;
   const Contents: TBytes
 ): TFileState;
 begin
+  CheckParents(Path);
   var Full := FRepo.FullPath(Path);
   // A new file gets the default mode, and a link is replaced instead of followed
   RemoveFile(Full);
   if IsDirectory(Full) then
     RemoveEmptyTree(Full);
   MakeDirectories(ParentOf(Full));
-  if Mode = ModeLink then
+  if (Mode = ModeLink) and FLinks then
     MakeLink(TextOf(Contents), Full)
   else
   begin

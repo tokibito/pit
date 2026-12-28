@@ -1,23 +1,25 @@
 unit Pit.Oid;
 
-// Object names (SHA-1). Kept as numbers in big-endian order: they compare in the order of the
-// bytes, and are much cheaper to hash and to copy than text or an array.
+// Object names (SHA-1 or SHA-256). Kept as numbers in big-endian order: they compare in the order
+// of the bytes, and are much cheaper to hash and to copy than text or an array.
+// A process works on repositories of one format only: UseObjectFormat sets it when one is opened.
 
 interface
 
 uses
   Pit.Base,
+  System.Hash,
   System.SysUtils;
 
 type
   TOid = record
-    A, B: UInt64;
-    C: Cardinal;
+    // SHA-1 has its last 32 bits in the upper half of C, and D is 0
+    A, B, C, D: UInt64;
     class function Zero: TOid; static;
     class function FromBytes(const Bytes: TBytes; Offset: Integer): TOid; static;
     class function TryParse(const Hex: string; out Value: TOid): Boolean; static;
     class function Parse(const Hex: string): TOid; static;
-    // 40 digits at the offset of a text in bytes
+    // The digits at the offset of a text in bytes
     class function FromHexBytes(const Bytes: TBytes; Offset: Integer): TOid; static;
     function IsZero: Boolean;
     function ToHex: string;
@@ -30,8 +32,32 @@ type
     class operator LessThan(const X, Y: TOid): Boolean;
   end;
 
-const
-  EmptyTreeHex = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+  // Computes object names and the checksums of files
+  THasher = record
+  private
+    FSha1: THashSHA1;
+    FSha256: THashSHA2;
+  public
+    class function Create: THasher; static;
+    procedure Update(const Data: TBytes); overload;
+    procedure Update(const Data: TBytes; Count: Integer); overload;
+    function Bytes: TBytes;
+    function Id: TOid;
+  end;
+
+var
+  // The bytes of a name (20 or 32), and its hexadecimal digits
+  OidSize: Integer;
+  HexSize: Integer;
+
+// Name is sha1 or sha256
+procedure UseObjectFormat(const Name: string);
+// Sets the format for a repository. It can not be another one than that of a repository before
+procedure FixObjectFormat(const Name: string);
+function ObjectFormat: string;
+function IsObjectFormat(const Name: string): Boolean;
+function EmptyTree: TOid;
+function ChecksumOf(const Data: TBytes): TBytes;
 
 // The value of a hexadecimal digit, or -1
 function HexDigit(C: Char): Integer;
@@ -42,6 +68,93 @@ implementation
 
 const
   Digits = '0123456789abcdef';
+
+procedure UseObjectFormat(const Name: string);
+begin
+  case Name.ToLower of
+    'sha1': OidSize := 20;
+    'sha256': OidSize := 32;
+  else
+    raise EPit.CreateFmt('unknown hash algorithm ''%s''', [Name]);
+  end;
+  HexSize := 2 * OidSize;
+end;
+
+var
+  IsFixed: Boolean;
+
+procedure FixObjectFormat(const Name: string);
+begin
+  if IsFixed and (Name.ToLower <> ObjectFormat) then
+    raise EPit.CreateFmt('mismatched algorithms: %s and %s', [ObjectFormat, Name]);
+  UseObjectFormat(Name);
+  IsFixed := True;
+end;
+
+function ObjectFormat: string;
+begin
+  Result := 'sha1';
+  if OidSize = 32 then
+    Result := 'sha256';
+end;
+
+function IsObjectFormat(const Name: string): Boolean;
+begin
+  Result := (Name.ToLower = 'sha1') or (Name.ToLower = 'sha256');
+end;
+
+function EmptyTree: TOid;
+begin
+  if OidSize = 32 then
+    Exit(TOid.Parse('6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'));
+  Result := TOid.Parse('4b825dc642cb6eb9a060e54bf8d69288fbee4904');
+end;
+
+{ THasher }
+
+class function THasher.Create: THasher;
+begin
+  Result := Default(THasher);
+  if OidSize = 32 then
+    Result.FSha256 := THashSHA2.Create
+  else
+    Result.FSha1 := THashSHA1.Create;
+end;
+
+procedure THasher.Update(const Data: TBytes);
+begin
+  if OidSize = 32 then
+    FSha256.Update(Data)
+  else
+    FSha1.Update(Data);
+end;
+
+procedure THasher.Update(const Data: TBytes; Count: Integer);
+begin
+  if OidSize = 32 then
+    FSha256.Update(Data, Count)
+  else
+    FSha1.Update(Data, Count);
+end;
+
+function THasher.Bytes: TBytes;
+begin
+  if OidSize = 32 then
+    Exit(FSha256.HashAsBytes);
+  Result := FSha1.HashAsBytes;
+end;
+
+function THasher.Id: TOid;
+begin
+  Result := TOid.FromBytes(Bytes, 0);
+end;
+
+function ChecksumOf(const Data: TBytes): TBytes;
+begin
+  var Hash := THasher.Create;
+  Hash.Update(Data);
+  Result := Hash.Bytes;
+end;
 
 function HexDigit(C: Char): Integer;
 begin
@@ -82,7 +195,13 @@ begin
   Result := Default(TOid);
   Result.A := BE64(Bytes, Offset);
   Result.B := BE64(Bytes, Offset + 8);
-  Result.C := Cardinal(BE32(Bytes, Offset + 16));
+  if OidSize = 20 then
+    Result.C := UInt64(BE32(Bytes, Offset + 16)) shl 32
+  else
+  begin
+    Result.C := BE64(Bytes, Offset + 16);
+    Result.D := BE64(Bytes, Offset + 24);
+  end;
 end;
 
 function ParseHex(const Hex: string; First, Count: Integer; out Value: UInt64): Boolean;
@@ -101,13 +220,14 @@ end;
 class function TOid.TryParse(const Hex: string; out Value: TOid): Boolean;
 begin
   Value := Default(TOid);
-  if Length(Hex) <> 40 then
+  if Length(Hex) <> HexSize then
     Exit(False);
-  var Last: UInt64;
-  Result := ParseHex(Hex, 1, 16, Value.A) and ParseHex(Hex, 17, 16, Value.B) and
-      ParseHex(Hex, 33, 8, Last);
-  if Result then
-    Value.C := Cardinal(Last);
+  if not (ParseHex(Hex, 1, 16, Value.A) and ParseHex(Hex, 17, 16, Value.B)) then
+    Exit(False);
+  if HexSize = 64 then
+    Exit(ParseHex(Hex, 33, 16, Value.C) and ParseHex(Hex, 49, 16, Value.D));
+  Result := ParseHex(Hex, 33, 8, Value.C);
+  Value.C := Value.C shl 32;
 end;
 
 var
@@ -142,12 +262,18 @@ begin
       HexValues[I] := Value;
     end;
   end;
-  if Offset + 40 > Length(Bytes) then
+  if Offset + HexSize > Length(Bytes) then
     raise EPit.Create('malformed object name');
   Result := Default(TOid);
   Result.A := ReadHex(Bytes, Offset, 16);
   Result.B := ReadHex(Bytes, Offset + 16, 16);
-  Result.C := Cardinal(ReadHex(Bytes, Offset + 32, 8));
+  if HexSize = 40 then
+    Result.C := ReadHex(Bytes, Offset + 32, 8) shl 32
+  else
+  begin
+    Result.C := ReadHex(Bytes, Offset + 32, 16);
+    Result.D := ReadHex(Bytes, Offset + 48, 16);
+  end;
 end;
 
 class function TOid.Parse(const Hex: string): TOid;
@@ -158,16 +284,19 @@ end;
 
 function TOid.IsZero: Boolean;
 begin
-  Result := (A = 0) and (B = 0) and (C = 0);
+  Result := (A = 0) and (B = 0) and (C = 0) and (D = 0);
 end;
 
 function TOid.ToHex: string;
 begin
-  // Faster than one loop over 40 digits that shifts by a variable amount
-  Result := LowerCase(
-    IntToHex(Int64(A shr 32), 8) + IntToHex(Int64(A and $FFFFFFFF), 8) +
-        IntToHex(Int64(B shr 32), 8) + IntToHex(Int64(B and $FFFFFFFF), 8) + IntToHex(Int64(C), 8)
-  );
+  // Faster than one loop over the digits that shifts by a variable amount
+  Result := IntToHex(Int64(A shr 32), 8) + IntToHex(Int64(A and $FFFFFFFF), 8) +
+      IntToHex(Int64(B shr 32), 8) + IntToHex(Int64(B and $FFFFFFFF), 8) +
+      IntToHex(Int64(C shr 32), 8);
+  if OidSize = 32 then
+    Result := Result + IntToHex(Int64(C and $FFFFFFFF), 8) + IntToHex(Int64(D shr 32), 8) +
+        IntToHex(Int64(D and $FFFFFFFF), 8);
+  Result := LowerCase(Result);
 end;
 
 function TOid.Short(Digits: Integer): string;
@@ -181,7 +310,12 @@ begin
   Target.AddBE32(Int64(A and $FFFFFFFF));
   Target.AddBE32(Int64(B shr 32));
   Target.AddBE32(Int64(B and $FFFFFFFF));
-  Target.AddBE32(Int64(C));
+  Target.AddBE32(Int64(C shr 32));
+  if OidSize = 20 then
+    Exit;
+  Target.AddBE32(Int64(C and $FFFFFFFF));
+  Target.AddBE32(Int64(D shr 32));
+  Target.AddBE32(Int64(D and $FFFFFFFF));
 end;
 
 // The name is a hash already
@@ -204,21 +338,27 @@ begin
       Exit(-1);
     Exit(1);
   end;
-  if C = Other.C then
+  if C <> Other.C then
+  begin
+    if C < Other.C then
+      Exit(-1);
+    Exit(1);
+  end;
+  if D = Other.D then
     Exit(0);
-  if C < Other.C then
+  if D < Other.D then
     Exit(-1);
   Result := 1;
 end;
 
 class operator TOid.Equal(const X, Y: TOid): Boolean;
 begin
-  Result := (X.A = Y.A) and (X.B = Y.B) and (X.C = Y.C);
+  Result := (X.A = Y.A) and (X.B = Y.B) and (X.C = Y.C) and (X.D = Y.D);
 end;
 
 class operator TOid.NotEqual(const X, Y: TOid): Boolean;
 begin
-  Result := (X.A <> Y.A) or (X.B <> Y.B) or (X.C <> Y.C);
+  Result := (X.A <> Y.A) or (X.B <> Y.B) or (X.C <> Y.C) or (X.D <> Y.D);
 end;
 
 class operator TOid.LessThan(const X, Y: TOid): Boolean;
@@ -226,4 +366,6 @@ begin
   Result := X.CompareTo(Y) < 0;
 end;
 
+initialization
+  UseObjectFormat('sha1');
 end.

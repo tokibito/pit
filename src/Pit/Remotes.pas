@@ -23,13 +23,13 @@ uses
   Pit.Output,
   Pit.Pack,
   Pit.PackWriter,
+  Pit.Platform,
   Pit.Refs,
   Pit.Repo,
   Pit.Revisions,
   Pit.Transport,
   Pit.Wild,
   System.Generics.Collections,
-  System.IOUtils,
   System.SysUtils;
 
 type
@@ -674,7 +674,7 @@ begin
     raise EPit.Create('You must specify a repository to clone.');
   var Url := Names[0];
   if not Url.Contains('://') then
-    Url := TPath.GetFullPath(Context.FullPath(Url));
+    Url := AbsolutePath(Context.FullPath(Url));
   var IsBare := Args.Has('bare');
   var Target := '';
   if Length(Names) = 2 then
@@ -686,7 +686,7 @@ begin
       Target := Target + '.git';
   end;
   var Shown := Target;
-  Target := TPath.GetFullPath(Context.FullPath(Target));
+  Target := AbsolutePath(Context.FullPath(Target));
   var IsNew := not StateOf(Target).Exists;
   if not IsNew and
       (not IsDirectory(Target) or

@@ -12,6 +12,7 @@ uses
 [Test]
 procedure RoundTrips;
 begin
+  const EmptyTreeHex = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
   var Id := TOid.Parse(EmptyTreeHex);
   Assert(Id.ToHex = EmptyTreeHex);
   var Bytes := TByteBuilder.Create;
@@ -23,6 +24,26 @@ begin
     TOid.Parse('ffffffffffffffffffffffffffffffffffffffff').ToHex =
         'ffffffffffffffffffffffffffffffffffffffff'
   );
+end;
+
+[Test]
+procedure RoundTripsLongNames;
+begin
+  UseObjectFormat('sha256');
+  try
+    var Id := EmptyTree;
+    var Bytes := TByteBuilder.Create;
+    Id.AppendTo(Bytes);
+    Assert(Bytes.Size = 32);
+    Assert(TOid.FromBytes(Bytes.ToBytes, 0) = Id);
+    Assert(BytesToHex(Bytes.ToBytes) = Id.ToHex);
+    Assert(TOid.FromHexBytes(BytesOf(Id.ToHex), 0) = Id);
+    Assert(Id = TOid.FromBytes(ChecksumOf(BytesOf('tree 0'#0)), 0));
+    var Short: TOid;
+    Assert(not TOid.TryParse('4b825dc642cb6eb9a060e54bf8d69288fbee4904', Short));
+  finally
+    UseObjectFormat('sha1');
+  end;
 end;
 
 [Test]

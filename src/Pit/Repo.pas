@@ -48,13 +48,14 @@ type
 
 // Looks for the repository from the directory upwards
 function FindRepo(const Directory: string; const Overrides: TArray<string>): TRepo;
-// Makes the files of a new repository. Existing ones are kept. Returns whether it is new.
+// Makes the files of a new repository, whose objects have the names of UseObjectFormat. Existing ones are kept. Returns whether it is new.
 function InitRepo(const GitDir: string; Bare: Boolean; const Branch: string): Boolean;
 
 implementation
 
 uses
-  Pit.Dates;
+  Pit.Dates,
+  Pit.Platform;
 
 // Without the characters that would end a part of the identity
 function CleanIdent(const Text: string): string;
@@ -105,8 +106,10 @@ begin
   var Version := FConfig.GetInt('core.repositoryformatversion', 0);
   if Version > 1 then
     raise EPit.CreateFmt('Expected git repo version <= 1, found %d', [Version]);
-  if FConfig.Get('extensions.objectformat', 'sha1') <> 'sha1' then
-    raise EPit.Create('only repositories with SHA-1 are supported');
+  if Version > 0 then
+    FixObjectFormat(FConfig.Get('extensions.objectformat', 'sha1'))
+  else
+    FixObjectFormat('sha1');
   if FConfig.Get('extensions.refstorage', 'files') <> 'files' then
     raise EPit.Create('only the files backend of references is supported');
   FObjects := TObjectStore.Create(AGitDir + '/objects');
@@ -165,7 +168,7 @@ function TRepo.HeadTree: TOid;
 begin
   var Head := HeadCommit;
   if Head.IsZero then
-    Exit(TOid.Parse(EmptyTreeHex));
+    Exit(EmptyTree);
   Result := FObjects.ReadCommit(Head).Tree;
 end;
 
@@ -209,7 +212,7 @@ begin
     end;
     if LooksLikeGitDir(Current) then
       Exit(TRepo.Create(Current, '', '', Overrides));
-    if (Current = '/') or (Current = '') then
+    if (Current = '/') or (Current = '') or (ParentOf(Current) = Current) then
       raise EPit.Create('not a git repository (or any of the parent directories): .git');
     Current := ParentOf(Current);
     if Current = '' then
@@ -234,11 +237,26 @@ begin
   if not Result then
     Exit;
   WriteText(GitDir + '/HEAD', 'ref: refs/heads/' + Branch + NewLine);
-  var Text := '[core]'#10#9'repositoryformatversion = 0'#10#9'filemode = true'#10;
+  var Format := 0;
+  if ObjectFormat <> 'sha1' then
+    Format := 1;
+  var Text := '[core]'#10#9'repositoryformatversion = ' + Format.ToString + #10;
+  if IsWindows then
+    Text := Text + #9'filemode = false'#10
+  else
+    Text := Text + #9'filemode = true'#10;
   if Bare then
     Text := Text + #9'bare = true'#10
   else
     Text := Text + #9'bare = false'#10#9'logallrefupdates = true'#10;
+  if IsWindows and not Bare then
+    Text := Text + #9'symlinks = false'#10;
+  if IsWindows or IsMacOS then
+    Text := Text + #9'ignorecase = true'#10;
+  if IsMacOS then
+    Text := Text + #9'precomposeunicode = true'#10;
+  if Format = 1 then
+    Text := Text + '[extensions]'#10#9'objectformat = ' + ObjectFormat + #10;
   WriteText(GitDir + '/config', Text);
   WriteText(
     GitDir + '/description',

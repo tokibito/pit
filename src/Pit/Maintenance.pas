@@ -67,7 +67,7 @@ begin
         for var Line in ReadText(Repo.GitPath(Name)).Split([NewLine]) do
         begin
           var Id: TOid;
-          if TOid.TryParse(Copy(Line, 1, 40), Id) then
+          if TOid.TryParse(Copy(Line, 1, HexSize), Id) then
             Add(Id);
         end;
     if IsFile(Repo.GitPath('rebase-merge/git-rebase-todo')) then
@@ -473,8 +473,8 @@ begin
       if Line <> '' then
       begin
         var Item := Default(TPackItem);
-        Item.Id := TOid.Parse(Copy(Line, 1, 40));
-        Item.Name := Copy(Line, 42, Length(Line));
+        Item.Id := TOid.Parse(Copy(Line, 1, HexSize));
+        Item.Name := Copy(Line, HexSize + 2, Length(Line));
         Found.Add(Item);
       end;
     Items := Found.ToArray;
@@ -499,7 +499,8 @@ end;
 
 function RunIndexPack(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'stdin fix-thin o= v strict');
+  var Args := TArgs.Create(Context.Arguments, 'stdin fix-thin o= v strict object-format=');
+  Context.AdoptObjectFormat(Args.Get('object-format'));
   if Args.Has('stdin') then
   begin
     var Pack := IndexPack(Context.Repo.Objects, ReadInput);
@@ -552,7 +553,8 @@ end;
 
 function RunVerifyPack(const Context: TContext): Integer;
 begin
-  var Args := TArgs.Create(Context.Arguments, 'v|verbose');
+  var Args := TArgs.Create(Context.Arguments, 'v|verbose object-format=');
+  Context.AdoptObjectFormat(Args.Get('object-format'));
   Result := 0;
   for var Name in Args.All do
   begin
@@ -571,7 +573,7 @@ begin
       SetLength(Order, Pack.Count + 1);
       for var I := 0 to Pack.Count - 1 do
         Order[I] := Pack.OffsetAt(I);
-      Order[Pack.Count] := Length(Pack.Bytes) - 20;
+      Order[Pack.Count] := Length(Pack.Bytes) - OidSize;
       TArray.Sort<Integer>(Order);
       var Depths := TDictionary<Integer, Integer>.Create;
       try
@@ -687,7 +689,7 @@ begin
     begin
       if Data[At] = 48 then
         Report('warning', Name, 'zeroPaddedFilemode: contains zero-padded file modes');
-      At := IndexOfByte(Data, 0, At) + 21;
+      At := IndexOfByte(Data, 0, At) + 1 + OidSize;
       case Entry.Mode of
         ModeFile, ModeExecutable, ModeLink, ModeTree, ModeSubmodule, $81B4: ;
       else
@@ -926,7 +928,7 @@ begin
       for var Link in Links do
         if FKinds.ContainsKey(Link) then
           Pending.Add(Link)
-        else if (Link.ToHex <> EmptyTreeHex) and Missing.Add(Link) then
+        else if (Link <> EmptyTree) and Missing.Add(Link) then
         begin
           EmitLine('broken link from ' + KindNames[FKinds[Id]].PadLeft(7) + ' ' + Id.ToHex);
           EmitLine('              to unknown ' + Link.ToHex);

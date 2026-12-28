@@ -349,7 +349,7 @@ begin
   if not KeepIndex then
   begin
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
-    TCheckout.Create(Repo, Index).Move(Repo.HeadTree, TOid.Parse(EmptyTreeHex));
+    TCheckout.Create(Repo, Index).Move(Repo.HeadTree, EmptyTree);
     Index.Save;
   end;
   Repo.Refs.SetSymbolic('HEAD', 'refs/heads/' + Name);

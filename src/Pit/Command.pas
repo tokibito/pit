@@ -21,6 +21,9 @@ type
     Arguments: TArray<string>;
     // A path of the user as an absolute one
     function FullPath(const Path: string): string;
+    // For commands that also work without a repository: takes over the object names of the one
+    // here if there is one, or else the given ones (sha1 when Name is empty)
+    procedure AdoptObjectFormat(const Name: string = '');
     // Forgets the repository, whose configuration has changed
     procedure Reopen;
     property Repo: TRepo read GetRepo;
@@ -37,6 +40,8 @@ implementation
 
 uses
   Pit.Files,
+  Pit.Oid,
+  Pit.Platform,
   System.SysUtils;
 
 type
@@ -56,6 +61,17 @@ begin
   Result := FRepo;
 end;
 
+procedure TContext.AdoptObjectFormat(const Name: string);
+begin
+  try
+    GetRepo;
+  except
+    on EPit do
+      if Name <> '' then
+        UseObjectFormat(Name);
+  end;
+end;
+
 procedure TContext.Reopen;
 begin
   FRepo := nil;
@@ -63,7 +79,7 @@ end;
 
 function TContext.FullPath(const Path: string): string;
 begin
-  Result := JoinPath(Directory, Path);
+  Result := JoinPath(Directory, SlashPath(Path));
 end;
 
 procedure RegisterCommand(const Name, Summary: string; const Proc: TCommandProc);

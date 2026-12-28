@@ -43,6 +43,8 @@ procedure AppendText(const Path, Contents: string);
 procedure MakeDirectories(const Path: string);
 procedure RemoveFile(const Path: string);
 procedure RemoveTree(const Path: string);
+// For files whose name tells their contents
+procedure SetReadOnly(const Path: string);
 // Removes a directory that has only directories in it; raises an exception otherwise
 procedure RemoveEmptyTree(const Path: string);
 // Removes Directory and its parents as long as they are empty, up to but without Top
@@ -77,6 +79,7 @@ type
 implementation
 
 uses
+  Pit.Platform,
   Puy.OS,
   Puy.Random,
   System.Classes,
@@ -87,7 +90,7 @@ var
 
 function JoinPath(const Directory, Name: string): string;
 begin
-  if (Directory = '') or Name.StartsWith('/') then
+  if (Directory = '') or IsRooted(Name) then
     Result := Name
   else if Name = '' then
     Result := Directory
@@ -128,6 +131,9 @@ begin
       Result.User := Info.UserId;
       Result.Group := Info.GroupId;
     end;
+    // git keeps the time of the creation there on Windows
+    if IsWindows and Info.HasCreated then
+      Result.Changed := Info.Created;
     Result.Executable := Info.HasPermissions and
         (TFilePermission.fpOwnerExecute in Info.Permissions);
   except
@@ -198,13 +204,37 @@ end;
 
 procedure RemoveFile(const Path: string);
 begin
-  DeleteFile(Path);
+  if DeleteFile(Path) or not IsWindows then
+    Exit;
+  // Windows does not delete a file that is read-only
+  if StateOf(Path).Exists then
+  begin
+    TFileSystem.Host.SetReadOnly(Path, False);
+    DeleteFile(Path);
+  end;
+end;
+
+procedure MakeWritable(const Directory: string);
+begin
+  for var Entry in TFileSystem.Host.ListDirectory(Directory) do
+    if Entry.Kind = TFileKind.fkDirectory then
+      MakeWritable(Directory + '/' + Entry.Name)
+    else if Entry.Kind = TFileKind.fkFile then
+      TFileSystem.Host.SetReadOnly(Directory + '/' + Entry.Name, False);
 end;
 
 procedure RemoveTree(const Path: string);
 begin
-  if IsDirectory(Path) then
-    TDirectory.Delete(Path, True);
+  if not DirectoryExists(Path, False) then
+    Exit;
+  if IsWindows then
+    MakeWritable(Path);
+  TDirectory.Delete(Path, True);
+end;
+
+procedure SetReadOnly(const Path: string);
+begin
+  TFileSystem.Host.SetReadOnly(Path, True);
 end;
 
 procedure RemoveEmptyTree(const Path: string);

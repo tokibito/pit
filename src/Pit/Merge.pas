@@ -1436,7 +1436,7 @@ begin
       Bases := Bases + [Id];
   end;
   if Length(Bases) = 0 then
-    Exit(TOid.Parse(EmptyTreeHex));
+    Exit(EmptyTree);
   if Length(Bases) = 1 then
     Exit(Objects.ReadCommit(Bases[0]).Tree);
   Result := MergeVirtual(Objects, Bases, Depth + 1);

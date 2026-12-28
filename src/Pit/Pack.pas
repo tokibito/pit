@@ -248,10 +248,11 @@ end;
 procedure TPack.LoadIndex;
 begin
   FIndex := ReadFile(FPath + '.idx');
-  if (Length(FIndex) < 1072) or (BE32(FIndex, 0) <> $FF744F63) or (BE32(FIndex, 4) <> 2) then
+  if (Length(FIndex) < 1032 + 2 * OidSize) or (BE32(FIndex, 0) <> $FF744F63) or
+      (BE32(FIndex, 4) <> 2) then
     raise EPit.CreateFmt('index file %s.idx is not version 2', [FPath]);
   FCount := Integer(BE32(FIndex, 8 + 255 * 4));
-  if Length(FIndex) < 1072 + FCount * 28 then
+  if Length(FIndex) < 1032 + 2 * OidSize + FCount * (OidSize + 8) then
     raise EPit.CreateFmt('index file %s.idx is too small', [FPath]);
 end;
 
@@ -260,7 +261,7 @@ begin
   if FBytes = nil then
   begin
     FBytes := ReadFile(FPath + '.pack');
-    if Length(FBytes) < 32 then
+    if Length(FBytes) < 12 + OidSize then
       raise EPit.CreateFmt('pack %s.pack is too short', [FPath]);
   end;
   Result := FBytes;
@@ -268,20 +269,20 @@ end;
 
 function TPack.IdAt(Position: Integer): TOid;
 begin
-  Result := TOid.FromBytes(FIndex, 1032 + Position * 20);
+  Result := TOid.FromBytes(FIndex, 1032 + Position * OidSize);
 end;
 
 function TPack.CrcAt(Position: Integer): Int64;
 begin
-  Result := BE32(FIndex, 1032 + FCount * 20 + Position * 4);
+  Result := BE32(FIndex, 1032 + FCount * OidSize + Position * 4);
 end;
 
 function TPack.OffsetAt(Position: Integer): Integer;
 begin
-  var Value := BE32(FIndex, 1032 + FCount * 24 + Position * 4);
+  var Value := BE32(FIndex, 1032 + FCount * (OidSize + 4) + Position * 4);
   if Value >= $80000000 then
   begin
-    var Large := BE64(FIndex, 1032 + FCount * 28 + Integer(Value and $7FFFFFFF) * 8);
+    var Large := BE64(FIndex, 1032 + FCount * (OidSize + 8) + Integer(Value and $7FFFFFFF) * 8);
     if Large > UInt64(MaxInt) then
       raise EPit.CreateFmt('pack %s is larger than 2 GiB, which is not supported', [FPath]);
     Exit(Integer(Large));
@@ -313,7 +314,7 @@ begin
   while Low < High do
   begin
     var Middle := (Low + High) div 2;
-    var Head := BE64(FIndex, 1032 + Middle * 20);
+    var Head := BE64(FIndex, 1032 + Middle * OidSize);
     if (Head < Id.A) or ((Head = Id.A) and (IdAt(Middle) < Id)) then
       Low := Middle + 1
     else
@@ -334,7 +335,7 @@ begin
   Result := Default(TPackEntry);
   Result.Offset := Offset;
   var Source := Bytes;
-  if (Offset < 12) or (Offset + 22 > Length(Source)) then
+  if (Offset < 12) or (Offset + 2 + OidSize > Length(Source)) then
     raise EPit.Create('pack is too short');
   var At := Offset;
   var B := Integer(Source[At]);
@@ -374,7 +375,7 @@ begin
     begin
       Result.EntryKind := TPackEntryKind.RefDelta;
       Result.BaseId := TOid.FromBytes(Source, At);
-      Inc(At, 20);
+      Inc(At, OidSize);
     end;
   else
     raise EPit.CreateFmt('unknown object type %d at offset %d in pack', [Code, Offset]);
@@ -385,12 +386,12 @@ end;
 function TPack.ReadStored(const Entry: TPackEntry): TBytes;
 begin
   FStop := Entry.DataOffset;
-  Result := InflateAt(Bytes, FStop, Length(FBytes) - 20, Entry.Size);
+  Result := InflateAt(Bytes, FStop, Length(FBytes) - OidSize, Entry.Size);
 end;
 
 function TPack.ReadContents(const Entry: TPackEntry): TBytes;
 begin
-  Result := InflateFrom(Bytes, Entry.DataOffset, Length(FBytes) - 20, Entry.Size);
+  Result := InflateFrom(Bytes, Entry.DataOffset, Length(FBytes) - OidSize, Entry.Size);
 end;
 
 procedure TPack.Remember(Offset: Integer; const Item: TRawObject);

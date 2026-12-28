@@ -206,11 +206,11 @@ begin
     if Line.StartsWith('^') then
     begin
       if Last <> '' then
-        FPeeled.AddOrSetValue(Last, TOid.Parse(Line.Substring(1, 40)));
+        FPeeled.AddOrSetValue(Last, TOid.Parse(Line.Substring(1, HexSize)));
       Continue;
     end;
-    Last := Line.Substring(41);
-    FPacked.AddOrSetValue(Last, TOid.Parse(Line.Substring(0, 40)));
+    Last := Line.Substring(HexSize + 1);
+    FPacked.AddOrSetValue(Last, TOid.Parse(Line.Substring(0, HexSize)));
   end;
 end;
 
@@ -609,12 +609,12 @@ begin
   var Entries := TVec<TReflogEntry>.Create;
   for var Line in Chomp(ReadText(Path)).Split([NewLine]) do
   begin
-    if Length(Line) < 82 then
+    if Length(Line) < 2 * HexSize + 2 then
       Continue;
     var Entry := Default(TReflogEntry);
-    Entry.OldId := TOid.Parse(Line.Substring(0, 40));
-    Entry.NewId := TOid.Parse(Line.Substring(41, 40));
-    var Rest := Line.Substring(82);
+    Entry.OldId := TOid.Parse(Line.Substring(0, HexSize));
+    Entry.NewId := TOid.Parse(Line.Substring(HexSize + 1, HexSize));
+    var Rest := Line.Substring(2 * HexSize + 2);
     var Tab := Rest.IndexOf(#9);
     if Tab >= 0 then
     begin

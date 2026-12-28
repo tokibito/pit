@@ -206,7 +206,7 @@ begin
     // Before the first commit the other one is taken as it is
     var Index := TIndex.Create(Repo.IndexPath, Repo.WorkTree, True);
     TCheckout.Create(Repo, Index).Move(
-      TOid.Parse(EmptyTreeHex),
+      EmptyTree,
       Repo.Objects.ReadCommit(Id).Tree,
       TCheckoutReason.ByMerge
     );
@@ -510,7 +510,7 @@ end;
 function PickCommit(const Repo: TRepo; const Id: TOid; const Options: TPickOptions): TPickResult;
 begin
   var Commit := Repo.Objects.ReadCommit(Id);
-  var ParentTree := TOid.Parse(EmptyTreeHex);
+  var ParentTree := EmptyTree;
   var ParentId := TOid.Zero;
   if Length(Commit.Parents) > 1 then
   begin

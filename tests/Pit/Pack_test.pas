@@ -178,7 +178,7 @@ begin
       'cp .git/objects/pack/*.pack ../x.pack; cp .git/objects/pack/*.idx ../git.idx; chmod u+w ../x.pack'
     ]
   );
-  Succeeds(Box.Pit('', ['index-pack', 'x.pack']));
+  Succeeds(Box.Pit('r', ['index-pack', '../x.pack']));
   Assert(Box.Tool('cmp', '', ['x.idx', 'git.idx']).Code = 0);
   // A damaged pack
   Box.Tool('sh', '', ['-c', 'printf x | dd of=x.pack bs=1 seek=200 conv=notrunc 2>/dev/null']);
@@ -233,7 +233,7 @@ begin
   Assert(Box.Git('r', ['fsck']).Output = '');
   // A missing blob
   var Id := Box.Git('r', ['rev-parse', 'HEAD:large.txt']).Text;
-  Box.Tool('rm', 'r', ['-f', '.git/objects/' + Copy(Id, 1, 2) + '/' + Copy(Id, 3, 38)]);
+  Box.Tool('rm', 'r', ['-f', '.git/objects/' + Copy(Id, 1, 2) + '/' + Copy(Id, 3, 62)]);
   var Missing := Box.Pit('r', ['fsck']);
   Assert(Missing.Code = 2);
   Assert(Missing.Output.Contains(Id));
@@ -264,7 +264,7 @@ begin
     var Outcome := Box.Pit('r', ['fsck']);
     Assert(Outcome.Code <> 0);
     Assert(Outcome.Error.Contains('error in commit ' + Id));
-    Box.Tool('rm', 'r', ['-f', '.git/objects/' + Copy(Id, 1, 2) + '/' + Copy(Id, 3, 38)]);
+    Box.Tool('rm', 'r', ['-f', '.git/objects/' + Copy(Id, 1, 2) + '/' + Copy(Id, 3, 62)]);
   end;
   Assert(Box.Pit('r', ['fsck']).Code = 0);
 end;

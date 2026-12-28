@@ -123,7 +123,6 @@ uses
   Pit.Files,
   Pit.Zlib,
   System.Classes,
-  System.Hash,
   System.Math,
   System.ZLib;
 
@@ -164,10 +163,10 @@ end;
 function HashObject(Kind: TObjectKind; const Data: TBytes): TOid;
 begin
   var Header := BytesOf(KindNames[Kind] + ' ' + Length(Data).ToString + #0);
-  var Hash := THashSHA1.Create;
+  var Hash := THasher.Create;
   Hash.Update(Header);
   Hash.Update(Data);
-  Result := TOid.FromBytes(Hash.HashAsBytes, 0);
+  Result := Hash.Id;
 end;
 
 function ParseTree(const Data: TBytes): TArray<TTreeEntry>;
@@ -190,13 +189,13 @@ begin
     var Start := At;
     while Data[At] <> 0 do
       Inc(At);
-    if At + 20 >= Size then
+    if At + OidSize >= Size then
       raise EPit.Create('too-short tree object');
     Entry.Mode := Mode;
     Entry.Name := TextOf(Data, Start, At - Start);
     Entry.Id := TOid.FromBytes(Data, At + 1);
     Entries.Add(Entry);
-    Inc(At, 21);
+    Inc(At, 1 + OidSize);
   end;
   Result := Entries.ToArray;
 end;
@@ -299,12 +298,12 @@ begin
   if StartsAt(Data, 0, 'tree ') then
   begin
     Result.Tree := TOid.FromHexBytes(Data, 5);
-    At := 46;
+    At := 6 + HexSize;
   end;
   while StartsAt(Data, At, 'parent ') do
   begin
     Result.Parents := Result.Parents + [TOid.FromHexBytes(Data, At + 7)];
-    Inc(At, 48);
+    Inc(At, 8 + HexSize);
   end;
   var Text := TextOf(Data, At, Length(Data) - At);
   At := 0;
@@ -394,7 +393,7 @@ end;
 function TObjectStore.LoosePath(const Id: TOid): string;
 begin
   var Hex := Id.ToHex;
-  Result := FDirectory + '/' + Copy(Hex, 1, 2) + '/' + Copy(Hex, 3, 38);
+  Result := FDirectory + '/' + Copy(Hex, 1, 2) + '/' + Copy(Hex, 3, HexSize);
 end;
 
 function TObjectStore.PathOfLoose(const Id: TOid): string;
@@ -502,7 +501,7 @@ begin
     Exit(True);
   end;
   Result := TryReadLoose(Id, Item);
-  if not Result and (Id.ToHex = EmptyTreeHex) then
+  if not Result and (Id = EmptyTree) then
   begin
     // git knows this one without storing it
     Item.Kind := TObjectKind.Tree;
@@ -551,7 +550,7 @@ begin
     ParseLooseHeader(InflateHead(ReadFile(Path), 64), Kind, Size, Start);
     Exit(True);
   end;
-  Result := Id.ToHex = EmptyTreeHex;
+  Result := Id = EmptyTree;
   if Result then
     Kind := TObjectKind.Tree;
 end;
@@ -581,7 +580,7 @@ begin
   Stream.WriteBuffer(Data, 0, Length(Data));
   Stream.Close;
   WriteFile(Path, Target.ToBytes);
-  TFileSystem.Host.SetReadOnly(Path, True);
+  SetReadOnly(Path);
   if FLoose.ContainsKey(Integer(Id.A shr 56)) then
     FLoose.Remove(Integer(Id.A shr 56));
 end;
@@ -649,15 +648,15 @@ end;
 function TObjectStore.FindByPrefix(const Prefix: string): TArray<TOid>;
 begin
   Result := [];
-  if (Length(Prefix) < 4) or (Length(Prefix) > 40) or not IsHex(Prefix) then
+  if (Length(Prefix) < 4) or (Length(Prefix) > HexSize) or not IsHex(Prefix) then
     Exit;
   var Wanted := Prefix.ToLower;
   var Folder := FDirectory + '/' + Copy(Wanted, 1, 2);
   if DirectoryExists(Folder) then
     for var Entry in TFileSystem.Host.ListDirectory(Folder) do
-      if (Length(Entry.Name) = 38) and Entry.Name.StartsWith(Copy(Wanted, 3, 38)) then
+      if (Length(Entry.Name) = HexSize - 2) and Entry.Name.StartsWith(Copy(Wanted, 3, HexSize)) then
         Result := Result + [TOid.Parse(Copy(Wanted, 1, 2) + Entry.Name)];
-  var Low := TOid.Parse(Wanted.PadRight(40, '0'));
+  var Low := TOid.Parse(Wanted.PadRight(HexSize, '0'));
   for var Pack in GetPacks do
   begin
     var Position := Pack.LowerBound(Low);
@@ -685,9 +684,14 @@ begin
     if Difference = 0 then
     begin
       Result := 32;
-      Difference := UInt64(X.C xor Y.C) shl 32;
+      Difference := X.C xor Y.C;
       if Difference = 0 then
-        Exit(40);
+      begin
+        Result := 48;
+        Difference := X.D xor Y.D;
+        if Difference = 0 then
+          Exit(HexSize);
+      end;
     end;
   end;
   while Difference shr 60 = 0 do
@@ -717,7 +721,7 @@ end;
 
 function TObjectStore.Abbreviate(const Id: TOid; MinDigits: Integer): string;
 begin
-  if MinDigits >= 40 then
+  if MinDigits >= HexSize then
     Exit(Id.ToHex);
   var Digits := Max(MinDigits, 4);
   // In a pack only the neighbors can have more digits in common

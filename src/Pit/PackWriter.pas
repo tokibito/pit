@@ -321,13 +321,6 @@ begin
     Target.AddByte(Bytes[I]);
 end;
 
-function Sha1(const Data: TBytes): TBytes;
-begin
-  var Hash := THashSHA1.Create;
-  Hash.Update(Data);
-  Result := Hash.HashAsBytes;
-end;
-
 // Sorting numbers is much faster than sorting records with a comparer, and names hardly ever share
 // their first 64 bits
 function SortedById(const Items: TArray<TIndexItem>): TArray<TIndexItem>;
@@ -387,7 +380,7 @@ begin
   for var Item in Sorted do
     Target.AddBE32(Item.Offset);
   Target.Add(PackHash);
-  Target.Add(Sha1(Target.ToBytes));
+  Target.Add(ChecksumOf(Target.ToBytes));
   Result := Target.ToBytes;
 end;
 
@@ -458,7 +451,7 @@ begin
     SetLength(Offsets, Pack.Count + 1);
     for var I := 0 to Pack.Count - 1 do
       Offsets[I] := Pack.OffsetAt(I);
-    Offsets[Pack.Count] := Length(Pack.Bytes) - 20;
+    Offsets[Pack.Count] := Length(Pack.Bytes) - OidSize;
     TArray.Sort<Integer>(Offsets);
     FEnds.Add(Pack.Path, Offsets);
   end;
@@ -524,7 +517,7 @@ begin
     if Plan.Source = nil then
     begin
       Data := FObjects.Read(Plan.Id).Data;
-      var Limit := Plan.Size div 2 - 20;
+      var Limit := Plan.Size div 2 - OidSize;
       for var I := 1 to FSettings.Window do
       begin
         // The nearest one first
@@ -685,7 +678,7 @@ begin
   FTarget.AddBE32(Plans.Count);
   for var Plan in Plans.ToArray do
     WriteEntry(Plan);
-  var Hash := Sha1(FTarget.ToBytes);
+  var Hash := ChecksumOf(FTarget.ToBytes);
   FTarget.Add(Hash);
   Result := Default(TPackResult);
   Result.Pack := FTarget.ToBytes;
@@ -773,18 +766,18 @@ function IndexPack(
   const Visit: TObjectVisitor
 ): TPackResult;
 begin
-  if (Length(Contents) < 32) or (TextOf(Contents, 0, 4) <> 'PACK') then
+  if (Length(Contents) < 12 + OidSize) or (TextOf(Contents, 0, 4) <> 'PACK') then
     raise EPit.Create('pack signature mismatch');
   var Version := BE32(Contents, 4);
   if (Version <> 2) and (Version <> 3) then
     raise EPit.CreateFmt('pack version %d unsupported', [Version]);
   var Count := Integer(BE32(Contents, 8));
-  var Body := Length(Contents) - 20;
-  var Hash := THashSHA1.Create;
+  var Body := Length(Contents) - OidSize;
+  var Hash := THasher.Create;
   Hash.Update(Contents, Body);
-  var PackHash := Hash.HashAsBytes;
+  var PackHash := Hash.Bytes;
   if TOid.FromBytes(PackHash, 0) <> TOid.FromBytes(Contents, Body) then
-    raise EPit.Create('pack is corrupted (SHA1 mismatch)');
+    raise EPit.Create('pack is corrupted (checksum mismatch)');
 
   var Source := TIndexSource.Create(Objects);
   var Pack := TPack.CreateFromBytes(Contents, Source);
@@ -946,7 +939,7 @@ begin
       Items := Items + [Extra];
       Target.Add(Bytes);
     end;
-    PackHash := Sha1(Target.ToBytes);
+    PackHash := ChecksumOf(Target.ToBytes);
     Target.Add(PackHash);
     Result.Pack := Target.ToBytes;
   end;
@@ -964,8 +957,8 @@ begin
     // The index last: git looks for it first
     WriteFile(Result + '.pack', Pack.Pack);
     WriteFile(Result + '.idx', Pack.Index);
-    TFileSystem.Host.SetReadOnly(Result + '.pack', True);
-    TFileSystem.Host.SetReadOnly(Result + '.idx', True);
+    SetReadOnly(Result + '.pack');
+    SetReadOnly(Result + '.idx');
   end;
   Objects.Reload;
 end;

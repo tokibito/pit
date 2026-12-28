@@ -640,7 +640,7 @@ begin
 
   if not Args.Has('allow-empty') and (Operation <> TOperation.Merging) then
   begin
-    var ParentTree := TOid.Parse(EmptyTreeHex);
+    var ParentTree := EmptyTree;
     if Length(Details.Parents) > 0 then
       ParentTree := Repo.Objects.ReadCommit(Details.Parents[0]).Tree;
     // The first commit may not be empty either; an amended merge may
@@ -855,7 +855,7 @@ begin
   var NewId := Head;
   if not ((Target = 'HEAD') and Head.IsZero) then
     NewId := ResolveCommit(Repo, Target);
-  var NewTree := TOid.Parse(EmptyTreeHex);
+  var NewTree := EmptyTree;
   if not NewId.IsZero then
     NewTree := Repo.Objects.ReadCommit(NewId).Tree;
   if Args.Has('soft') then

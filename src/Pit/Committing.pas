@@ -44,6 +44,7 @@ uses
   Pit.Output,
   Pit.Pack,
   Pit.Patch,
+  Pit.Platform,
   Pit.Refs,
   Puy.Process,
   System.SysUtils;
@@ -127,9 +128,12 @@ begin
   if Editor = '' then
     Editor := EnvVar('EDITOR');
   if Editor = '' then
-    Editor := 'vi';
+    if IsWindows and (ShellProgram = '') then
+      Editor := 'notepad'
+    else
+      Editor := 'vi';
   FlushOutput;
-  var Command := TCommand.Create('sh').Args(['-c', Editor + ' "$@"', Editor, Path]);
+  var Command := ShellCommand(Editor, [Path]);
   var Status := Command.Stdin(TStdio.Inherit).Stdout(TStdio.Inherit).Stderr(TStdio.Inherit).Status;
   if not Status.Success then
     raise EPit.CreateError('There was a problem with the editor ''' + Editor + '''.');

@@ -21,9 +21,9 @@ uses
   Pit.Maintenance,
   Pit.Merging,
   Pit.Output,
+  Pit.Platform,
   Pit.Plumbing,
   Pit.Remotes,
-  System.IOUtils,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -45,7 +45,7 @@ end;
 function RunCommand(const Arguments: TArray<string>): Integer;
 begin
   var Context := TContext.Create;
-  Context.Directory := TDirectory.GetCurrentDirectory;
+  Context.Directory := CurrentDirectory;
   var I := 0;
   while (I < Length(Arguments)) and Arguments[I].StartsWith('-') do
   begin
@@ -55,7 +55,7 @@ begin
         Inc(I);
         if I < Length(Arguments) then
         begin
-          Context.Directory := TPath.GetFullPath(Context.FullPath(Arguments[I]));
+          Context.Directory := AbsolutePath(Context.FullPath(Arguments[I]));
           if not IsDirectory(Context.Directory) then
             raise EPit.CreateFmt(
               'cannot change to ''%s'': No such file or directory',
