@@ -76,11 +76,12 @@ const
       '           - (empty) finish selecting'#10;
 
 // Changes what is chosen from a list by an answer such as `1-3 5 -2` or `*`. Returns whether it
-// was all of them.
+// was all of them. Refuse gets the words that name nothing.
 function MarkChosen(
   const Line: string;
   const Names: TArray<string>;
-  var Chosen: TArray<Boolean>
+  var Chosen: TArray<Boolean>;
+  const Refuse: TProc<string>
 ): Boolean;
 
 implementation
@@ -1274,7 +1275,8 @@ end;
 function MarkChosen(
   const Line: string;
   const Names: TArray<string>;
-  var Chosen: TArray<Boolean>
+  var Chosen: TArray<Boolean>;
+  const Refuse: TProc<string>
 ): Boolean;
 begin
   Result := False;
@@ -1319,7 +1321,7 @@ begin
     end;
     if (First < 0) or (First > High(Names)) or (Last < First) then
     begin
-      Note('Huh (' + Word + ')?');
+      Refuse(Word);
       Continue;
     end;
     for var I := First to Last do
@@ -1357,7 +1359,15 @@ begin
       Emit(ChoiceHelp);
       Continue;
     end;
-    var IsAll := MarkChosen(Line, Names, Chosen);
+    var IsAll := MarkChosen(
+      Line,
+      Names,
+      Chosen,
+      procedure(Word: string)
+      begin
+        Note('Huh (' + Word + ')?');
+      end
+    );
     if IsAll or AtOnce then
       Break;
   end;

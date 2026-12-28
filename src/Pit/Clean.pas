@@ -438,7 +438,15 @@ begin
           if Line.Trim = '?' then
             Emit(ChoiceHelp)
           else
-            MarkChosen(Line, Shown(), Chosen);
+            MarkChosen(
+              Line,
+              Shown(),
+              Chosen,
+              procedure(Word: string)
+              begin
+                EmitLine('Huh (' + Word + ')?');
+              end
+            );
         end;
         var Rest: TArray<string> := [];
         for var I := 0 to High(Left) do
@@ -481,7 +489,7 @@ begin
               '?                   - help for prompt selection'#10
         );
     else
-      Note('Huh (' + Line + ')?');
+      EmitLine('Huh (' + Line + ')?');
       ShowsList := False;
     end;
   end;
