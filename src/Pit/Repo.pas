@@ -13,6 +13,7 @@ uses
   Pit.Oid,
   Pit.Refs,
   System.IOUtils,
+  System.Math,
   System.SysUtils;
 
 type
@@ -250,6 +251,11 @@ begin
     ObjectPath := FCommonDir + '/objects';
   FObjects := TObjectStore.Create(AbsolutePath(ObjectPath));
   FObjects.ShallowPath := FCommonDir + '/shallow';
+  var Digits := FConfig.Get('core.abbrev', 'auto').ToLower;
+  if (Digits = 'no') or (Digits = 'off') or (Digits = 'false') then
+    FObjects.ShortDigits := HexSize
+  else if TryStrToInt(Digits, FObjects.ShortDigits) then
+    FObjects.ShortDigits := EnsureRange(FObjects.ShortDigits, 4, HexSize);
   FObjects.IgnoresMulti := not FConfig.GetBool('core.multipackindex', True);
   var Settings := FConfig;
   var Boundary := FObjects.ShallowPath;

@@ -85,6 +85,7 @@ uses
   Pit.Attributes,
   Pit.Changes,
   Pit.Checkout,
+  Pit.Color,
   Pit.CommitMessage,
   Pit.Committing,
   Pit.Files,
@@ -670,6 +671,7 @@ procedure ShowMerged(const Repo: TRepo; const OldTree, NewTree: TOid);
 begin
   var Options := TShowOptions.Default;
   Options.Stat := True;
+  Options.Colors := ColorsFor(Repo.Config, 'diff');
   Options.Summary := True;
   ShowChanges(
     Repo,

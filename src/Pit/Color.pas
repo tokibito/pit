@@ -31,6 +31,8 @@ type
 
 // Setting is the command, as in `color.diff`. Given is the value of `--color`, or an empty string
 function WantsColor(const Config: TConfig; const Setting, Given: string): Boolean;
+// The colors of a command as the settings want them
+function ColorsFor(const Config: TConfig; const Setting: string; const Given: string = ''): TColors;
 // The escape sequence for `bold red`, or an empty string for `normal`
 function ParseColor(const Text: string): string;
 
@@ -177,6 +179,11 @@ begin
       (HasEnvVar('TERM') or IsWindows);
 end;
 
+function ColorsFor(const Config: TConfig; const Setting, Given: string): TColors;
+begin
+  Result := TColors.Create(Config, WantsColor(Config, Setting, Given));
+end;
+
 { TColors }
 
 constructor TColors.Create(const AConfig: TConfig; AEnabled: Boolean);
@@ -208,6 +215,12 @@ begin
     'diff.newmovedalternative': Result := 'bold yellow';
     'diff.oldmoveddimmed', 'diff.newmoveddimmed': Result := 'dim';
     'diff.oldmovedalternativedimmed', 'diff.newmovedalternativedimmed': Result := 'dim italic';
+    'diff.contextdimmed': Result := 'dim';
+    'diff.olddimmed': Result := 'dim red';
+    'diff.newdimmed': Result := 'dim green';
+    'diff.contextbold': Result := 'bold';
+    'diff.oldbold': Result := 'bold red';
+    'diff.newbold': Result := 'bold green';
     'decorate.branch': Result := 'bold green';
     'decorate.remotebranch': Result := 'bold red';
     'decorate.tag': Result := 'bold yellow';

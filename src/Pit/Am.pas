@@ -323,7 +323,7 @@ begin
     FMessage := AddSignoff(
       FMessage,
       Who.Substring(0, Who.LastIndexOf('>') + 1),
-      '',
+      CommentChar(FRepo.Config),
       FRepo.Config
     );
   end;

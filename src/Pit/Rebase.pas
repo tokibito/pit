@@ -25,6 +25,7 @@ uses
   Pit.Base,
   Pit.Changes,
   Pit.Checkout,
+  Pit.Color,
   Pit.CommitMessage,
   Pit.Committing,
   Pit.Dates,
@@ -35,6 +36,7 @@ uses
   Pit.Index,
   Pit.Merge,
   Pit.Merging,
+  Pit.NotesRewrite,
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
@@ -592,7 +594,16 @@ begin
   var NewId := MakeCommit(FRepo, Details);
   RunPostCommit(FRepo, How = TMessageWay.Edited);
   if InPlace then
+  begin
+    RewriteNotes(
+      FRepo,
+      'amend',
+      'Notes added by ''git commit --amend''',
+      [Old],
+      [NewId]
+    );
     RunPostRewrite(FRepo, 'amend', [Old], [NewId]);
+  end;
   if Show then
     ShowCommitted(FRepo, NewId, InPlace or (Word = 'reword'), Old.IsZero);
 end;
@@ -1314,6 +1325,8 @@ begin
       OldIds := OldIds + [TOid.Parse(Line.Substring(0, HexSize))];
       NewIds := NewIds + [TOid.Parse(Line.Substring(HexSize + 1))];
     end;
+  if Length(OldIds) > 0 then
+    RewriteNotes(FRepo, 'rebase', 'Notes added by ''git notes copy''', OldIds, NewIds);
   RunPostRewrite(FRepo, 'rebase', OldIds, NewIds);
 end;
 

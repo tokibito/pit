@@ -264,6 +264,11 @@ begin
       Line.StartsWith('(cherry picked from commit ');
 end;
 
+function IsComment(const Line, Comment: string): Boolean;
+begin
+  Result := (Comment <> '') and Line.StartsWith(Comment);
+end;
+
 function IsBlank(const Line: string): Boolean;
 begin
   Result := Line.Trim = '';
@@ -292,13 +297,13 @@ begin
         Break;
       end;
   while (Stop > 0) and
-      (IsBlank(Lines[Stop - 1]) or Lines[Stop - 1].StartsWith(Options.Comment)) do
+      (IsBlank(Lines[Stop - 1]) or IsComment(Lines[Stop - 1], Options.Comment)) do
     Dec(Stop);
 
   // The last paragraph, but not the subject
   var FirstBody := 0;
   while (FirstBody < Stop) and
-      (IsBlank(Lines[FirstBody]) or Lines[FirstBody].StartsWith(Options.Comment)) do
+      (IsBlank(Lines[FirstBody]) or IsComment(Lines[FirstBody], Options.Comment)) do
     Inc(FirstBody);
   while (FirstBody < Stop) and not IsBlank(Lines[FirstBody]) do
     Inc(FirstBody);
@@ -310,7 +315,7 @@ begin
   begin
     Dec(Start);
     var Line := Lines[Start];
-    if Line.StartsWith(Options.Comment) then
+    if IsComment(Line, Options.Comment) then
       Continue;
     if IsGenerated(Line) then
     begin
@@ -345,7 +350,7 @@ begin
     Result.After := string.Join(NewLine, Tail) + NewLine;
   for var Line in Copy(Lines, Start, Stop - Start) do
   begin
-    if Line.StartsWith(Options.Comment) then
+    if IsComment(Line, Options.Comment) then
       Continue;
     var Item := Default(TTrailer);
     var At := SeparatorIn(Line, Separators);

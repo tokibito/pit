@@ -45,11 +45,15 @@ uses
   Pit.Dates,
   Pit.Files,
   Pit.History,
+  Pit.Input,
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
   Pit.PackWriter,
+  Pit.PathSpec,
+  Pit.RevArgs,
   Pit.Revisions,
+  Pit.RevWalk,
   Puy.Console,
   System.Classes,
   System.Generics.Collections;
@@ -154,21 +158,6 @@ end;
 
 { Commands }
 
-function ReadInput: TBytes;
-begin
-  var Target := TMemoryStream.Create;
-  var Buffer: TBytes;
-  SetLength(Buffer, 65536);
-  while True do
-  begin
-    var Got := TConsole.Input.Read(Buffer, 0, Length(Buffer));
-    if Got <= 0 then
-      Break;
-    Target.WriteBuffer(Buffer, 0, Got);
-  end;
-  Result := Target.ToBytes;
-end;
-
 function LoadBundle(const Context: TContext; const Name: string): TBundle;
 begin
   if Name = '-' then
@@ -179,21 +168,10 @@ begin
   Result := TBundle.Create(ReadFile(Path), Name);
 end;
 
-type
-  // What goes into a new bundle
-  TSelection = record
-    Refs: TArray<TRef>;
-    Shown, Hidden: TArray<TOid>;
-  end;
-
 // The references that an argument names: one, or the ends of a range
-procedure AddArgument(const Repo: TRepo; const Text: string; var Selection: TSelection);
+function RefsOf(const Repo: TRepo; const Text: string): TArray<TRef>;
 begin
-  var Revisions := Default(TRevisionSet);
-  if not TryAddRevision(Repo, Text, Revisions) then
-    raise UnknownRevision(Text);
-  Selection.Shown := Selection.Shown + Revisions.Shown;
-  Selection.Hidden := Selection.Hidden + Revisions.Hidden;
+  Result := [];
   if Text.StartsWith('^') then
     Exit;
   var Names: TArray<string> := [];
@@ -211,7 +189,7 @@ begin
     var Ref := Default(TRef);
     Ref.Name := FullRefName(Repo, Wanted);
     if (Ref.Name <> '') and Repo.Refs.TryRead(Ref.Name, Ref.Id) then
-      Selection.Refs := Selection.Refs + [Ref];
+      Result := Result + [Ref];
   end;
 end;
 
@@ -226,8 +204,7 @@ begin
   Result := 0;
   var Args := TArgs.Create(
     Arguments,
-    'q|quiet progress all-progress all-progress-implied version= stdin all branches tags ' +
-        'remotes not # n|max-count= after|since= before|until='
+    'q|quiet progress all-progress all-progress-implied version= ' + RevFlags
   );
   var Words := Args.Free;
   if Length(Words) = 0 then
@@ -245,85 +222,32 @@ begin
   if Version = 0 then
     Version := IfThen(ObjectFormat = 'sha1', 2, 3);
 
-  var Selection := Default(TSelection);
-  for var Text in Copy(Words, 1, Length(Words)) do
-    AddArgument(Repo, Text, Selection);
-  if Args.Has('stdin') then
-    for var Line in TextOf(ReadInput).Split([NewLine]) do
-      if Line.Trim <> '' then
-        AddArgument(Repo, Line.Trim, Selection);
-  var Groups: TArray<string> := [];
-  if Args.Has('all') then
-    Groups := ['refs/']
-  else
-  begin
-    if Args.Has('branches') then
-      Groups := Groups + ['refs/heads/'];
-    if Args.Has('tags') then
-      Groups := Groups + ['refs/tags/'];
-    if Args.Has('remotes') then
-      Groups := Groups + ['refs/remotes/'];
-  end;
-  for var Group in Groups do
-    for var Ref in Repo.Refs.List(Group) do
-      Selection.Refs := Selection.Refs + [Ref];
-  if Args.Has('all') and not Repo.HeadCommit.IsZero then
-  begin
-    var Head := Default(TRef);
-    Head.Name := 'HEAD';
-    Head.Id := Repo.HeadCommit;
-    Selection.Refs := Selection.Refs + [Head];
-  end;
-  for var Name in ['not:all', 'not:branches', 'not:tags'] do
-    if Args.Has(Name) then
-    begin
-      var Group := 'refs/';
-      if Name = 'not:branches' then
-        Group := 'refs/heads/'
-      else if Name = 'not:tags' then
-        Group := 'refs/tags/';
-      for var Ref in Repo.Refs.List(Group) do
-        Selection.Hidden := Selection.Hidden + [Ref.Id];
-    end;
-  for var Ref in Selection.Refs do
-    Selection.Shown := Selection.Shown + [Ref.Id];
-
-  var CommitsOf: TFunc<TArray<TOid>, TArray<TOid>> :=
-      function(Ids: TArray<TOid>): TArray<TOid>
-      begin
-        Result := [];
-        for var Id in Ids do
-        begin
-          var Commit: TOid;
-          if Repo.Objects.TryPeel(Id, TObjectKind.Commit, Commit) then
-            Result := Result + [Commit];
-        end;
-      end;
-  var Walk := Default(TWalkOptions);
-  Walk.MaxCount := Args.GetInt('#', Args.GetInt('max-count', 0));
-  var Since := Int64(0);
-  if Args.Has('since') then
-    Since := SecondsAgo(Args.Get('since'));
-  var Before := High(Int64);
-  if Args.Has('until') then
-    Before := SecondsAgo(Args.Get('until'));
-  Walk.Filter :=
-      function(Commit: TCommit): Boolean
-      begin
-        Result := (Commit.Time >= Since) and (Commit.Time <= Before);
-      end;
+  // What follows the file is as for rev-list
+  var At := 0;
+  while Arguments[At] <> Words[0] do
+    Inc(At);
+  Args := TArgs.Create(Copy(Arguments, At + 1, Length(Arguments)), RevFlags);
+  var Input := TRevInput.Create(Repo, Args, True);
+  var Refs: TArray<TRef> := [];
+  for var Name in Input.Names do
+    Refs := Refs + RefsOf(Repo, Name);
   var Included := THashSet<TOid>.Create;
+  var Known := Reachable(Repo.Objects, Input.Hidden);
   var Boundary := TVec<TOid>.Create;
   try
-    var Commits := WalkCommits(
-      Repo.Objects,
-      CommitsOf(Selection.Shown),
-      CommitsOf(Selection.Hidden),
-      Walk
+    var Commits := TVec<TCommit>.Create;
+    WalkRevisions(
+      Repo,
+      ParseRevOptions(Repo, Args, Input, TPathSpec.Create(Repo, Input.Paths)),
+      function(Item: TRevItem): Boolean
+      begin
+        Commits.Add(Item.Commit);
+        Result := True;
+      end
     );
-    for var Commit in Commits do
+    for var Commit in Commits.ToArray do
       Included.Add(Commit.Id);
-    for var Commit in Commits do
+    for var Commit in Commits.ToArray do
       for var Parent in Commit.Parents do
         if not Included.Contains(Parent) and
             not TArray.Contains<TOid>(Boundary.ToArray, Parent) then
@@ -338,13 +262,17 @@ begin
     var Tips: TArray<TOid> := [];
     var Written := THashSet<string>.Create;
     try
-      for var Ref in Selection.Refs do
+      for var Ref in Refs do
       begin
         var Commit: TOid;
         // One that is left out by the limits is not in the bundle either
         if Repo.Objects.TryPeel(Ref.Id, TObjectKind.Commit, Commit) and
             not Included.Contains(Commit) then
+        begin
+          if not Known.Contains(Commit) then
+            Note('warning: ref ''' + Ref.Name + ''' is excluded by the rev-list options');
           Continue;
+        end;
         if not Written.Add(Ref.Name) then
           Continue;
         Header.AddLine(Ref.Id.ToHex + ' ' + Ref.Name);

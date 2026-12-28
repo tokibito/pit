@@ -25,6 +25,7 @@ uses
   Pit.Repo,
   Pit.RevArgs,
   Pit.RevWalk,
+  Pit.TreeScan,
   System.Generics.Collections,
   System.Math,
   System.SysUtils;
@@ -337,6 +338,8 @@ begin
           else
             Lines.Add(Id.ToHex + ' ' + Path);
         end;
+    var HasSpec := not FSpec.IsEmpty;
+    var Scan := TTreeScan.Create;
     var AddTree: TProc<TOid, string, Boolean> := nil;
     AddTree :=
         procedure(Id: TOid; Path: string; IsShown: Boolean)
@@ -345,18 +348,29 @@ begin
             Exit;
           if IsShown then
             Add(Id, Path);
-          for var Entry in FRepo.Objects.ReadTree(Id) do
+          var Prefix := Path;
+          if Path <> '' then
+            Prefix := Path + '/';
+          // Most entries were seen before: only the names of the others are read
+          var Data := FRepo.Objects.ReadKind(Id, TObjectKind.Tree);
+          var Cursor := TTreeCursor.Create(Data);
+          for var Start in Scan.NewEntries(Path, Data) do
           begin
-            var Below := JoinPath(Path, Entry.Name);
-            if Entry.IsTree then
+            Cursor.MoveTo(Start);
+            if Cursor.IsSubmodule then
+              Continue;
+            var Entry := Cursor.Id;
+            if Seen.Contains(Entry) then
+              Continue;
+            var Below := Prefix + Cursor.Name;
+            if Cursor.IsTree then
             begin
-              if not IsShown or FSpec.IsEmpty or FSpec.CanMatchBelow(Below) then
-                AddTree(Entry.Id, Below, IsShown);
+              if not IsShown or not HasSpec or FSpec.CanMatchBelow(Below) then
+                AddTree(Entry, Below, IsShown);
             end
-            else if (Entry.Mode <> ModeSubmodule) and
-                (not IsShown or FSpec.IsEmpty or FSpec.Matches(Below)) and Seen.Add(Entry.Id) and
+            else if (not IsShown or not HasSpec or FSpec.Matches(Below)) and Seen.Add(Entry) and
                 IsShown then
-              Add(Entry.Id, Below);
+              Add(Entry, Below);
           end;
         end;
     for var Id in FEdges.ToArray + FPassed.ToArray do

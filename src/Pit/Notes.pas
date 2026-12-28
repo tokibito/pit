@@ -25,6 +25,7 @@ uses
   Pit.History,
   Pit.Input,
   Pit.Merge,
+  Pit.NotesRewrite,
   Pit.NotesStore,
   Pit.Objects,
   Pit.Output,
@@ -294,7 +295,28 @@ begin
   var Repo := Context.Repo;
   var Notes := TNotes.Create(Repo, NotesRef(Repo));
   Result := 0;
-  if Args.Has('stdin') or Args.Has('for-rewrite') then
+  if Args.Has('for-rewrite') then
+  begin
+    var OldIds: TArray<TOid> := [];
+    var NewIds: TArray<TOid> := [];
+    for var Line in InputLines do
+    begin
+      var Words := Line.Split([' ']);
+      if Length(Words) < 2 then
+        raise EPit.CreateFmt('malformed input line: ''%s''.', [Line]);
+      OldIds := OldIds + [ObjectOf(Repo, Words[0])];
+      NewIds := NewIds + [ObjectOf(Repo, Words[1])];
+    end;
+    RewriteNotes(
+      Repo,
+      Args.Get('for-rewrite'),
+      'Notes added by ''git notes copy''',
+      OldIds,
+      NewIds
+    );
+    Exit;
+  end;
+  if Args.Has('stdin') then
   begin
     var Changed := False;
     for var Line in InputLines do
@@ -563,10 +585,13 @@ begin
         'union':
         begin
           Show('Concatenating local and remote notes for ' + Hex);
-          var Text := TextFrom(A);
-          if (Text <> '') and not B.IsZero then
-            Text := Chomp(Text) + NewLine + NewLine;
-          Merged.Put(Id, Repo.Objects.Write(TObjectKind.Blob, BytesOf(Text + TextFrom(B))));
+          Merged.Put(
+            Id,
+            Repo.Objects.Write(
+              TObjectKind.Blob,
+              BytesOf(JoinNotes(TextFrom(A), TextFrom(B)))
+            )
+          );
         end;
         'cat_sort_uniq':
         begin
@@ -578,16 +603,7 @@ begin
               Merged.Put(Id, B);
             Continue;
           end;
-          var Lines: TArray<string> := [];
-          if TextFrom(A) <> '' then
-            Lines := Chomp(TextFrom(A)).Split([NewLine]);
-          if TextFrom(B) <> '' then
-            Lines := Lines + Chomp(TextFrom(B)).Split([NewLine]);
-          TArray.Sort<string>(Lines);
-          var Text := '';
-          for var I := 0 to High(Lines) do
-            if (Lines[I] <> '') and ((I = 0) or (Lines[I] <> Lines[I - 1])) then
-              Text := Text + Lines[I] + NewLine;
+          var Text := SortNotes(TextFrom(A), TextFrom(B));
           Merged.Put(Id, Repo.Objects.Write(TObjectKind.Blob, BytesOf(Text)));
         end;
       else

@@ -8,6 +8,7 @@ interface
 uses
   Pit.Base,
   Pit.Changes,
+  Pit.Color,
   Pit.Index,
   Pit.Oid,
   Pit.Repo,
@@ -58,7 +59,9 @@ function VerboseText(
   const Repo: TRepo;
   const Staged, Unstaged: TArray<TChange>;
   Level: Integer;
-  const Comment: string
+  const Comment: string;
+  // nil for the text of an editor
+  const Colors: TColors = nil
 ): string;
 
 implementation
@@ -133,11 +136,13 @@ function PatchText(
   const Repo: TRepo;
   const Changes: TArray<TChange>;
   const OldPrefix, NewPrefix: string;
+  const Colors: TColors;
   const Tree: TWorkTree = nil
 ): string;
 begin
   var Options := TShowOptions.Default;
   Options.Patch := True;
+  Options.Colors := Colors;
   Options.OldPrefix := OldPrefix;
   Options.NewPrefix := NewPrefix;
   var Reader: TContentReader := nil;
@@ -161,12 +166,13 @@ function VerboseText(
   const Repo: TRepo;
   const Staged, Unstaged: TArray<TChange>;
   Level: Integer;
-  const Comment: string
+  const Comment: string;
+  const Colors: TColors
 ): string;
 begin
   Result := '';
   if Level = 1 then
-    Result := PatchText(Repo, Staged, 'a/', 'b/');
+    Result := PatchText(Repo, Staged, 'a/', 'b/', Colors);
   if Level < 2 then
     Exit;
   var Lead: TFunc<string, string> :=
@@ -181,11 +187,11 @@ begin
     var Title: string := 'Changes to be committed:'#10;
     if Comment <> '' then
       Title := NewLine + Title;
-    Result := Lead(Title) + PatchText(Repo, Staged, 'c/', 'i/');
+    Result := Lead(Title) + PatchText(Repo, Staged, 'c/', 'i/', Colors);
   end;
   if Length(Unstaged) > 0 then
     Result := Result + Lead(StringOfChar('-', 50) + #10'Changes not staged for commit:'#10) +
-        PatchText(Repo, Unstaged, 'i/', 'w/', TWorkTree.Create(Repo));
+        PatchText(Repo, Unstaged, 'i/', 'w/', Colors, TWorkTree.Create(Repo));
 end;
 
 // What the user sees below the message

@@ -173,7 +173,7 @@ begin
   else if Args.Get('abbrev') <> '' then
     Digits := Args.GetInt('abbrev', Digits)
   else if Args.Has('abbrev') then
-    Digits := 7;
+    Digits := 0;
   // A closure cannot set Result
   var Shown := False;
   var ShowLine: TProc<string, TOid> :=

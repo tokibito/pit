@@ -684,10 +684,10 @@ begin
       FNoFlags := True;
       FRevsOnly := True;
       FVerify := True;
-      FDigits := 7;
+      FDigits := 0;
       if HasValue then
         FDigits := StrToIntDef(Value, 7);
-      if FDigits < 4 then
+      if HasValue and (FDigits < 4) then
         FDigits := 4;
     end;
     '--sq': FQuoted := True;

@@ -5,18 +5,32 @@ unit Pit.RangeDiff;
 interface
 
 uses
+  Pit.Color,
   Pit.NotesStore,
   Pit.Repo,
   System.SysUtils;
 
 // How two versions of a series differ, as range-diff shows it. The ranges are `A..B`. Notes can be
 // nil.
+type
+  TRangeDiffOptions = record
+    CreationFactor: Integer;
+    NoPatches, OnlyLeft, OnlyRight: Boolean;
+    // Lines around a change
+    Context: Integer;
+    // The digits of names; 0 for the usual ones
+    AbbrevSize: Integer;
+    // nil for no colors. Plain only looks at the outer marks
+    Colors: TColors;
+    IsPlain: Boolean;
+    class function Default: TRangeDiffOptions; static;
+  end;
+
 function RangeDiffText(
   const Repo: TRepo;
   const OldRange, NewRange: string;
   const Notes: TNotesReader;
-  CreationFactor: Integer;
-  WithPatches, OnlyLeft, OnlyRight: Boolean
+  const Options: TRangeDiffOptions
 ): TBytes;
 
 procedure RegisterRangeDiff;
@@ -30,6 +44,7 @@ uses
   Pit.CommitPatch,
   Pit.Dates,
   Pit.Diff,
+  Pit.DiffOptions,
   Pit.History,
   Pit.Input,
   Pit.Objects,
@@ -46,6 +61,16 @@ uses
   System.Math;
 
 { range-diff }
+
+const
+  ReverseVideo = #27'[7m';
+
+class function TRangeDiffOptions.Default: TRangeDiffOptions;
+begin
+  Result := System.Default(TRangeDiffOptions);
+  Result.CreationFactor := 60;
+  Result.Context := 3;
+end;
 
 type
   TSeriesPatch = class(TRefObject)
@@ -134,7 +159,8 @@ begin
     end;
   end;
   Result.Text := Target.ToBytes;
-  Result.Changes := ToLossless(Copy(Result.Text, Head, Length(Result.Text)), False);
+  // The empty line before the first file does not count
+  Result.Changes := ToLossless(Copy(Result.Text, Head + 1, Length(Result.Text)), False);
   Result.Lines := Length(Result.Changes.Split([NewLine])) - 1;
   Result.Key := Result.Changes;
   if Result.Key = '' then
@@ -325,11 +351,68 @@ begin
   Result := '';
 end;
 
-procedure ShowPatchDiff(const Target: TByteBuilder; const Old, New: TBytes);
+// One line of the difference of two patches. Mark is the outer one, and Line starts with the inner
+// one. The outer mark is turned around, and what is inside has the colors it has in a patch: weak
+// for the old one and strong for the new one.
+procedure PaintLine(
+  const Target: TByteBuilder;
+  const Colors: TColors;
+  IsPlain: Boolean;
+  Mark: Char;
+  const Line: TBytes
+);
+begin
+  var Slot := 'diff.context';
+  if Mark = '-' then
+    Slot := 'diff.old'
+  else if Mark = '+' then
+    Slot := 'diff.new';
+  if IsPlain then
+  begin
+    // git paints the mark of a new line on its own
+    if Mark = '+' then
+      Target.AddText(Colors.Paint(Slot, Mark) + Colors.Start(Slot))
+    else
+      Target.AddText(Colors.Start(Slot) + Mark);
+    Target.Add(Line);
+    Target.AddText(Colors.Stop);
+    Exit;
+  end;
+  var Inner := #0;
+  if Length(Line) > 0 then
+    Inner := Chr(Line[0]);
+  var Part := 'context';
+  case Inner of
+    '+': Part := 'new';
+    '-': Part := 'old';
+    '@': Part := 'frag';
+  end;
+  if Mark <> ' ' then
+  begin
+    Target.AddText(ReverseVideo + Colors.Paint(Slot, Mark));
+    if Part <> 'frag' then
+      if Mark = '-' then
+        Part := Part + 'dimmed'
+      else
+        Part := Part + 'bold';
+  end;
+  Target.AddText(Colors.Start('diff.' + Part));
+  if Mark = ' ' then
+    Target.AddText(' ');
+  Target.Add(Line);
+  Target.AddText(Colors.Stop);
+end;
+
+procedure ShowPatchDiff(
+  const Target: TByteBuilder;
+  const Old, New: TBytes;
+  const Options: TRangeDiffOptions;
+  const Colors: TColors
+);
 const
-  Context = 3;
   Indent = '    ';
 begin
+  var Context := Options.Context;
   var Diff := CompareTexts(Old, New);
   var I := 0;
   while I <= High(Diff.Hunks) do
@@ -341,12 +424,36 @@ begin
         2 * Context) do
       Inc(Last);
     var At := Max(Diff.Hunks[I].OldStart - Context, 0);
-    Target.AddText(Indent + '@@' + SectionBefore(Diff.OldLines, At) + NewLine);
-    var Add: TProc<string, TTextLines, Integer> :=
-        procedure(Mark: string; Lines: TTextLines; Index: Integer)
+    var Section := SectionBefore(Diff.OldLines, At);
+    if Colors.Enabled then
+    begin
+      Target.AddText(Indent);
+      if not Options.IsPlain then
+        Target.AddText(ReverseVideo);
+      Target.AddText(Colors.Paint('diff.frag', '@@'));
+      if Section <> '' then
+        Target.AddText(
+          ' ' + Colors.Stop + Colors.Start('diff.func') + Section.Substring(1) + Colors.Stop
+        );
+      Target.AddText(NewLine);
+    end
+    else
+      Target.AddText(Indent + '@@' + Section + NewLine);
+    var Add: TProc<Char, TTextLines, Integer> :=
+        procedure(Mark: Char; Lines: TTextLines; Index: Integer)
         begin
-          Target.AddText(Indent + Mark);
-          Target.Add(Lines.LineBytes(Index));
+          Target.AddText(Indent);
+          var Line := Lines.LineBytes(Index);
+          if not Colors.Enabled then
+          begin
+            Target.AddText(Mark);
+            Target.Add(Line);
+            Exit;
+          end;
+          if (Length(Line) > 0) and (Line[High(Line)] = 10) then
+            SetLength(Line, Length(Line) - 1);
+          PaintLine(Target, Colors, Options.IsPlain, Mark, Line);
+          Target.AddText(NewLine);
         end;
     for var K := I to Last do
     begin
@@ -372,19 +479,35 @@ function RangeDiffText(
   const Repo: TRepo;
   const OldRange, NewRange: string;
   const Notes: TNotesReader;
-  CreationFactor: Integer;
-  WithPatches, OnlyLeft, OnlyRight: Boolean
+  const Options: TRangeDiffOptions
 ): TBytes;
 begin
+  var Colors := Options.Colors;
+  if Colors = nil then
+    Colors := TColors.Create(Repo.Config, False);
+
   var Old := LoadSeries(Repo, OldRange, Notes);
   var New := LoadSeries(Repo, NewRange, Notes);
-  MatchSeries(Old, New, CreationFactor);
+  MatchSeries(Old, New, Options.CreationFactor);
   var Target := TByteBuilder.Create;
   var Width := Length((1 + Max(Length(Old), Length(New))).ToString);
   var Show: TProc<Integer, Integer> :=
       procedure(I, J: Integer)
       begin
-        var Dashes := StringOfChar('-', 7);
+        var Known := -1;
+        if I < 0 then
+          Known := J;
+        var NameOf: TFunc<TCommit, string> :=
+            function(Commit: TCommit): string
+            begin
+              Result := Repo.Objects.Abbreviate(Commit.Id, Options.AbbrevSize);
+            end;
+        var Size := 0;
+        if Known >= 0 then
+          Size := Length(NameOf(New[Known].Commit))
+        else
+          Size := Length(NameOf(Old[I].Commit));
+        var Dashes := StringOfChar('-', Size);
         var Left := StringOfChar(' ', Width - 1) + '-:  ';
         var Right := Left;
         var Mark := '=';
@@ -392,14 +515,14 @@ begin
         if I >= 0 then
         begin
           Commit := Old[I].Commit;
-          Left := (I + 1).ToString.PadLeft(Width) + ':  ' + Repo.Objects.Abbreviate(Commit.Id);
+          Left := (I + 1).ToString.PadLeft(Width) + ':  ' + NameOf(Commit);
         end
         else
           Left := Left + Dashes;
         if J >= 0 then
         begin
           Commit := New[J].Commit;
-          Right := (J + 1).ToString.PadLeft(Width) + ':  ' + Repo.Objects.Abbreviate(Commit.Id);
+          Right := (J + 1).ToString.PadLeft(Width) + ':  ' + NameOf(Commit);
         end
         else
           Right := Right + Dashes;
@@ -412,9 +535,25 @@ begin
         // The subject is the one of the old patch, when there is one
         if I >= 0 then
           Commit := Old[I].Commit;
-        Target.AddText(Left + ' ' + Mark + ' ' + Right + ' ' + Commit.Subject + NewLine);
-        if (Mark = '!') and WithPatches then
-          ShowPatchDiff(Target, Old[I].Text, New[J].Text);
+        case Mark of
+          '!':
+            Target.AddText(
+              Colors.Paint('diff.old', Left + ' ') + Colors.Paint('diff.commit', Mark) +
+                  Colors.Paint('diff.new', ' ' + Right) +
+                  Colors.Paint('diff.commit', ' ' + Commit.Subject) + NewLine
+            );
+        else
+          var Slot := 'diff.commit';
+          if Mark = '<' then
+            Slot := 'diff.old'
+          else if Mark = '>' then
+            Slot := 'diff.new';
+          Target.AddText(
+            Colors.Paint(Slot, Left + ' ' + Mark + ' ' + Right + ' ' + Commit.Subject) + NewLine
+          );
+        end;
+        if (Mark = '!') and not Options.NoPatches then
+          ShowPatchDiff(Target, Old[I].Text, New[J].Text, Options, Colors);
       end;
   var I := 0;
   var J := 0;
@@ -424,14 +563,14 @@ begin
       Inc(I);
     if (I < Length(Old)) and (Old[I].Other < 0) then
     begin
-      if not OnlyRight then
+      if not Options.OnlyRight then
         Show(I, -1);
       Inc(I);
       Continue;
     end;
     while (J < Length(New)) and (New[J].Other < 0) do
     begin
-      if not OnlyLeft then
+      if not Options.OnlyLeft then
         Show(-1, J);
       Inc(J);
     end;
@@ -449,8 +588,8 @@ function RunRangeDiff(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
     Context.Arguments,
-    'creation-factor= dual-color no-dual-color left-only right-only s|no-patch p|patch|u no-color ' +
-        'notes=? no-notes'
+    'creation-factor= dual-color no-dual-color left-only right-only s|no-patch p|patch|u color=? no-color ' +
+        'U|unified= abbrev=? no-abbrev notes=? no-notes'
   );
   var Repo := Context.Repo;
   StartPager(Repo.Config, 'range-diff');
@@ -488,18 +627,19 @@ begin
   end
   else
     raise EPit.Create('need two commit ranges');
-  EmitBytes(
-    RangeDiffText(
-      Repo,
-      OldRange,
-      NewRange,
-      NotesFrom(Repo, Args, True),
-      Args.GetInt('creation-factor', 60),
-      not Args.Has('no-patch'),
-      Args.Has('left-only'),
-      Args.Has('right-only')
-    )
+  var Options := TRangeDiffOptions.Default;
+  Options.CreationFactor := Args.GetInt('creation-factor', 60);
+  Options.NoPatches := Args.LastOf('no-patch patch') = 'no-patch';
+  Options.OnlyLeft := Args.Has('left-only');
+  Options.OnlyRight := Args.Has('right-only');
+  Options.Context := Args.GetInt('unified', Repo.Config.GetInt('diff.context', 3));
+  Options.AbbrevSize := AbbrevSizeOf(Repo, Args);
+  Options.Colors := TColors.Create(
+    Repo.Config,
+    WantsColor(Repo.Config, 'diff', ColorChoice(Args))
   );
+  Options.IsPlain := Args.LastOf('dual-color no-dual-color') = 'no-dual-color';
+  EmitBytes(RangeDiffText(Repo, OldRange, NewRange, NotesFrom(Repo, Args, True), Options));
   Result := 0;
 end;
 
@@ -726,6 +866,7 @@ begin
   Options.Stat := True;
   Options.Summary := True;
   Options.Patch := Args.Has('p');
+  Options.Colors := ColorsFor(Repo.Config, 'diff');
   EmitBytes(
     ChangesText(
       Repo,

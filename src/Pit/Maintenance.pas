@@ -810,6 +810,20 @@ begin
   Result := FErrors;
 end;
 
+// Runs the check of another command
+function Verifies(const Name: string): Boolean;
+begin
+  try
+    Result := RunOther(Name, ['verify']) = 0;
+  except
+    on E: EPit do
+    begin
+      Note(E.Prefix + E.Message);
+      Result := False;
+    end;
+  end;
+end;
+
 function RunFsck(const Context: TContext): Integer;
 begin
   var Args := TArgs.Create(
@@ -827,6 +841,14 @@ begin
     NoLogs := NoLogs or (Text = '--no-reflogs');
   end;
   Result := Checker.Run(not NoDangling, Args.Has('unreachable'), not NoLogs);
+  // The files that make things faster have to say the same
+  if Context.Repo.Config.GetBool('core.commitgraph', True) and
+      not Verifies('commit-graph') then
+    Result := Result or 16;
+  if Context.Repo.Config.GetBool('core.multipackindex', True) and
+      IsFile(Context.Repo.Objects.Directory + '/pack/multi-pack-index') and
+      not Verifies('multi-pack-index') then
+    Result := Result or 32;
 end;
 
 procedure RegisterMaintenance;

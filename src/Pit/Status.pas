@@ -55,6 +55,8 @@ type
     );
     function HasStaged: Boolean;
     // ForCommit is set when a commit fails because there is nothing to commit
+    // Comes before the last line, such as a patch
+    Details: string;
     procedure ShowLong(ForCommit: Boolean);
     // Porcelain paths are from the top of the work tree
     procedure ShowShort(WithBranch, Porcelain, WithZeros: Boolean);
@@ -688,6 +690,7 @@ begin
       ShowPath('untracked', '', Path);
     EmitLine('');
   end;
+  Emit(Details);
   if Length(Staged) > 0 then
     Exit;
   if Length(Unstaged) + Length(Unmerged) > 0 then

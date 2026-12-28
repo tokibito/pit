@@ -255,7 +255,7 @@ begin
     Body := AddSignoff(
       Commit.Subject + NewLine + NewLine + Body,
       Settings.SignOff,
-      '',
+      CommentChar(Repo.Config),
       Repo.Config
     ).Substring(
       Length(Commit.Subject) + 2
@@ -524,6 +524,8 @@ begin
   var NewRange := Head.Id.ToHex;
   if Length(Commits[0].Parents) > 0 then
     NewRange := Commits[0].Parents[0].ToHex + '..' + NewRange;
+  var Options := TRangeDiffOptions.Default;
+  Options.CreationFactor := Args.GetInt('creation-factor', 60);
   // The mails of a series have no empty line there
   if (Result <> '') and (Indent <> '') then
     Result := Result + NewLine;
@@ -534,10 +536,7 @@ begin
           OldRange,
           NewRange,
           NotesFrom(Repo, Args, Indent <> ''),
-          Args.GetInt('creation-factor', 60),
-          True,
-          False,
-          False
+          Options
         )
       );
 end;

@@ -200,7 +200,7 @@ begin
     Exit;
   var Digits := Abbrev;
   if Digits < 0 then
-    Digits := 7;
+    Digits := 0;
   Result := Result + '-' + Depth.ToString + '-g' + Repo.Objects.Abbreviate(Id, Digits);
 end;
 
@@ -215,8 +215,9 @@ begin
   else if Options.AllTags then
     MinRank := 1;
   var Names := LoadNames(Repo, Options);
-  var Marks := TDictionary<TOid, Int64>.Create;
-  var Seen := THashSet<TOid>.Create;
+  // By the numbers of the commits
+  var Marks: TArray<Int64> := [];
+  var Seen := TCommitNotes.Create;
   try
     if (Names.Count = 0) and not Options.Always then
       raise EPit.Create('No names found, cannot describe anything.');
@@ -238,18 +239,28 @@ begin
     var Chosen := 0;
     var Queue := TCommitQueue.Create;
     Queue.Push(Repo.Objects.ReadCommit(Id));
-    Seen.Add(Id);
+    Seen[Repo.Objects.ReadCommit(Id)] := 1;
     var Visited := 0;
-    var InQueue := TDictionary<TOid, Boolean>.Create;
+    // Those in the queue. Only some of them are left at the end of long lines
+    var InQueue := TDictionary<Integer, Boolean>.Create;
+    // Whether all of them have the bits
+    var AllHave: TFunc<Int64, Boolean> :=
+        function(Bits: Int64): Boolean
+        begin
+          Result := True;
+          for var Number in InQueue.Keys do
+            if Marks[Number] and Bits <> Bits then
+              Exit(False);
+        end;
     try
-      InQueue.Add(Id, True);
+      InQueue.Add(Repo.Objects.ReadCommit(Id).Number, True);
       while Queue.Count > 0 do
       begin
         var Commit := Queue.Pop;
-        InQueue.Remove(Commit.Id);
-        var Mark: Int64 := 0;
-        if not Marks.TryGetValue(Commit.Id, Mark) then
-          Mark := 0;
+        InQueue.Remove(Commit.Number);
+        if Commit.Number >= Length(Marks) then
+          SetLength(Marks, 2 * Commit.Number + 64);
+        var Mark := Marks[Commit.Number];
         var Name: TRefName;
         if not IsFull and Names.TryGetValue(Commit.Id, Name) then
           if Name.Rank < MinRank then
@@ -271,49 +282,31 @@ begin
               if Found[I].Depth < Found[Chosen].Depth then
                 Chosen := I;
           end;
-        if IsFull and ((Mark shr Found[Chosen].Bit) and 1 <> 0) then
-        begin
-          var IsDone := True;
-          for var Other in InQueue.Keys.ToArray do
-          begin
-            var OtherMark: Int64;
-            IsDone := IsDone and Marks.TryGetValue(Other, OtherMark) and
-                ((OtherMark shr Found[Chosen].Bit) and 1 <> 0);
-          end;
-          if IsDone then
-            Break;
-        end;
+        if IsFull and ((Mark shr Found[Chosen].Bit) and 1 <> 0) and
+            AllHave(Int64(1) shl Found[Chosen].Bit) then
+          Break;
         Inc(Visited);
         for var I := 0 to High(Found) do
           if (Mark shr Found[I].Bit) and 1 = 0 then
             Inc(Found[I].Depth);
         // What all candidates reach does not change their depths any more
         var Everything := (Int64(1) shl Length(Found)) - 1;
-        if not IsFull and (Length(Found) = Limit) and (Mark = Everything) then
+        if not IsFull and (Length(Found) = Limit) and (Mark = Everything) and
+            AllHave(Everything) then
+          Break;
+        for var Parent in Repo.Objects.ReadParents(Commit) do
         begin
-          var IsDone := True;
-          for var Other in InQueue.Keys.ToArray do
+          if Parent.Number >= Length(Marks) then
+            SetLength(Marks, 2 * Parent.Number + 64);
+          Marks[Parent.Number] := Marks[Parent.Number] or Mark;
+          if Seen[Parent] = 0 then
           begin
-            var OtherMark: Int64;
-            IsDone := IsDone and Marks.TryGetValue(Other, OtherMark) and (OtherMark = Everything);
+            Seen[Parent] := 1;
+            Queue.Push(Parent);
+            InQueue.Add(Parent.Number, True);
           end;
-          if IsDone then
+          if Options.FirstParent then
             Break;
-        end;
-        var Parents := Commit.Parents;
-        if Options.FirstParent then
-          Parents := Copy(Parents, 0, 1);
-        for var Parent in Parents do
-        begin
-          var Old: Int64;
-          if not Marks.TryGetValue(Parent, Old) then
-            Old := 0;
-          Marks.AddOrSetValue(Parent, Old or Mark);
-          if Seen.Add(Parent) then
-          begin
-            Queue.Push(Repo.Objects.ReadCommit(Parent));
-            InQueue.Add(Parent, True);
-          end;
         end;
       end;
     finally
@@ -324,12 +317,9 @@ begin
     begin
       if Options.Always then
       begin
-        var Digits := Options.Abbrev;
-        if Digits < 0 then
-          Digits := 7;
-        if Digits = 0 then
+        if Options.Abbrev = 0 then
           Exit(Id.ToHex);
-        Exit(Repo.Objects.Abbreviate(Id, Digits));
+        Exit(Repo.Objects.Abbreviate(Id, Max(Options.Abbrev, 0)));
       end;
       if HasLightweight then
         raise EPit.CreateFmt(
@@ -352,8 +342,6 @@ begin
     Result := WithSuffix(Repo, Best.Name.Name, Best.Depth, Id, Options.Abbrev);
   finally
     Names.Free;
-    Marks.Free;
-    Seen.Free;
   end;
 end;
 

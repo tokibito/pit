@@ -75,6 +75,13 @@ function TryPatchContents(
   out New: TBytes
 ): Boolean;
 
+// The same for a patch as a text
+function ApplyPatchText(
+  const Repo: TRepo;
+  const Data: TBytes;
+  const Options: TApplyOptions
+): Integer;
+
 procedure RegisterApply;
 
 implementation
@@ -82,6 +89,7 @@ implementation
 uses
   Pit.Command,
   Pit.Diff,
+  Pit.Drivers,
   Pit.Files,
   Pit.Index,
   Pit.Input,
@@ -482,10 +490,17 @@ begin
     Result.Offset := -Result.Offset;
 end;
 
-// A file that already has CR LF at the ends of its lines can get more of them
-function RulesFor(const Item: TFilePatch; const Rules: TSpaceRules): TSpaceRules;
+// What core.whitespace and the attribute say. A file that already has CR LF at the ends of its lines
+// can get more of them. Repo can be nil
+function RulesFor(const Repo: TRepo; const Item: TFilePatch): TSpaceRules;
 begin
-  Result := Rules;
+  var Path := Item.NewName;
+  if Path = '' then
+    Path := Item.OldName;
+  var Setting := '';
+  if Repo <> nil then
+    Setting := WhitespaceRulesOf(Repo, Path);
+  Result := SpaceRulesOf(Setting);
   for var Hunk in Item.Hunks do
     for var Entry in Hunk.Lines do
       if (Entry.Kind <> '+') and Entry.Text.EndsWith(#13#10) then
@@ -505,27 +520,27 @@ type
   TSpaceReport = class(TRefObject)
   private
     FOptions: TApplyOptions;
-    FRules: TSpaceRules;
+    FRepo: TRepo;
     FCount, FFixed: Integer;
     procedure Show(Number: Integer; const Problem, Text: string);
     function Lines(Count: Integer): string;
     procedure ShowSquelched;
   public
-    constructor Create(const Options: TApplyOptions; const Rules: TSpaceRules);
+    constructor Create(const Repo: TRepo; const Options: TApplyOptions);
     // The lines on their own
     procedure CheckLines(const Patches: TArray<TFilePatch>);
     // Empty lines a hunk adds, which has become the end of the file
-    procedure CheckEnd(const Hunk: TPatchHunk);
+    procedure CheckEnd(const Item: TFilePatch; const Hunk: TPatchHunk);
     // Raises when there were any and they are errors
     procedure CheckErrors;
     procedure ShowWarning;
   end;
 
-constructor TSpaceReport.Create(const Options: TApplyOptions; const Rules: TSpaceRules);
+constructor TSpaceReport.Create(const Repo: TRepo; const Options: TApplyOptions);
 begin
   inherited Create;
   FOptions := Options;
-  FRules := Rules;
+  FRepo := Repo;
 end;
 
 procedure TSpaceReport.Show(Number: Integer; const Problem, Text: string);
@@ -545,7 +560,7 @@ begin
     Exit;
   for var Item in Patches do
   begin
-    var Rules := RulesFor(Item, FRules);
+    var Rules := RulesFor(FRepo, Item);
     for var Hunk in Item.Hunks do
       for var Entry in Hunk.Lines do
       begin
@@ -564,9 +579,10 @@ begin
   end;
 end;
 
-procedure TSpaceReport.CheckEnd(const Hunk: TPatchHunk);
+procedure TSpaceReport.CheckEnd(const Item: TFilePatch; const Hunk: TPatchHunk);
 begin
-  if (FOptions.Whitespace = TWhitespaceAction.Ignore) or not FRules.BlankAtEof then
+  if (FOptions.Whitespace = TWhitespaceAction.Ignore) or
+      not RulesFor(FRepo, Item).BlankAtEof then
     Exit;
   // The first of them is the one that is told about
   var First := -1;
@@ -648,7 +664,6 @@ type
     FRepo: TRepo;
     FDirectory: string;
     FOptions: TApplyOptions;
-    FRules: TSpaceRules;
     FIndex: TIndex;
     FTree: TWorkTree;
     FPending: TDictionary<string, TPending>;
@@ -702,10 +717,8 @@ begin
   FPending := TDictionary<string, TPending>.Create;
   FLeaving := THashSet<string>.Create;
   FReplaced := THashSet<string>.Create;
-  var Setting := '';
   if Repo <> nil then
   begin
-    Setting := Repo.Config.Get('core.whitespace');
     if Options.IndexPath <> '' then
       FIndex := TIndex.Create(Options.IndexPath, '', True)
     else if UsesIndex then
@@ -713,8 +726,7 @@ begin
     if Repo.WorkTree <> '' then
       FTree := TWorkTree.Create(Repo);
   end;
-  FRules := SpaceRulesOf(Setting);
-  Report := TSpaceReport.Create(Options, FRules);
+  Report := TSpaceReport.Create(Repo, Options);
 end;
 
 destructor TApplier.Destroy;
@@ -962,11 +974,11 @@ begin
   for var I := 0 to High(Item.Hunks) do
   begin
     var Hunk := Item.Hunks[I];
-    var Applied := ApplyHunk(Image, Taken, Hunk, FOptions, RulesFor(Item, FRules));
+    var Applied := ApplyHunk(Image, Taken, Hunk, FOptions, RulesFor(FRepo, Item));
     if Applied.Found then
     begin
       if Applied.IsAtEnd then
-        Report.CheckEnd(Hunk);
+        Report.CheckEnd(Item, Hunk);
       if Applied.Offset <> 0 then
       begin
         var Plural: string := 's';
@@ -1261,7 +1273,7 @@ begin
       end;
     if not FOptions.Cached then
       if (FTree <> nil) and not FOptions.UnsafePaths then
-        Entry.SetState(FTree.WriteContents(Item.NewName, Outcome.Mode, Outcome.Data))
+        Entry.SetState(FTree.WriteStored(Item.NewName, Outcome.Mode, Outcome.Data))
       else
       begin
         var Path := FullPath(Item.NewName);
@@ -1401,6 +1413,19 @@ begin
     Applier.Report.CheckErrors;
     Applier.Report.ShowWarning;
   end;
+end;
+
+function ApplyPatchText(
+  const Repo: TRepo;
+  const Data: TBytes;
+  const Options: TApplyOptions
+): Integer;
+begin
+  var Patches := ParsePatch(Data, TPatchSettings.Default);
+  if Options.Reversed then
+    for var I := 0 to High(Patches) do
+      Patches[I].Turn;
+  Result := ApplyPatches(Repo, Repo.WorkTree, Patches, Options);
 end;
 
 { The command }

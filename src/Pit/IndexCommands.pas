@@ -89,6 +89,14 @@ begin
   end;
 end;
 
+// The value of --abbrev, or 0 for the usual one
+function AbbrevDigits(const Args: TArgs): Integer;
+begin
+  Result := 0;
+  if Args.Get('abbrev') <> '' then
+    Result := Max(StrToIntDef(Args.Get('abbrev'), 7), 4);
+end;
+
 function KindOfMode(Mode: Integer): string;
 begin
   if Mode = ModeTree then
@@ -202,7 +210,7 @@ begin
                 if Args.Has('abbrev') then
                   Result := Repo.Objects.Abbreviate(
                     Entry.Id,
-                    Max(StrToIntDef(Args.Get('abbrev'), 7), 4)
+                    AbbrevDigits(Args)
                   )
                 else
                   Result := Entry.Id.ToHex;
@@ -717,7 +725,7 @@ begin
         begin
           var Id := Entry.Id.ToHex;
           if Args.Has('abbrev') then
-            Id := Repo.Objects.Abbreviate(Entry.Id, Max(StrToIntDef(Args.Get('abbrev'), 7), 4));
+            Id := Repo.Objects.Abbreviate(Entry.Id, AbbrevDigits(Args));
           Line := Line + IntToOctal(Entry.Mode) + ' ' + Id + ' ' + Entry.Stage.ToString + #9;
         end;
         if Args.Has('eol') then

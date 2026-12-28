@@ -903,8 +903,28 @@ const
   FetchFlags = 'p|prune P|prune-tags t|tags n no-tags f|force q|quiet v|verbose all multiple ' +
       'dry-run progress a|append atomic porcelain refmap= upload-pack= o|server-option= ' +
       'k|keep u|update-head-ok update-shallow set-upstream write-fetch-head filter= refetch ' +
-      'negotiation-tip= show-forced-updates auto-gc auto-maintenance write-commit-graph ' +
+      'negotiation-tip= prefetch show-forced-updates auto-gc auto-maintenance write-commit-graph ' +
       'j|jobs= 4|ipv4 6|ipv6 recurse-submodules=? no-recurse-submodules ' + DepthOptions;
+
+// For `--prefetch`: everything goes below refs/prefetch, where it does not get into the way
+function PrefetchSpecs(const Specs: TArray<TRefSpec>): TArray<TRefSpec>;
+begin
+  Result := [];
+  for var Item in Specs do
+  begin
+    var Spec := Item;
+    if not Spec.IsNegative then
+    begin
+      if not Spec.HasTarget or (Spec.Target = '') or Spec.Source.StartsWith('refs/tags/') then
+        Continue;
+      if Spec.Target.StartsWith('refs/') then
+        Spec.Target := Spec.Target.Substring(5);
+      Spec.Target := 'refs/prefetch/' + Spec.Target;
+      Spec.Force := True;
+    end;
+    Result := Result + [Spec];
+  end;
+end;
 
 // What the arguments say, for any remote
 function FetchOptionsOf(
@@ -917,6 +937,8 @@ begin
   Result := Default(TFetchOptions);
   Result.Settings := RemoteSettings(Repo.Config, RemoteName);
   Result.Force := Args.Has('force');
+  if Args.Has('prefetch') then
+    Result.Settings.FetchSpecs := PrefetchSpecs(Result.Settings.FetchSpecs);
   var Key := 'remote.' + RemoteName;
   if RemoteName.Contains(NewLine) then
     raise EPit.CreateFmt('''%s'' is not a valid remote name', [RemoteName]);

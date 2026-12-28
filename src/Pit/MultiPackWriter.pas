@@ -72,6 +72,11 @@ begin
     if Length(Sorted) = 0 then
       Exit(False);
     TArray.Sort<string>(Sorted);
+    // One that is up to date knows which pack was preferred
+    if (Names = nil) and (Preferred = '') and IsFile(MultiPackPath(Repo)) and
+        (string.Join('/', TMultiPack.Create(MultiPackPath(Repo)).PackNames) =
+        string.Join('/', Sorted)) then
+      Exit(True);
     for var Name in Sorted do
       Packs := Packs + [ByName[Name]];
 

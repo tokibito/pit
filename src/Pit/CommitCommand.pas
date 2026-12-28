@@ -12,6 +12,7 @@ uses
   Pit.Base,
   Pit.Basic,
   Pit.Changes,
+  Pit.Color,
   Pit.Command,
   Pit.CommitMessage,
   Pit.Committing,
@@ -22,6 +23,7 @@ uses
   Pit.Index,
   Pit.Input,
   Pit.Interactive,
+  Pit.NotesRewrite,
   Pit.Objects,
   Pit.Oid,
   Pit.Output,
@@ -451,6 +453,7 @@ begin
             False,
             Committed
           );
+          Result.Colors := ColorsFor(Repo.Config, 'status');
         end;
     var ParentTree := EmptyTree;
     if Length(Details.Parents) > 0 then
@@ -470,7 +473,17 @@ begin
           Args.Has('null')
         )
       else
+      begin
+        Status.Details := VerboseText(
+          Repo,
+          Status.Staged,
+          Status.Unstaged,
+          Length(Args.GetAll('verbose')),
+          '',
+          ColorsFor(Repo.Config, 'diff')
+        );
         Status.ShowLong(False);
+      end;
       Exit(Ord(not Status.HasStaged and (Operation <> TOperation.Merging)));
     end;
 
@@ -666,6 +679,14 @@ begin
       Index.Save;
     ClearOperation(Repo);
     RunCommitHook(Repo, 'post-commit', [], UsesEditor);
+    if Amend then
+      RewriteNotes(
+        Repo,
+        'amend',
+        'Notes added by ''git commit --amend''',
+        [Head],
+        [Id]
+      );
     if Amend and not Args.Has('no-post-rewrite') then
       RunPostRewrite(Repo, 'amend', [Head], [Id]);
     if not Args.Has('quiet') then

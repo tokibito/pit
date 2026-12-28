@@ -41,6 +41,8 @@ uses
   Pit.Mail,
   Pit.MailMap,
   Pit.Maintenance,
+  Pit.MaintenanceCommand,
+
   Pit.Merging,
   Pit.Misc,
   Pit.MultiPackWriter,
@@ -92,6 +94,8 @@ begin
   RegisterServing;
   RegisterBundles;
   RegisterMaintenance;
+  RegisterMaintenanceCommand;
+
   RegisterPlumbing;
   RegisterAttributes;
   RegisterApply;

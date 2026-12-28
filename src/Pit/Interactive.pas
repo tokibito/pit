@@ -87,6 +87,7 @@ function MarkChosen(
 implementation
 
 uses
+  Pit.Apply,
   Pit.Base,
   Pit.Changes,
   Pit.Color,
@@ -640,6 +641,55 @@ begin
   Note('error: ' + Path + ': patch does not apply');
 end;
 
+// Tells about bad spaces in the lines that are added, as `git apply` does for the chosen hunks.
+// Returns False when nothing is left to do: the patch is refused or, with ToFix, it was applied
+// without them
+function CheckSpaces(
+  const Repo: TRepo;
+  const Patch: TFilePatch;
+  const Words: TPurposeWords;
+  ToFix: Boolean
+): Boolean;
+begin
+  var Options := TApplyOptions.Default;
+  var Setting := Repo.Config.Get('apply.whitespace');
+  if Setting <> '' then
+    ParseWhitespaceAction(Setting, Options.Whitespace);
+  if Options.Whitespace = TWhitespaceAction.Ignore then
+    Exit(True);
+  var Text := Patch.Header(Repo, False);
+  var HasLines := False;
+  for var Choice in Patch.Choices do
+    if (Choice.Decision = TDecision.Wanted) and not Choice.IsMode and
+        (Length(Choice.Hunk.Lines) > 0) then
+    begin
+      Text := Text + Choice.Hunk.Text;
+      HasLines := True;
+    end;
+  if not HasLines then
+    Exit(True);
+  Options.Source := '<stdin>';
+  Options.Cached := Words.ToIndex;
+  Options.Reversed := Words.Reversed;
+  Options.CheckOnly := not ToFix;
+  if ToFix <> (Options.Whitespace = TWhitespaceAction.Fix) then
+    if ToFix then
+      Exit(True)
+    else
+      Options.Whitespace := TWhitespaceAction.Warn;
+  try
+    var Code := ApplyPatchText(Repo, FromLossless(Text, Patch.Utf8), Options);
+    Result := Options.CheckOnly or (Code <> 0);
+  except
+    on E: EPit do
+    begin
+      Note(E.Prefix + E.Message);
+      Note('error: ''git apply'' failed');
+      Result := False;
+    end;
+  end;
+end;
+
 procedure ApplyChoices(
   const Repo: TRepo;
   Purpose: TPatchPurpose;
@@ -653,6 +703,10 @@ begin
   if not IsWanted then
     Exit;
   var Words := WordsOf(Purpose);
+  // Only what goes to the index of the repository can be changed on the way
+  if Words.ToIndex and not Words.ToFiles and (Chosen = nil) and
+      not CheckSpaces(Repo, Patch, Words, True) then
+    Exit;
   var FailedAt: Integer;
   var Index := Chosen;
   if Words.ToIndex and (Index = nil) then
@@ -694,6 +748,8 @@ begin
       end;
     end;
   end;
+  if ((Index <> nil) or not Words.ToIndex) and not CheckSpaces(Repo, Patch, Words, False) then
+    Exit;
   if Words.ToFiles then
   begin
     var Files := TWorkTree.Create(Repo);

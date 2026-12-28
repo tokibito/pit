@@ -128,6 +128,7 @@ type
     FCommits: TDictionary<TOid, TCommit>;
     FCommitCount: Integer;
     FGraph: TCommitGraph;
+    FUsualDigits: Integer;
     FGraphLoaded: Boolean;
     // By the position in the graph
     FGraphCommits: TArray<TCommit>;
@@ -164,6 +165,7 @@ type
     function LooseNames(First: Integer): TArray<TOid>;
     procedure LoadPacks;
     function GetGraph: TCommitGraph;
+    function UsualDigits: Integer;
     function CommitAt(Position: Integer): TCommit;
     function ParentsAt(Position: Integer): TArray<TOid>;
   public
@@ -204,7 +206,10 @@ type
     function TryPeel(const Id: TOid; Kind: TObjectKind; out Peeled: TOid): Boolean;
     function FindByPrefix(const Prefix: string): TArray<TOid>;
     // The shortest unique name of at least 7 digits
-    function Abbreviate(const Id: TOid; MinDigits: Integer = 7): string;
+    // 0 for as many digits as core.abbrev says or the number of objects asks for
+    function Abbreviate(const Id: TOid; MinDigits: Integer = 0): string;
+    // What core.abbrev says, or 0
+    ShortDigits: Integer;
     function LooseIds: TArray<TOid>;
     // Fetches in one go what is going to be read, when this is a partial clone
     procedure Prefetch(const Ids: TArray<TOid>);
@@ -1531,8 +1536,31 @@ begin
   FLoose.Add(First, Result);
 end;
 
+function TObjectStore.UsualDigits: Integer;
+begin
+  if ShortDigits > 0 then
+    Exit(ShortDigits);
+  if FUsualDigits = 0 then
+  begin
+    // Half of the bits that count the objects in packs, so that two of them hardly get the same
+    var Count: Int64 := 0;
+    for var Pack in GetPacks do
+      Inc(Count, Pack.Count);
+    var Bits := 0;
+    while Count > 0 do
+    begin
+      Inc(Bits);
+      Count := Count shr 1;
+    end;
+    FUsualDigits := Max(7, (Bits + 1) div 2);
+  end;
+  Result := FUsualDigits;
+end;
+
 function TObjectStore.Abbreviate(const Id: TOid; MinDigits: Integer): string;
 begin
+  if MinDigits <= 0 then
+    MinDigits := UsualDigits;
   if MinDigits >= HexSize then
     Exit(Id.ToHex);
   var Digits := Max(MinDigits, 4);

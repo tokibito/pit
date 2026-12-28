@@ -715,16 +715,15 @@ begin
     )
   else
   begin
-    Status.ShowLong(False);
-    Emit(
-      VerboseText(
-        Context.Repo,
-        Status.Staged,
-        Status.Unstaged,
-        Length(Args.GetAll('verbose')),
-        ''
-      )
+    Status.Details := VerboseText(
+      Context.Repo,
+      Status.Staged,
+      Status.Unstaged,
+      Length(Args.GetAll('verbose')),
+      '',
+      ColorsFor(Context.Repo.Config, 'diff')
     );
+    Status.ShowLong(False);
   end;
   Result := 0;
 end;

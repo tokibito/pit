@@ -118,6 +118,7 @@ implementation
 
 uses
   Pit.Changes,
+  Pit.CommitGraph,
   Pit.CommitPatch,
   Pit.History,
   Pit.Pack;
@@ -140,10 +141,62 @@ begin
   Tips := Tips + [Tip];
 end;
 
+// Whether the path is the same in both trees
+function SameEntry(
+  const Objects: TObjectStore;
+  const OldTree, NewTree: TOid;
+  const Path: string
+): Boolean;
+begin
+  Result := False;
+  var OldTop := OldTree;
+  var NewTop := NewTree;
+  var Rest := Path;
+  while True do
+  begin
+    var Slash := Rest.IndexOf('/');
+    var Name := Rest;
+    if Slash >= 0 then
+      Name := Rest.Substring(0, Slash);
+    var Old: TTreeEntry;
+    var New: TTreeEntry;
+    var HasOld := Objects.FindInTree(OldTop, Name, Old);
+    var HasNew := Objects.FindInTree(NewTop, Name, New);
+    if not HasOld and not HasNew or (Old.Id = New.Id) and (Old.Mode = New.Mode) then
+      Exit(True);
+    if Slash < 0 then
+      Exit(False);
+    Rest := Rest.Substring(Slash + 1);
+    // A file has nothing below it
+    if not Old.IsTree or not New.IsTree then
+    begin
+      var Found: TTreeEntry;
+      Exit(
+        not (Old.IsTree and Objects.FindInTree(Old.Id, Rest, Found)) and
+            not (New.IsTree and Objects.FindInTree(New.Id, Rest, Found))
+      );
+    end;
+    OldTop := Old.Id;
+    NewTop := New.Id;
+  end;
+end;
+
 function SameIn(const Repo: TRepo; const OldTree, NewTree: TOid; const Spec: TPathSpec): Boolean;
 begin
   if OldTree = NewTree then
     Exit(True);
+  // Plain paths are looked up in both trees
+  var IsPlain := not OldTree.IsZero and not NewTree.IsZero;
+  for var Item in Spec.Items do
+    IsPlain := IsPlain and not Item.Wild and not Item.Excluded and not Item.IgnoresCase and
+        (Item.Attributes = '') and (Item.Path <> '');
+  if IsPlain then
+  begin
+    for var Item in Spec.Items do
+      if not SameEntry(Repo.Objects, OldTree, NewTree, Item.Path) then
+        Exit(False);
+    Exit(True);
+  end;
   // Only the directories that lead to the paths are read
   var Filter: TPathFilter :=
       function(const Path: string; IsDirectory: Boolean): Boolean
@@ -157,6 +210,34 @@ begin
     if Spec.Matches(Change.Path) then
       Exit(False);
   Result := True;
+end;
+
+// Tells from the filters of the commit graph that a commit is like its first parent. Nil when the
+// paths are patterns, which the filters do not know.
+function FilterTest(const Repo: TRepo; const Spec: TPathSpec): TFunc<TCommit, Boolean>;
+begin
+  var Hashes: TArray<TPathHash> := [];
+  for var Item in Spec.Items do
+  begin
+    if Item.Wild or Item.Excluded or Item.IgnoresCase or (Item.Attributes <> '') or
+        (Item.Path = '') then
+      Exit(nil);
+    Hashes := Hashes + [TPathHash.Create(Item.Path)];
+  end;
+  if (Length(Hashes) = 0) or (Repo.Objects.Graph = nil) or
+      not Repo.Config.GetBool('commitgraph.readchangedpaths', True) then
+    Exit(nil);
+  Result :=
+      function(Commit: TCommit): Boolean
+      begin
+        if Commit.Position < 0 then
+          Exit(False);
+        var Filter := Repo.Objects.Graph.FilterAt(Commit.Position);
+        for var Hash in Hashes do
+          if FilterMayHave(Filter, Hash) then
+            Exit(False);
+        Result := True;
+      end;
 end;
 
 type
@@ -179,6 +260,8 @@ type
     FFound: TVec<TRevItem>;
     // The commits do not all count, and the history is made simpler
     FLimits: Boolean;
+    // Tells quickly that a commit is like its first parent, or nil
+    FUnchanged: TFunc<TCommit, Boolean>;
     FSkipped: Integer;
     FShown: Integer;
     function IsLike(const Commit: TCommit; const Parent: TOid): Boolean;
@@ -188,6 +271,8 @@ type
     // Whether the commit itself is shown
     function IsWanted(const Item: TRevItem): Boolean;
     procedure Hide(const Id: TOid);
+    function TipIds: TArray<TOid>;
+    procedure Stream;
     procedure Collect(Stream: Boolean);
     procedure SpreadSides;
     procedure FindCopies;
@@ -235,6 +320,8 @@ begin
   FOptions.FullHistory := FOptions.FullHistory or FOptions.AncestryPath;
   FLimits := (FOptions.Spec <> nil) or FOptions.ByDecoration or Assigned(FOptions.Follow);
   FOptions.SimplifyMerges := FOptions.SimplifyMerges and FLimits;
+  if FOptions.Spec <> nil then
+    FUnchanged := FilterTest(FRepo, FOptions.Spec);
   // Without a common commit git does not look at the sides
   if (Length(FOptions.Hidden) = 0) and not FOptions.CherryPick and not FOptions.CherryMark then
   begin
@@ -258,6 +345,9 @@ function TWalker.IsLike(const Commit: TCommit; const Parent: TOid): Boolean;
 begin
   if FOptions.ByDecoration then
     Exit(not FNamed.Contains(Commit.Id));
+  if Assigned(FUnchanged) and (Parent = Commit.FirstParent) and not Parent.IsZero and
+      FUnchanged(Commit) then
+    Exit(True);
   var OldTree := TOid.Zero;
   if not Parent.IsZero then
     OldTree := FRepo.Objects.ReadCommit(Parent).Tree;
@@ -386,6 +476,58 @@ begin
       if FKnown.Add(Parent) and FSeen.Contains(Parent) then
         Pending.Add(Parent);
     end;
+end;
+
+function TWalker.TipIds: TArray<TOid>;
+begin
+  Result := [];
+  for var Tip in FOptions.Tips do
+    Result := Result + [Tip.Id];
+end;
+
+// Collect for the usual case, where every commit that is reached is shown at once
+procedure TWalker.Stream;
+begin
+  var Hidden := MarkHidden(FRepo.Objects, TipIds, FOptions.Hidden);
+  // What is waiting, by the numbers of the commits
+  var Items: TArray<TRevItem> := [];
+  var Queue := TCommitQueue.Create;
+  var Add: TProc<TCommit, Boolean, string> :=
+      procedure(Commit: TCommit; IsLeft: Boolean; Source: string)
+      begin
+        if Hidden[Commit] <> 0 then
+          Exit;
+        Hidden[Commit] := 1;
+        var Item := TRevItem.Create;
+        Item.Commit := Commit;
+        Item.IsLeft := IsLeft;
+        Item.Source := Source;
+        if Commit.Number >= Length(Items) then
+          SetLength(Items, 2 * Commit.Number + 64);
+        Items[Commit.Number] := Item;
+        Queue.Push(Commit);
+      end;
+  for var Tip in FOptions.Tips do
+    Add(FRepo.Objects.ReadCommit(Tip.Id), Tip.IsLeft, Tip.Source);
+  while Queue.Count > 0 do
+  begin
+    var Commit := Queue.Pop;
+    var Item := Items[Commit.Number];
+    Items[Commit.Number] := nil;
+    if not FOptions.SinceFilters and (Commit.Time < FOptions.Since) then
+      Continue;
+    Item.Parents := Commit.Parents;
+    if FOptions.FirstParent and (Length(Item.Parents) > 1) then
+      SetLength(Item.Parents, 1);
+    for var Parent in FRepo.Objects.ReadParents(Commit) do
+    begin
+      Add(Parent, Item.IsLeft, Item.Source);
+      if FOptions.FirstParent then
+        Break;
+    end;
+    if IsWanted(Item) and not Show(Item) then
+      Exit;
+  end;
 end;
 
 procedure TWalker.Collect(Stream: Boolean);
@@ -898,8 +1040,12 @@ begin
       not FOptions.LeftOnly and not FOptions.RightOnly and
       (FOptions.Order <> TRevOrder.AsGiven) then
   begin
-    if FOptions.MaxCount <> 0 then
-      Collect(True);
+    if FOptions.MaxCount = 0 then
+      Exit;
+    if FLimits or FOptions.NoWalk or Assigned(FOptions.OnEdge) then
+      Collect(True)
+    else
+      Stream;
     Exit;
   end;
   if FOptions.AncestryPath and FLimits then
