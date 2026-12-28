@@ -107,6 +107,10 @@ begin
   Result := Result + PadNumber(Abs(Minutes) div 60, 2) + PadNumber(Abs(Minutes) mod 60, 2);
 end;
 
+var
+  // The answer of MomentOf before: commits next to each other are often of one day
+  LastMoment: TMoment;
+
 function MomentOf(const Seconds: Int64; const Zone: string): TMoment;
 begin
   Result := Default(TMoment);
@@ -118,15 +122,26 @@ begin
     Inc(Rest, 86400);
     Dec(Result.Days);
   end;
-  var Date: TDateTime := UnixDateDelta + Result.Days;
-  Result.Year := Date.Year;
-  Result.Month := Date.Month;
-  Result.Day := Date.Day;
+  // Year 0 is no answer yet
+  if (Result.Days = LastMoment.Days) and (LastMoment.Year > 0) then
+  begin
+    Result.Year := LastMoment.Year;
+    Result.Month := LastMoment.Month;
+    Result.Day := LastMoment.Day;
+  end
+  else
+  begin
+    var Date: TDateTime := UnixDateDelta + Result.Days;
+    Result.Year := Date.Year;
+    Result.Month := Date.Month;
+    Result.Day := Date.Day;
+  end;
   Result.Hour := Rest div 3600;
   Result.Minute := Rest div 60 mod 60;
   Result.Second := Rest mod 60;
   // 1970-01-01 was a Thursday
   Result.WeekDay := Integer((Result.Days mod 7 + 11) mod 7);
+  LastMoment := Result;
 end;
 
 function TMoment.DayOfYear: Integer;

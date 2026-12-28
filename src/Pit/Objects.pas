@@ -59,12 +59,14 @@ type
     FParentsKnown: Boolean;
     FTextsKnown: Boolean;
     FAuthor, FCommitter, FExtra, FMessage: string;
+    // What comes after the parents. The parts are taken out when they are asked for
+    FText: string;
+    FHeadersKnown, FMessageKnown: Boolean;
     procedure Load;
+    procedure SplitHeaders;
     function GetParents: TArray<TOid>;
     procedure SetParents(const Value: TArray<TOid>);
     procedure Parse(const Data: TBytes);
-    // From the first line after the parents on
-    procedure ParseTexts(const Data: TBytes; Start: Integer);
     function GetAuthor: string;
     function GetCommitter: string;
     function GetExtra: string;
@@ -86,11 +88,11 @@ type
     function ParentCount: Integer;
     property Parents: TArray<TOid> read GetParents write SetParents;
     // `Name <email> seconds zone`
-    property Author: string read GetAuthor write FAuthor;
-    property Committer: string read GetCommitter write FCommitter;
+    property Author: string read GetAuthor;
+    property Committer: string read GetCommitter;
     // The other headers with their line breaks
-    property Extra: string read GetExtra write FExtra;
-    property Message: string read GetMessage write FMessage;
+    property Extra: string read GetExtra;
+    property Message: string read GetMessage;
   end;
 
   TTag = record
@@ -569,10 +571,9 @@ begin
     Exit;
   FTextsKnown := True;
   // What the graph has is not looked at again
-  ParseTexts(
-    FStore.ReadKind(Id, TObjectKind.Commit),
-    6 + HexSize + ParentCount * (8 + HexSize)
-  );
+  var Data := FStore.ReadKind(Id, TObjectKind.Commit);
+  var Start := 6 + HexSize + ParentCount * (8 + HexSize);
+  FText := TextOf(Data, Start, Length(Data) - Start);
 end;
 
 function TCommit.ParentCount: Integer;
@@ -607,24 +608,45 @@ end;
 function TCommit.GetAuthor: string;
 begin
   Load;
+  if not FHeadersKnown and (FText.IndexOf('author ', 0, 7) = 0) then
+  begin
+    // The log needs no other header
+    var Stop := FText.IndexOf(NewLine);
+    if Stop > 0 then
+      Exit(FText.Substring(7, Stop - 7));
+  end;
+  SplitHeaders;
   Result := FAuthor;
 end;
 
 function TCommit.GetCommitter: string;
 begin
-  Load;
+  SplitHeaders;
   Result := FCommitter;
 end;
 
 function TCommit.GetExtra: string;
 begin
-  Load;
+  SplitHeaders;
   Result := FExtra;
 end;
 
 function TCommit.GetMessage: string;
 begin
   Load;
+  if not FMessageKnown then
+  begin
+    // It starts after the first empty line
+    FMessageKnown := True;
+    if FText.StartsWith(NewLine) then
+      FMessage := FText.Substring(1)
+    else
+    begin
+      var Stop := FText.IndexOf(NewLine + NewLine);
+      if Stop >= 0 then
+        FMessage := FText.Substring(Stop + 2);
+    end;
+  end;
   Result := FMessage;
 end;
 
@@ -644,30 +666,31 @@ begin
     FParents := FParents + [TOid.FromHexBytes(Data, At + 7)];
     Inc(At, 8 + HexSize);
   end;
-  ParseTexts(Data, At);
-  Time := TimeOf(FCommitter);
+  FTextsKnown := True;
+  FText := TextOf(Data, At, Length(Data) - At);
+  Time := TimeOf(Committer);
 end;
 
-procedure TCommit.ParseTexts(const Data: TBytes; Start: Integer);
+procedure TCommit.SplitHeaders;
 begin
-  var Text := TextOf(Data, Start, Length(Data) - Start);
+  Load;
+  if FHeadersKnown then
+    Exit;
+  FHeadersKnown := True;
   var At := 0;
-  while At < Length(Text) do
+  while At < Length(FText) do
   begin
-    var Stop := Text.IndexOf(NewLine, At);
+    var Stop := FText.IndexOf(NewLine, At);
     if Stop < 0 then
-      Stop := Length(Text);
+      Stop := Length(FText);
     if Stop = At then
-    begin
-      FMessage := Text.Substring(At + 1);
       Break;
-    end;
-    if Text.IndexOf('author ', At, 7) = At then
-      FAuthor := Text.Substring(At + 7, Stop - At - 7)
-    else if Text.IndexOf('committer ', At, 10) = At then
-      FCommitter := Text.Substring(At + 10, Stop - At - 10)
+    if FText.IndexOf('author ', At, 7) = At then
+      FAuthor := FText.Substring(At + 7, Stop - At - 7)
+    else if FText.IndexOf('committer ', At, 10) = At then
+      FCommitter := FText.Substring(At + 10, Stop - At - 10)
     else
-      FExtra := FExtra + Text.Substring(At, Stop - At) + NewLine;
+      FExtra := FExtra + FText.Substring(At, Stop - At) + NewLine;
     At := Stop + 1;
   end;
 end;
