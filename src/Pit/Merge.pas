@@ -1661,11 +1661,20 @@ begin
   if Path <> '' then
   begin
     var Name := Path.TrimRight(['/']);
-    if not TreeAt(Objects, Ours, Name).IsZero then
-      Exit(Splice(Objects, Ours, Other, Name));
-    Result := TreeAt(Objects, Other, Name);
-    if Result.IsZero then
-      Result := Other;
+    var Mine := TreeAt(Objects, Ours, Name);
+    var Yours := TreeAt(Objects, Other, Name);
+    var Best := -MaxInt;
+    if not Mine.IsZero and not Yours.IsZero then
+      // Both have it: they may be of the same shape already
+      Best := Likeness(Objects, Ours, Other);
+    Result := Other;
+    if not Mine.IsZero and (Likeness(Objects, Mine, Other) > Best) then
+    begin
+      Best := Likeness(Objects, Mine, Other);
+      Result := Splice(Objects, Ours, Other, Name);
+    end;
+    if not Yours.IsZero and (Likeness(Objects, Ours, Yours) > Best) then
+      Result := Yours;
     Exit;
   end;
   var Inside: string;

@@ -28,6 +28,8 @@ type
   public
     Index: TIndex;
     Staged: TArray<TChange>;
+    // The commit that is made is the first one, also when it takes the place of one
+    IsFirst: Boolean;
     Unstaged: TArray<TChange>;
     Unmerged: TArray<string>;
     Untracked: TArray<string>;
@@ -266,7 +268,7 @@ begin
           '  (use "git bisect reset" to get back to the original branch)'#10#10
     );
   end;
-  if FRepo.HeadCommit.IsZero then
+  if IsFirst or FRepo.HeadCommit.IsZero then
     if ForCommit then
       Emit(#10'Initial commit'#10#10)
     else

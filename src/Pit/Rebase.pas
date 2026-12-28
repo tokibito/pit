@@ -2140,7 +2140,7 @@ begin
     end
     else
     begin
-      UpstreamName := ShortRefName(UpstreamOf(Repo, ShortRefName(Repo.Refs.HeadBranch)));
+      UpstreamName := UpstreamOf(Repo, ShortRefName(Repo.Refs.HeadBranch));
       if UpstreamName = '' then
         raise EPit.CreateError('There is no tracking information for the current branch.');
     end;

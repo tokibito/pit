@@ -583,6 +583,8 @@ begin
     // Something the user has written is cleaned before the hooks see it
     if FromUser and (Mode <> TCleanup.Verbatim) then
       Message := StripSpace(Message, '');
+    if UsesEditor and (Mode <> TCleanup.Verbatim) then
+      Message := StripSpace(Message, '');
     if Args.Has('signoff') then
       Message := AddSignoff(Message, WhoOf(Repo.CommitterIdent), Comment, Repo.Config);
     if Args.Has('trailer') then

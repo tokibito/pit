@@ -207,7 +207,10 @@ begin
     Request.Index
   );
   if Request.IsAmend then
+  begin
     Status.Staged := Changes;
+    Status.IsFirst := Length(Repo.Objects.ReadCommit(Repo.HeadCommit).Parents) = 0;
+  end;
   Result := Result + CommentLines(Text + StatusText(Status), C);
   if Request.Verbose = 0 then
     Exit;
@@ -233,8 +236,6 @@ begin
   var Comment := Request.Comment;
   if Comment = '' then
     Comment := CommentChar(Repo.Config, Message);
-  if Request.UsesEditor and (Request.Mode <> TCleanup.Verbatim) then
-    Message := StripSpace(Message, '');
   if Request.UsesEditor and not Request.NoHints then
   begin
     if (Message <> '') and not Message.EndsWith(NewLine) then
