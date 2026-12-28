@@ -694,6 +694,7 @@ function WritePack(
   const Settings: TPackSettings
 ): TPackResult;
 begin
+  Objects.IgnoreReplacements;
   Result := TPackBuilder.Create(Objects, Settings).Run(Items);
 end;
 
@@ -744,7 +745,7 @@ begin
     Exit(Pack.ReadAt(Offset));
   if Borrowed.TryGetValue(Id, Result) then
     Exit;
-  Result := Objects.Read(Id);
+  Result := Objects.ReadBase(Id);
   Borrowed.Add(Id, Result);
 end;
 
@@ -969,6 +970,7 @@ function CollectObjects(const Objects: TObjectStore; const Tips, Hidden: TArray<
   TPackItem
 >;
 begin
+  Objects.IgnoreReplacements;
   var Seen := THashSet<TOid>.Create;
   var Found := TVec<TPackItem>.Create;
   var Blobs := TVec<TPackItem>.Create;

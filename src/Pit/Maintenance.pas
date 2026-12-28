@@ -222,16 +222,7 @@ end;
 
 procedure PackRefs(const Repo: TRepo);
 begin
-  Repo.Refs.PackAll(
-    function(Id: TOid): TOid
-    begin
-      Result := TOid.Zero;
-      var Kind: TObjectKind;
-      var Size: Integer;
-      if Repo.Objects.TryHead(Id, Kind, Size) and (Kind = TObjectKind.Tag) then
-        Result := Repo.Objects.Peel(Id, TObjectKind.Unknown);
-    end
-  );
+  Repo.Refs.Pack(TPackChoice.Everything);
 end;
 
 function PruneLimit(const Text: string): Int64;
@@ -376,12 +367,6 @@ end;
 function RunPrunePacked(const Context: TContext): Integer;
 begin
   PrunePacked(Context.Repo);
-  Result := 0;
-end;
-
-function RunPackRefs(const Context: TContext): Integer;
-begin
-  PackRefs(Context.Repo);
   Result := 0;
 end;
 
@@ -965,6 +950,7 @@ begin
     Context.Arguments,
     'strict full dangling unreachable reflogs progress v|verbose'
   );
+  Context.Repo.Objects.IgnoreReplacements;
   var Checker := TChecker.Create(Context.Repo);
   Checker.Strict := Args.Has('strict');
   var NoDangling := False;
@@ -984,7 +970,6 @@ begin
   RegisterCommand('repack', 'Put objects into one pack', RunRepack);
   RegisterCommand('prune', 'Remove objects nothing refers to', RunPrune);
   RegisterCommand('prune-packed', 'Remove loose objects that are in packs', RunPrunePacked);
-  RegisterCommand('pack-refs', 'Put references into one file', RunPackRefs);
   RegisterCommand('count-objects', 'Count the loose and packed objects', RunCountObjects);
   RegisterCommand('pack-objects', 'Make a pack of some objects', RunPackObjects);
   RegisterCommand('index-pack', 'Make the index of a pack', RunIndexPack);

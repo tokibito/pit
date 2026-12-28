@@ -51,8 +51,14 @@ type
     Message: string;
   end;
 
+  // The objects that others stand in for, and those (git-replace)
+  TReplacements = TDictionary<TOid, TOid>;
+
   TObjectStore = class(TBaseSource)
   private
+    // Nil when there are none
+    FReplacements: TReplacements;
+    FReplacementsLoaded: Boolean;
     FDirectory: string;
     FPacks: TArray<TPack>;
     FPacksLoaded: Boolean;
@@ -61,12 +67,18 @@ type
     FLoose: TDictionary<Integer, TArray<TOid>>;
     function LoosePath(const Id: TOid): string;
     function GetPacks: TArray<TPack>;
+    function Replaced(const Id: TOid): TOid;
+    function TryReadStored(const Id: TOid; out Item: TRawObject): Boolean;
     procedure StoreLoose(const Id: TOid; Kind: TObjectKind; const Data: TBytes);
     function TryReadLoose(const Id: TOid; out Item: TRawObject): Boolean;
     function LooseNames(First: Integer): TArray<TOid>;
     function FindPacked(const Id: TOid; out Pack: TPack): Integer;
   public
+    // Asked for the replacements before the first object is read
+    LoadReplacements: TFunc<TReplacements>;
     constructor Create(const ADirectory: string);
+    // From now on every object is what is stored under its name: for packs and checks
+    procedure IgnoreReplacements;
     destructor Destroy; override;
     // Forgets which packs there are
     procedure Reload;
@@ -380,6 +392,8 @@ begin
   FCommits.Free;
   FTrees.Free;
   FLoose.Free;
+  if FReplacements <> nil then
+    FReplacements.Free;
   inherited Destroy;
 end;
 
@@ -491,7 +505,45 @@ begin
   Result := True;
 end;
 
+procedure TObjectStore.IgnoreReplacements;
+begin
+  FReplacementsLoaded := True;
+  if FReplacements = nil then
+    Exit;
+  FReplacements.Free;
+  FReplacements := nil;
+  FCommits.Clear;
+  FTrees.Clear;
+end;
+
+function TObjectStore.Replaced(const Id: TOid): TOid;
+begin
+  if not FReplacementsLoaded then
+  begin
+    FReplacementsLoaded := True;
+    if Assigned(LoadReplacements) then
+      FReplacements := LoadReplacements();
+  end;
+  Result := Id;
+  if FReplacements = nil then
+    Exit;
+  var Other: TOid;
+  var Depth := 0;
+  while FReplacements.TryGetValue(Result, Other) do
+  begin
+    Result := Other;
+    Inc(Depth);
+    if Depth > 5 then
+      raise EPit.CreateFmt('replace depth too high for object %s', [Id.ToHex]);
+  end;
+end;
+
 function TObjectStore.TryRead(const Id: TOid; out Item: TRawObject): Boolean;
+begin
+  Result := TryReadStored(Replaced(Id), Item);
+end;
+
+function TObjectStore.TryReadStored(const Id: TOid; out Item: TRawObject): Boolean;
 begin
   var Pack: TPack;
   var Position := FindPacked(Id, Pack);
@@ -518,7 +570,8 @@ end;
 
 function TObjectStore.ReadBase(const Id: TOid): TRawObject;
 begin
-  Result := Read(Id);
+  if not TryReadStored(Id, Result) then
+    raise EPit.CreateFmt('unable to read %s', [Id.ToHex]);
 end;
 
 function TObjectStore.ReadKind(const Id: TOid; Kind: TObjectKind): TBytes;
@@ -536,14 +589,15 @@ function TObjectStore.TryHead(const Id: TOid; out Kind: TObjectKind; out Size: I
 begin
   Kind := TObjectKind.Unknown;
   Size := 0;
+  var Stored := Replaced(Id);
   var Pack: TPack;
-  var Position := FindPacked(Id, Pack);
+  var Position := FindPacked(Stored, Pack);
   if Position >= 0 then
   begin
     Kind := Pack.HeadAt(Pack.OffsetAt(Position), Size);
     Exit(True);
   end;
-  var Path := LoosePath(Id);
+  var Path := LoosePath(Stored);
   if FileExists(Path) then
   begin
     var Start: Integer;

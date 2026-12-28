@@ -23,7 +23,9 @@ uses
   Pit.Output,
   Pit.Platform,
   Pit.Plumbing,
+  Pit.RefCommands,
   Pit.Remotes,
+  Puy.OS,
   System.SysUtils;
 
 procedure RegisterAll;
@@ -34,6 +36,7 @@ begin
   RegisterRemotes;
   RegisterMaintenance;
   RegisterPlumbing;
+  RegisterRefCommands;
 end;
 
 function UsageText: string;
@@ -70,6 +73,7 @@ begin
           Context.Overrides := Context.Overrides + [Arguments[I]];
       end;
       '--no-pager': ;
+      '--no-replace-objects': SetEnvironmentVariable('GIT_NO_REPLACE_OBJECTS', '1');
       '--version', '-v':
       begin
         EmitLine('pit version ' + PitVersion);
