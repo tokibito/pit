@@ -108,6 +108,7 @@ rerere の状態。途中まで `git` で進めた操作を `pit` で続けら�
 
 - `fsck` の dangling、`name-rev --all`、`show-branch --more`、`blame --incremental` の並び順。
 - 使い方の誤りの長い説明は出さない。`hint:` の行は主なものだけ。長いヒントとヘルプは `pit` 独自の文面(D-30)。
+- TLS の証明書の検証が設定で無効になっていると、`git` は何も言わないが、`pit` は 1 行の警告を出す(D-31)。
 - reference-transaction と post-index-change のフックを呼ぶ回数。
 - zip、tar.gz、バイナリーパッチの圧縮後のバイト列(中身は同じ)。tar は 1 バイトも違わない。
 - `reset --keep` は、内容が同じで日時だけ変わったファイルを `git` のように断らない。

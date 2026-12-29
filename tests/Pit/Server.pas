@@ -16,6 +16,7 @@ type
     FRoot: string;
     FServer: THttpServer;
     FRunning: ITask;
+    FIsTls: Boolean;
     function Handle(const Request: THttpServerRequest): THttpServerResponse;
   public
     // `user:password` that requests have to give, or empty
@@ -30,9 +31,9 @@ type
     // The requests as `METHOD /path?query`
     Requests: TArray<string>;
     // Serves the repositories in the directory
-    constructor Create(const Root: string);
+    constructor Create(const Root: string; IsTls: Boolean = False);
     procedure Stop;
-    // `http://127.0.0.1:PORT`
+    // `http://127.0.0.1:PORT`, or `https://` with a certificate that nobody trusts
     function Url: string;
   end;
 
@@ -40,15 +41,46 @@ implementation
 
 uses
   Puy.Net.Sockets,
+  Puy.Net.Tls,
   Puy.Process,
-  System.NetEncoding;
+  System.NetEncoding,
+  System.StrUtils;
 
-constructor TGitServer.Create(const Root: string);
+const
+  // Made for these tests only, and signed by itself
+  Certificate = '-----BEGIN CERTIFICATE-----'#10 +
+      'MIIBizCCATGgAwIBAgIUax3oHUqcg+ekY0F7ucifr4ZnFMgwCgYIKoZIzj0EAwIw'#10 +
+      'EzERMA8GA1UEAwwIcGl0IHRlc3QwIBcNMjYxMjI5MTYxNTA1WhgPMjEyNjEyMDUx'#10 +
+      'NjE1MDVaMBMxETAPBgNVBAMMCHBpdCB0ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0D'#10 +
+      'AQcDQgAEYR38VcDqqYpLAw8czFskSHEKg12BOg1bLYZ43hEJ6kLLOKdAcnyAcX72'#10 +
+      'rLLjSx/BTJ1gocN1zahv2kOrrRgDSKNhMF8wHQYDVR0OBBYEFFd3LelPe1PdsXeF'#10 +
+      'qtyu4L+7RO22MB8GA1UdIwQYMBaAFFd3LelPe1PdsXeFqtyu4L+7RO22MA8GA1Ud'#10 +
+      'EQQIMAaHBH8AAAEwDAYDVR0TAQH/BAIwADAKBggqhkjOPQQDAgNIADBFAiEAtBuR'#10 +
+      'gC0EBFrwGGsmqB5C5m0amSwPTA5ImdX2kU2L5EQCIDjKbB5fS/D6n42A4QC93Pc+'#10 +
+      'AfP675kEWKRRgoo/AXCz'#10 +
+      '-----END CERTIFICATE-----'#10;
+  PrivateKey = '-----BEGIN PRIVATE KEY-----'#10 +
+      'MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgtwnDruAitzeefOca'#10 +
+      'wjeoCHN8tznyme6/Dznwnh48o4uhRANCAARhHfxVwOqpiksDDxzMWyRIcQqDXYE6'#10 +
+      'DVsthnjeEQnqQss4p0ByfIBxfvassuNLH8FMnWChw3XNqG/aQ6utGANI'#10 +
+      '-----END PRIVATE KEY-----'#10;
+
+constructor TGitServer.Create(const Root: string; IsTls: Boolean);
 begin
   inherited Create;
   FRoot := Root;
   FServer := THttpServer.Create(Handle);
-  FServer.Listen(TIPEndPoint.Create(TIPAddress.Loopback, 0));
+  FIsTls := IsTls;
+  var Address := TIPEndPoint.Create(TIPAddress.Loopback, 0);
+  if IsTls then
+  begin
+    var Tls := Default(TTlsServerOptions);
+    Tls.CertificatePem := Certificate;
+    Tls.PrivateKeyPem := PrivateKey;
+    FServer.ListenTls(Address, Tls);
+  end
+  else
+    FServer.Listen(Address);
   var Server := FServer;
   FRunning := TTask.Future(
     procedure
@@ -66,7 +98,7 @@ end;
 
 function TGitServer.Url: string;
 begin
-  Result := 'http://' + FServer.LocalEndPoints[0].ToString;
+  Result := IfThen(FIsTls, 'https://', 'http://') + FServer.LocalEndPoints[0].ToString;
 end;
 
 function TGitServer.Handle(const Request: THttpServerRequest): THttpServerResponse;

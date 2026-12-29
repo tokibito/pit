@@ -461,4 +461,44 @@ begin
   Net.Compare;
 end;
 
+// git says nothing; pit names the setting in one line, however many requests there are
+[Test]
+procedure UnverifiedCertificates;
+begin
+  var Box := TSandbox.Create;
+  var Server := TGitServer.Create(Box.Root, True);
+  try
+    Box.Git('', ['init', '-q', 'source']);
+    Box.WriteFile('source/a', 'text'#10);
+    Box.Git('source', ['add', '.']);
+    Box.Git('source', ['commit', '-q', '-m', 'one']);
+    var Url := Server.Url + '/source/.git';
+    var Warning := 'warning: TLS certificate verification is disabled for ' +
+        Server.Url.Substring(Length('https://')) + ' (%s)'#10;
+
+    // Nothing is turned off: both refuse the certificate
+    Assert(Box.Git('', ['clone', '-q', Url, 'g0']).Code <> 0);
+    var Outcome := Box.Pit('', ['clone', '-q', Url, 'p0']);
+    Assert(Outcome.Code = 128, Outcome.Error);
+    Assert(not Outcome.Error.Contains('verification is disabled'), Outcome.Error);
+
+    var Off: TArray<string> := ['-c', 'http.sslVerify=false', 'clone', '-q', Url];
+    Must(Box.Git('', Off + ['g1']), 'git clone');
+    Outcome := Box.Pit('', Off + ['p1']);
+    Must(Outcome, 'pit clone');
+    Assert(Outcome.Error = Format(Warning, ['http.sslVerify is false']), Outcome.Error);
+    Assert(
+      Box.Git('g1', ['rev-parse', 'HEAD']).Output = Box.Git('p1', ['rev-parse', 'HEAD']).Output
+    );
+
+    Box.SetVariable('GIT_SSL_NO_VERIFY', '1');
+    Must(Box.Git('', ['ls-remote', Url]), 'git ls-remote');
+    Outcome := Box.Pit('', ['ls-remote', Url]);
+    Must(Outcome, 'pit ls-remote');
+    Assert(Outcome.Error = Format(Warning, ['GIT_SSL_NO_VERIFY is set']), Outcome.Error);
+  finally
+    Server.Stop;
+  end;
+end;
+
 end.
