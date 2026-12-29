@@ -133,7 +133,7 @@ type
       How: TMessageWay = TMessageWay.AsIs
     );
     procedure Complete(var Details: TCommitDetails);
-    function Reword: Boolean;
+    function Reword(AllowEmpty: Boolean = True): Boolean;
     procedure ShowProgress;
     procedure ClearProgress;
     procedure AddToChain(const Item: TTodoItem; const Commit: TCommit);
@@ -614,9 +614,11 @@ begin
 end;
 
 // Lets `commit` change the message of the last commit. Returns whether it has done it
-function TRebase.Reword: Boolean;
+function TRebase.Reword(AllowEmpty: Boolean): Boolean;
 begin
-  var Args: TArray<string> := ['--amend', '--edit', '--allow-empty'];
+  var Args: TArray<string> := ['--amend', '--edit'];
+  if AllowEmpty then
+    Args := Args + ['--allow-empty'];
   if FSigning = TSigning.Always then
     Args := Args + ['-S' + FSignKey]
   else if FSigning = TSigning.Never then
@@ -844,7 +846,8 @@ begin
         Exit(PutOff(Item, Commit, E));
     end;
     if Item.Verb = TTodoVerb.Reword then
-      if not Reword then
+      // git does not take an empty commit here
+      if not Reword(False) then
       begin
         StopForEdit(Item, Commit, True);
         Exit(1);
@@ -1951,6 +1954,11 @@ begin
   if not Start.Force and not IsBroken and not Start.Upstream.IsZero then
     while Skipped < Length(Todo) do
     begin
+      if Todo[Skipped].Verb in [TTodoVerb.Drop, TTodoVerb.Noop, TTodoVerb.Comment] then
+      begin
+        Inc(Skipped);
+        Continue;
+      end;
       if Todo[Skipped].Verb <> TTodoVerb.Pick then
         Break;
       var Parents := Repo.Objects.ReadCommit(Todo[Skipped].Id).Parents;

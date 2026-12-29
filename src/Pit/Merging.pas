@@ -2061,7 +2061,8 @@ begin
     for var Id in Revisions.Shown do
       if not TArray.Contains<TOid>(Ids, Id) then
         Ids := Ids + [Id];
-  var IsSequence := Length(Ids) > 1;
+  // One argument for one commit leaves no trace
+  var IsSequence := IsRange or (Length(Args.All) > 1);
   if IsSequence then
   begin
     if IsDirectory(Repo.GitPath(Sequencer)) then
