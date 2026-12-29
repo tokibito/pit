@@ -141,7 +141,7 @@ begin
     git commit -m two
     git checkout -q start
     rm d
-    write other/b '1\n'
+    write other/b 'other\n'
     link other d
     git status -s
     git? checkout main
