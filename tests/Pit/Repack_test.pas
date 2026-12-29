@@ -190,7 +190,7 @@ begin
           Pair.Sandbox.PathOf(Side + '/.git/objects'),
           TSearchOption.soAllDirectories
         ) do
-          Pair.Sandbox.Tool('touch', '', ['-d', '2001-01-01', Path]);
+          Assert(Pair.Sandbox.Tool('touch', '', ['-t', '200101010000', Path]).Code = 0);
       end;
   Age('g');
   Age('p');
