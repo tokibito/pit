@@ -70,8 +70,8 @@ rerere の状態。途中まで `git` で進めた操作を `pit` で続けら�
   グラフ、差分、blame、grep、書式、通信(浅い履歴など)にも、それぞれ乱数の入力で比べるテストがある。
 - 通信: 同じ機械の中で `git http-backend`、`git upload-pack`、`pit` 自身を相手に確かめた。外部では、GitHub の公開リポジトリの
   clone(全部、`--depth 1`、`--filter=blob:none`)と fetch を確かめた。GitHub への push と、非公開リポジトリは試していない。
-- 3 つの OS: `.github/workflows/ci.yml` が、Ubuntu 24.04(x64)、macOS 15(Intel)、Windows Server 2025(x64)で全テストを動かす。
-  どれも `git` 2.43.0 と比べる。ほかの組み合わせ(arm64 の各 OS)は、ビルドできることだけを確かめた。
+- 3 つの OS: `.github/workflows/ci.yml` が、Ubuntu 24.04(x64)、macOS 15(arm64)、Windows Server 2025(x64)で全テストを動かす。
+  どれも `git` 2.43.0 と比べる。ほかの組み合わせ(Linux と Windows の arm64、macOS の x64)は、ビルドできることだけを確かめた。
 - reftable: `git` 2.43 が読めないので、別の場所に入れた `git` 2.56 と読み書きを確かめた。
 
 最終版の結果: `puy test` は 505 件すべて成功(3 つの OS で SHA-1、Linux で SHA-256 も)。

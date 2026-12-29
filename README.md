@@ -28,7 +28,7 @@ pit config --global credential.helper store
 pit clone https://github.com/OWNER/REPO
 ```
 
-動作は Linux、macOS、Windows の x64 で、CI により確かめている。arm64 はビルドだけ。Windows でフックやシェルのエイリアスを使うには、
+動作は Linux(x64)、macOS(arm64)、Windows(x64)で、CI により確かめている。ほかはビルドだけ。Windows でフックやシェルのエイリアスを使うには、
 Git for Windows などの `sh` が要る。
 
 ## 開発

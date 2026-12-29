@@ -56,7 +56,7 @@ CI の記録は `gh run view --log` で見る。Windows と macOS だけで失�
 - 性能: 大きな履歴を読む操作と clone(`BENCH.md`)。起動時間は Puy の側の問題(F-23)。
 - 対応しないもの(`REPORT.md`)のうち要るもの: ビットマップ、dumb HTTP、`--bundle-uri`、`daemon`。
 - GitHub への push と、非公開リポジトリの clone を実際に試す(認証の流れは手元のサーバーでだけ確かめた)。
-- arm64 の macOS と Windows で動かす。CI の実行機が空かず、x64 だけで確かめている。
+- arm64 の Linux と Windows で動かす。CI は Linux と Windows が x64、macOS が arm64 だけ。
 
 ## 未解決
 
