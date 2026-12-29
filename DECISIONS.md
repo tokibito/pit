@@ -200,3 +200,8 @@ rebase の一覧(`Todo`)と実行(`Rebase`)を分けた。autostash はエディ
 
 Puy は実装部どうしの循環も許さない(F-30)。下の層から上の層を呼ぶ所は、関数を入れる変数で渡す(`Pit.Merge.MergeDriver`、
 `Pit.Index.HashStored`、`TRefStore.OnTransaction`、`Pit.Command.RepoOpened`)。設定するのは `App.pas`。
+
+## D-29 リリースの zip
+
+実行ファイルに Puy のランタイムと第三者のソフトウェアが入るので、`puy licenses --with-text --include-toolchain` の出力を
+`THIRD-PARTY-LICENSES.txt` として添える。中身はターゲットごとに違うため、`release.yml` がビルドのたびに作り、リポジトリには置かない。

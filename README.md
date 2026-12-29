@@ -8,6 +8,11 @@ Object Pascal([Puy](https://github.com/puy-lang/puy))だけで書いた、Git �
 ## 使い方
 
 [Releases](https://github.com/tokibito/pit/releases) の zip(Linux、macOS、Windows の x64 と arm64)を展開すると、`pit` をそのまま使える。
+
+- macOS 版は ad-hoc 署名だけで、Apple の公証を受けていない。ブラウザーでダウンロードしたものは起動を止められるので、
+  展開した所で `xattr -d com.apple.quarantine ./pit` を実行してから使う。
+- Windows 版は署名がなく、SmartScreen の警告が出ることがある。
+
 ソースからビルドするには次のようにする(Windows では `install.ps1` を使う)。
 
 ```
@@ -42,8 +47,8 @@ puy run tests/fuzz.pas -- --merges --packs --more --wider 1 20    # 乱数の操
 
 テストには `git`(2.43.0 で確認)が要る。操作はすべて一時ディレクトリの中で行う。
 
-push のたびに `.github/workflows/ci.yml` が 3 つの OS でテストする。GitHub でリリースを公開すると、`release.yml` がテストとビルドを行い、
-zip をリリースに添付する。
+PR と `main` への push のたびに `.github/workflows/ci.yml` が 3 つの OS でテストする。GitHub でリリースを公開すると、`release.yml` がテストと
+ビルドを行い、zip をリリースに添付する。版の番号は `puy.toml` と `src/Pit/Misc.pas` の `PitVersion` の 2 か所にある。
 
 | 文書 | 内容 |
 | --- | --- |
@@ -52,3 +57,8 @@ zip をリリースに添付する。
 | [DECISIONS.md](DECISIONS.md) | 実装の判断 |
 | [BENCH.md](BENCH.md) | `git` との速度の比較 |
 | [PROGRESS.md](PROGRESS.md) | 現在地と次の作業 |
+
+## ライセンス
+
+MIT([LICENSE](LICENSE))。リリースの zip には、実行ファイルに含まれる Puy のランタイムと第三者のソフトウェアのライセンスを
+`THIRD-PARTY-LICENSES.txt` として入れてある。
