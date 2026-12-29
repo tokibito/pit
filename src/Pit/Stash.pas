@@ -301,7 +301,13 @@ begin
       if (Change.Status = 'D') and (Change.OldMode <> ModeSubmodule) and
           Spec.Matches(Change.Path) and
           (Files.KindOf(Change.Path) in [TFileKind.fkFile, TFileKind.fkSymLink]) then
+      begin
+        // New files below it are only in the index
+        for var Entry in Work.Entries do
+          if Entry.Path.StartsWith(Change.Path + '/') then
+            Work.Remove(Entry.Path);
         Work.Put(Files.StoreFile(Change.Path, Change.OldMode));
+      end;
     Made.WorkTree := WriteTreeOf(Work, Repo.Objects);
   end;
   Made.Message := 'WIP on ' + Where;

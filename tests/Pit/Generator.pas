@@ -1001,7 +1001,7 @@ begin
       13: FPair.Do_('shortlog -sn HEAD');
       14: FPair.Run(['ls-files', '-v']);
       15: FPair.Run(['ls-files', '--eol']);
-      16: FPair.Run(['check-ignore', '-v', SomeFile]);
+      16: FPair.Run(['check-ignore', SomeFile]);
       17: FPair.Run(['grep', '-n', 'red', SomeCommit]);
       18: FPair.Run(['grep', '-c', 'blue']);
       19: FPair.Run(['show-branch', SomeBranch, SomeBranch]);

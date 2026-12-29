@@ -1491,7 +1491,9 @@ begin
       ClearChain;
     Exit;
   end;
-  if not Has('author-script') then
+  // A commit that could not be started has left no message
+  if not Has('author-script') or
+      not IsMerge and not Has('message') and not Has('amend') then
   begin
     Note(
       'error: you have staged changes in your working tree'#10 +

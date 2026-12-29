@@ -679,7 +679,9 @@ begin
       Options.Whitespace := TWhitespaceAction.Warn;
   try
     var Code := ApplyPatchText(Repo, FromLossless(Text, Patch.Utf8), Options);
-    Result := Options.CheckOnly or (Code <> 0);
+    Result := Options.CheckOnly = (Code = 0);
+    if Options.CheckOnly and (Code <> 0) then
+      Note('error: ''git apply'' failed');
   except
     on E: EPit do
     begin
@@ -748,7 +750,9 @@ begin
       end;
     end;
   end;
-  if ((Index <> nil) or not Words.ToIndex) and not CheckSpaces(Repo, Patch, Words, False) then
+  // A temporary index is not the one that it looks at
+  if (Chosen = nil) and ((Index <> nil) or not Words.ToIndex) and
+      not CheckSpaces(Repo, Patch, Words, False) then
     Exit;
   if Words.ToFiles then
   begin
