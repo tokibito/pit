@@ -107,6 +107,7 @@ begin
     git? switch side
     git? switch --discard-changes side
     git? checkout-index -a
+    git? checkout-index -q d/b
     git? clean -f
     rm d
     git checkout -- d

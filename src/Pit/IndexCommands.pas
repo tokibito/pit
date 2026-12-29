@@ -1615,6 +1615,9 @@ begin
         end
         else if Args.Has('no-create') then
           Exit;
+        var Blocker := Tree.FileAbove(Path);
+        if (Blocker <> '') and not Args.Has('force') then
+          raise EPit.CreateFmt('cannot create directory at ''%s'': File exists', [Blocker]);
         Tree.ClearWay(Path);
         var New := Tree.WriteEntry(Path, Entry.Mode, Entry.Id);
         if Args.Has('index') and (Stage = 0) then
