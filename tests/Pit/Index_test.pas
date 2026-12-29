@@ -179,6 +179,28 @@ begin
 end;
 
 [Test]
+procedure LeavesTheIndexWhenAsked;
+begin
+  var Pair := TPair.Create;
+  Pair.Script(Files);
+  // Only the time is different, so `status` would write the index
+  Pair.Sandbox.Tool('touch', 'p', ['-d', '2020-01-01', 'top.txt']);
+  var Name := Pair.Sandbox.PathOf('p/.git/index');
+  var Before := TFile.ReadAllBytes(Name);
+  var Commands: TArray<string> := ['status --short', 'diff', 'status --short'];
+  for var I := 0 to High(Commands) do
+  begin
+    var Line := Commands[I];
+    if I < 2 then
+      Line := '--no-optional-locks ' + Line;
+    Assert(Pair.Sandbox.Pit('p', Line.Split([' '])).Output = '');
+    var IsSame := TEncoding.Latin1.GetString(TFile.ReadAllBytes(Name)) =
+        TEncoding.Latin1.GetString(Before);
+    Assert(IsSame = (I < 2));
+  end;
+end;
+
+[Test]
 procedure ReadsSplitIndexes;
 begin
   var Pair := TPair.Create;

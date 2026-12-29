@@ -145,6 +145,7 @@ implementation
 
 uses
   Pit.Attributes,
+  Pit.Config,
   Pit.Objects,
   Pit.Output,
   Pit.Pack,
@@ -370,7 +371,11 @@ begin
   begin
     for var Entry in Fresh.ToArray do
       Index.Put(Entry);
-    Index.SaveRefreshed;
+    // Others can ask that commands that only look take no locks
+    var MayLock := True;
+    if not HasEnvVar('GIT_OPTIONAL_LOCKS') or
+        not ParseConfigBool(EnvVar('GIT_OPTIONAL_LOCKS'), MayLock) or MayLock then
+      Index.SaveRefreshed;
   end;
   Result := Found.ToArray;
 end;
