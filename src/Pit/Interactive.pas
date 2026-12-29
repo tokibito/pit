@@ -659,10 +659,15 @@ begin
     Exit(True);
   var Text := Patch.Header(Repo, False);
   var HasLines := False;
+  var Last := 0;
   for var Choice in Patch.Choices do
     if (Choice.Decision = TDecision.Wanted) and not Choice.IsMode and
         (Length(Choice.Hunk.Lines) > 0) then
     begin
+      // Parts of one hunk share lines, which is no patch as it is
+      if Choice.Hunk.OldStart < Last then
+        Exit(True);
+      Last := Choice.Hunk.OldStart + Choice.Hunk.OldCount;
       Text := Text + Choice.Hunk.Text;
       HasLines := True;
     end;
@@ -679,9 +684,7 @@ begin
       Options.Whitespace := TWhitespaceAction.Warn;
   try
     var Code := ApplyPatchText(Repo, FromLossless(Text, Patch.Utf8), Options);
-    Result := Options.CheckOnly = (Code = 0);
-    if Options.CheckOnly and (Code <> 0) then
-      Note('error: ''git apply'' failed');
+    Result := Options.CheckOnly or (Code <> 0);
   except
     on E: EPit do
     begin
