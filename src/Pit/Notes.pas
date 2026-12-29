@@ -611,9 +611,8 @@ begin
         begin
           Show('Auto-merging notes for ' + Hex);
           raise EPit.Create(
-            'You have not concluded your previous notes merge (.git/NOTES_MERGE_* exists).'#10 +
-                'Please, use ''git notes merge --commit'' or ''git notes merge --abort'' to ' +
-                'commit/abort the previous merge before you start a new notes merge.'
+            'An earlier notes merge is not finished (.git/NOTES_MERGE_* exists).'#10 +
+                'End it with ''git notes merge --commit'' or ''git notes merge --abort'' first.'
           );
         end;
         MakeDirectories(Repo.GitPath(WorkFolder));

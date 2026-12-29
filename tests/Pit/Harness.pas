@@ -119,6 +119,9 @@ type
 function PitProgram: string;
 // An editor that changes the file with a script of sed: `sed -i` has other arguments on macOS
 function SedInPlace(const Script: string): string;
+// Puts marks in place of the long advice that pit words in its own way (docs/reports/DECISIONS.md
+// D-30), so that the rest can be compared
+function WithoutAdvice(const Text: string): string;
 // PIT_TEST_FORMAT=sha256 makes all repositories with SHA-256
 function UsesSha256: Boolean;
 
@@ -160,6 +163,123 @@ begin
   Result := SlashPath(Result);
   if not FileExists(Result) then
     raise Exception.Create('build pit first (puy build): there is no program in dist');
+end;
+
+type
+  // How a passage starts and how many lines it has, in git and in pit
+  TPassage = record
+    Git: string;
+    GitLines: Integer;
+    Pit: string;
+    PitLines: Integer;
+  end;
+
+const
+  Passages: array[0..25] of TPassage = (
+    (Git: '# Commands:'; GitLines: 23; Pit: '# Commands:'; PitLines: 20),
+    (Git: '# If you remove a line'; GitLines: 1; Pit: '# A COMMIT WHOSE'; PitLines: 1),
+    (Git: '# Do not remove any line'; GitLines: 1; Pit: '# Every line has'; PitLines: 1),
+    (Git: '# However, if you'; GitLines: 1; Pit: '# An empty list'; PitLines: 1),
+    (Git: '# You are editing'; GitLines: 2; Pit: '# This rebase is'; PitLines: 1),
+    (Git: '# Please enter a commit'; GitLines: 2; Pit: '# Write a commit'; PitLines: 2),
+    (Git: 'No changes - did'; GitLines: 3; Pit: 'No changes - is'; PitLines: 3),
+    (Git: 'You still have unmerged'; GitLines: 3; Pit: 'There are still files'; PitLines: 2),
+    (Git: 'Recursive merging'; GitLines: 3; Pit: 'Submodules can only'; PitLines: 2),
+    (Git: ' - come back to'; GitLines: 1; Pit: ' - go back to'; PitLines: 1),
+    (Git: '   to record the'; GitLines: 3; Pit: ' - resolve the other'; PitLines: 2),
+    (Git: 'To push the current branch'; GitLines: 1; Pit: 'This pushes it'; PitLines: 1),
+    (
+      Git: 'the name of your current branch.  To';
+      GitLines: 2;
+      Pit: 'the name of your current branch.  Say';
+      PitLines: 2
+    ),
+    (Git: 'To push to the branch of'; GitLines: 1; Pit: 'The branch with the same'; PitLines: 1),
+    (Git: 'To choose either'; GitLines: 4; Pit: 'The setting push.default'; PitLines: 3),
+    (Git: 'error: The destination you'; GitLines: 7; Pit: 'error: The destination '''; PitLines: 6),
+    (Git: 'To push the history leading'; GitLines: 2; Pit: 'To push the commits of'; PitLines: 1),
+    (Git: 'Either specify the URL'; GitLines: 4; Pit: 'Name a URL'; PitLines: 3),
+    (Git: 'fatal: You are pushing to'; GitLines: 3; Pit: 'fatal: The remote '''; PitLines: 2),
+    (Git: 'The previous cherry-pick is'; GitLines: 4; Pit: 'Nothing is left of this'; PitLines: 4),
+    (Git: 'Your changes are safe'; GitLines: 2; Pit: 'Your changes are in the'; PitLines: 2),
+    (Git: 'You asked to amend'; GitLines: 3; Pit: 'Nothing would be left'; PitLines: 3),
+    (Git: 'The following paths and/or'; GitLines: 3; Pit: 'These paths and'; PitLines: 2),
+    (Git: 'To have this happen'; GitLines: 2; Pit: 'The setting push.auto'; PitLines: 1),
+    (Git: 'remote: error: By default'; GitLines: 13; Pit: 'remote: error: This is'; PitLines: 8),
+    (Git: 'Use ''--'' to separate'; GitLines: 1; Pit: 'With ''--'' between'; PitLines: 1)
+  );
+  // The entries that the menus of `add -i` and `clean -i` explain
+  MenuEntries: array[0..18] of string = (
+    'clean',
+    'filter by pattern',
+    'select by numbers',
+    'ask each',
+    'quit',
+    'help',
+    '?',
+    'status',
+    'update',
+    'revert',
+    'patch',
+    'diff',
+    'add untracked',
+    '1',
+    '3-5',
+    '2-3,6-9',
+    'foo',
+    '-...',
+    '*'
+  );
+
+function WithoutAdvice(const Text: string): string;
+begin
+  var Lines := Text.Split([#10]);
+  // Only the text of pit has its own first lines. The list of `rebase -i` starts the same in both.
+  var IsPit := Text.Contains(#10'# p, pick <commit> = take');
+  var Kept: TArray<string> := [];
+  var At := 0;
+  while At < Length(Lines) do
+  begin
+    var Line := Lines[At];
+    var Size := 1;
+    if Line.StartsWith('hint:') then
+    begin
+      while (At + Size < Length(Lines)) and Lines[At + Size].StartsWith('hint:') do
+        Inc(Size);
+      Line := 'hint: (advice)';
+    end
+    else if Line.StartsWith('           - (empty)') then
+      Line := '(empty)'
+    else
+    begin
+      for var I := 0 to High(Passages) do
+        if Line.StartsWith(Passages[I].Git) and not (IsPit and (I = 0)) then
+        begin
+          Size := Passages[I].GitLines;
+          Line := '(advice ' + I.ToString + ')';
+          Break;
+        end
+        else if Line.StartsWith(Passages[I].Pit) then
+        begin
+          Size := Passages[I].PitLines;
+          Line := '(advice ' + I.ToString + ')';
+          Break;
+        end;
+      var Prompt := '';
+      if Line.StartsWith('What now> ') then
+        Prompt := 'What now> ';
+      for var Entry in MenuEntries do
+        if Line.StartsWith(Prompt + Entry + ' ') and
+            Line.Substring(Length(Prompt + Entry)).TrimLeft.StartsWith('- ') then
+        begin
+          Line := Prompt + Entry + ' - (advice)';
+          Break;
+        end;
+    end;
+    Kept := Kept + [Line];
+    Inc(At, Size);
+  end;
+  Result := string.Join(#10, Kept);
 end;
 
 function UsesSha256: Boolean;
@@ -421,7 +541,7 @@ begin
   if CompareOutput then
   begin
     var Expected := Result.Output.Replace(FSandbox.PathOf(GitSide), FSandbox.PathOf(PitSide));
-    if Expected <> Mine.Output then
+    if (Expected <> Mine.Output) and (WithoutAdvice(Expected) <> WithoutAdvice(Mine.Output)) then
       Fail(
         'output of `' + Line + '` differs' + Difference(Expected, Mine.Output) + #10 + Mine.Error
       );

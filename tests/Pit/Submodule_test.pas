@@ -418,7 +418,7 @@ begin
   Box.Pit('w', ['commit', '-q', '-a', '-m', 'bump']);
   var Outcome := Box.Pit('w', ['push', '--recurse-submodules=check', 'origin', 'main']);
   Assert(Outcome.Code = 128);
-  Assert(Outcome.Error.Contains('not be found on any remote:'#10'  lib'), Outcome.Error);
+  Assert(Outcome.Error.Contains('commits that no remote has:'#10'  lib'), Outcome.Error);
   Outcome := Box.Pit('w', ['push', '--recurse-submodules=on-demand', 'origin', 'main']);
   Assert(Outcome.Code = 0, Outcome.Error);
   Assert(Box.Git('lib.git', ['log', '-1', '--format=%s', 'main']).Text = 'only here');

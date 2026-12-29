@@ -201,9 +201,9 @@ begin
   begin
     Told := Told + [Result];
     Note(
-      'hint: The ''' + SeenFrom(HookDirectory(Repo), Result) +
-          ''' hook was ignored because it''s not set as executable.'#10 +
-          'hint: You can disable this warning with `git config advice.ignoredHook false`.'
+      'hint: The hook ''' + SeenFrom(HookDirectory(Repo), Result) +
+          ''' is not executable, so it was not run.'#10 +
+          'hint: `git config advice.ignoredHook false` turns this message off.'
     );
   end;
   Result := '';

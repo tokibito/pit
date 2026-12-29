@@ -310,37 +310,35 @@ begin
   Result := NewLine;
   if Range <> '' then
     Result := Result + '# Rebase ' + Range + NewLine;
-  Result := Result + '#'#10'# Commands:'#10'# p, pick <commit> = use commit'#10 +
-      '# r, reword <commit> = use commit, but edit the commit message'#10 +
-      '# e, edit <commit> = use commit, but stop for amending'#10 +
-      '# s, squash <commit> = use commit, but meld into previous commit'#10 +
-      '# f, fixup [-C | -c] <commit> = like "squash" but keep only the previous'#10 +
-      '#                    commit''s log message, unless -C is used, in which case'#10 +
-      '#                    keep only this commit''s message; -c is same as -C but'#10 +
-      '#                    opens the editor'#10 +
-      '# x, exec <command> = run command (the rest of the line) using shell'#10 +
-      '# b, break = stop here (continue rebase later with ''git rebase --continue'')'#10 +
-      '# d, drop <commit> = remove commit'#10 +
-      '# l, label <label> = label current HEAD with a name'#10 +
-      '# t, reset <label> = reset HEAD to a label'#10 +
+  Result := Result + '#'#10'# Commands:'#10 +
+      '# p, pick <commit> = take the commit as it is'#10 +
+      '# r, reword <commit> = take it, and edit its message'#10 +
+      '# e, edit <commit> = take it, and stop so that you can change it'#10 +
+      '# s, squash <commit> = add it to the commit before, and join the messages'#10 +
+      '# f, fixup [-C | -c] <commit> = add it to the commit before, whose message'#10 +
+      '#         stays; with -C, the message of this one is used instead, and with'#10 +
+      '#         -c, it is opened in the editor as well'#10 +
+      '# x, exec <command> = run the rest of the line in a shell'#10 +
+      '# b, break = stop here until ''git rebase --continue'''#10 +
+      '# d, drop <commit> = leave the commit out'#10 +
+      '# l, label <label> = give the current HEAD a name for this rebase'#10 +
+      '# t, reset <label> = go to the commit with that name'#10 +
       '# m, merge [-C <commit> | -c <commit>] <label> [# <oneline>]'#10 +
-      '#         create a merge commit using the original merge commit''s'#10 +
-      '#         message (or the oneline, if no original merge commit was'#10 +
-      '#         specified); use -c <commit> to reword the commit message'#10 +
-      '# u, update-ref <ref> = track a placeholder for the <ref> to be updated'#10 +
-      '#                       to this position in the new commits. The <ref> is'#10 +
-      '#                       updated at the end of the rebase'#10'#'#10 +
-      '# These lines can be re-ordered; they are executed from top to bottom.'#10'#'#10;
+      '#         merge the label; the message is the one of the commit after -C, or'#10 +
+      '#         after -c, to be edited, or else the text after #'#10 +
+      '# u, update-ref <ref> = let the ref point here when the rebase is finished'#10'#'#10 +
+      '# The lines are carried out from the first to the last. Change their order as'#10 +
+      '# you like.'#10'#'#10;
   if Strict then
-    Result := Result + '# Do not remove any line. Use ''drop'' explicitly to remove a commit.'#10
+    Result := Result + '# Every line has to stay. Write ''drop'' to leave a commit out.'#10
   else
-    Result := Result + '# If you remove a line here THAT COMMIT WILL BE LOST.'#10;
+    Result := Result + '# A COMMIT WHOSE LINE IS DELETED WILL BE LOST.'#10;
   Result := Result + '#'#10;
   if Range <> '' then
-    Result := Result + '# However, if you remove everything, the rebase will be aborted.'#10'#'#10
+    Result := Result + '# An empty list aborts the rebase.'#10'#'#10
   else
-    Result := Result + '# You are editing the todo file of an ongoing interactive rebase.'#10 +
-        '# To continue rebase after editing, run:'#10'#     git rebase --continue'#10'#'#10;
+    Result := Result + '# This rebase is already under way. After editing, go on with:'#10 +
+        '#     git rebase --continue'#10'#'#10;
 end;
 
 { Making the list }

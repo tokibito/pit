@@ -252,9 +252,8 @@ begin
       Exit(FRepo.GitPath('config.worktree'));
     if Length(ListWorktrees(FRepo)) > 1 then
       raise EPit.Create(
-        '--worktree cannot be used with multiple working trees unless the config'#10 +
-            'extension worktreeConfig is enabled. Please read "CONFIGURATION FILE"'#10 +
-            'section in "git help worktree" for details'
+        '--worktree needs the extension worktreeConfig when there are several'#10 +
+            'working trees. "git help worktree" tells how to turn it on.'
       );
   end;
   Result := FRepo.GitPath('config');

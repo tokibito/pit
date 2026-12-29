@@ -896,7 +896,7 @@ begin
           if not IsOurs then
             OtherRenamed := OurRenames.TryGetValue(OldPath, OtherPath);
           // A new name under which both sides have the same file is settled, and with it the old
-          // name (DECISIONS.md D-15)
+          // name (docs/reports/DECISIONS.md D-15)
           var IsSettled := New.Ours.Exists and New.Ours.Same(New.Theirs);
           if OtherRenamed and not IsSettled then
           begin
@@ -1599,15 +1599,13 @@ begin
   if Length(FSubmodulePaths) > 0 then
     Result.Messages := Result.Messages +
         [
-          'Recursive merging with submodules currently only supports trivial cases.'#10 +
-              'Please manually handle the merging of each conflicted submodule.'#10 +
-              'This can be accomplished with the following steps:'#10 +
+          'Submodules can only be merged automatically in simple cases.'#10 +
+              'Merge each submodule with a conflict by hand:'#10 +
               string.Join('', FSubmoduleAdvice) +
-              ' - come back to superproject and run:'#10#10'      git add ' +
+              ' - go back to the superproject and record the results:'#10#10'      git add ' +
               string.Join(' ', FSubmodulePaths) +
-              #10#10'   to record the above merge or update'#10 +
-              ' - resolve any other conflicts in the superproject'#10 +
-              ' - commit the resulting index in the superproject'#10
+              #10#10' - resolve the other conflicts there, if any'#10 +
+              ' - commit in the superproject'#10
         ];
 end;
 

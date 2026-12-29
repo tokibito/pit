@@ -71,7 +71,7 @@ function UnknownRevision(const Text: string): EPit;
 begin
   Result := EPit.CreateFmt(
     'ambiguous argument ''%s'': unknown revision or path not in the working tree.'#10 +
-        'Use ''--'' to separate paths from revisions, like this:'#10 +
+        'With ''--'' between them, revisions and paths cannot be mixed up:'#10 +
         '''git <command> [<revision>...] -- [<file>...]''',
     [Text]
   );

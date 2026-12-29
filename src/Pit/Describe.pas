@@ -618,8 +618,7 @@ begin
   var FromInput := Args.Has('annotate-stdin') or Args.Has('stdin');
   if Args.Has('stdin') then
     Note(
-      'warning: --stdin is deprecated. Please use --annotate-stdin instead, which is ' +
-          'functionally equivalent.'#10'This option will be removed in a future release.'
+      'warning: --stdin is deprecated; --annotate-stdin does the same.'
     );
   var Names := Args.All;
   if FromInput and (Args.Has('all') or (Length(Names) > 0)) or

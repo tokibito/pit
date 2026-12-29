@@ -446,8 +446,8 @@ begin
         EmitLine('U'#9 + Path);
       raise EPit.CreateError(
         'Committing is not possible because you have unmerged files.'#10 +
-            'hint: Fix them up in the work tree, and then use ''git add/rm <file>'''#10 +
-            'hint: as appropriate to mark resolution and make a commit.'#10 +
+            'hint: Resolve the conflicts in the files, tell about each one with'#10 +
+            'hint: ''git add <file>'' or ''git rm <file>'', and commit the result.'#10 +
             'fatal: Exiting because of an unresolved conflict.',
         128
       );
@@ -523,9 +523,9 @@ begin
           EmitLine('On branch ' + ShortRefName(Repo.Refs.HeadBranch));
         EmitLine('No changes');
         Note(
-          'You asked to amend the most recent commit, but doing so would make'#10 +
-              'it empty. You can repeat your command with --allow-empty, or you can'#10 +
-              'remove the commit entirely with "git reset HEAD^".'
+          'Nothing would be left of the most recent commit after this amend.'#10 +
+              'Use --allow-empty to keep it as an empty commit, or drop it with'#10 +
+              '"git reset HEAD^".'
         );
         Exit(1);
       end;

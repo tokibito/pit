@@ -124,14 +124,13 @@ begin
   Note('warning: adding embedded git repository: ' + Path);
   if not HasWarned then
     Note(
-      'hint: You''ve added another git repository inside your current repository.'#10 +
-          'hint: Clones of the outer repository will not contain the contents of'#10 +
-          'hint: the embedded repository and will not know how to obtain it.'#10 +
-          'hint: If you meant to add a submodule, use:'#10'hint: '#10 +
+      'hint: This directory is a git repository of its own. Only the name of its'#10 +
+          'hint: commit is recorded here, so a clone will lack its files and will not'#10 +
+          'hint: know where they are. A submodule records that as well:'#10'hint: '#10 +
           'hint: '#9'git submodule add <url> ' + Path + #10'hint: '#10 +
-          'hint: If you added this path by mistake, you can remove it from the'#10 +
-          'hint: index with:'#10'hint: '#10'hint: '#9'git rm --cached ' + Path + #10'hint: '#10 +
-          'hint: See "git help submodule" for more information.'
+          'hint: To take the directory out of the index again:'#10'hint: '#10 +
+          'hint: '#9'git rm --cached ' + Path + #10'hint: '#10 +
+          'hint: "git help submodule" tells more.'
     );
   HasWarned := True;
   if not DryRun then
