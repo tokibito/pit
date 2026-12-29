@@ -184,7 +184,7 @@ begin
   var Pair := TPair.Create;
   Pair.Script(Files);
   // Only the time is different, so `status` would write the index
-  Pair.Sandbox.Tool('touch', 'p', ['-d', '2020-01-01', 'top.txt']);
+  Assert(Pair.Sandbox.Tool('touch', 'p', ['-t', '202001010000', 'top.txt']).Code = 0);
   var Name := Pair.Sandbox.PathOf('p/.git/index');
   var Before := TFile.ReadAllBytes(Name);
   var Commands: TArray<string> := ['status --short', 'diff', 'status --short'];
