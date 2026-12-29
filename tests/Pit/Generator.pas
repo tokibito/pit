@@ -1131,7 +1131,7 @@ begin
       begin
         Pair.CompareOutput := True;
         Pair.Do_('status');
-        // The numbers of changed lines can differ (DECISIONS.md D-11), see CheckPatch
+        // The numbers of changed lines can differ (docs/reports/DECISIONS.md D-11), see CheckPatch
         Pair.Do_('log --oneline --name-status --summary -n 3');
         Pair.Do_('diff --cached -M --name-status');
         Pair.CompareOutput := False;

@@ -1,64 +1,159 @@
 # pit
 
-Object Pascal([Puy](https://github.com/puy-lang/puy))だけで書いた、Git 互換のコマンドライン・ツール。
-リポジトリの形式は Git と同じなので、同じリポジトリを `git` と `pit` で交互に操作できる。
+A Git-compatible command-line tool written entirely in Object Pascal, with [Puy](https://github.com/puy-lang/puy).
+It uses the same repository format as Git, so `git` and `pit` can work on the same repository in turn.
 
-目的は Puy の実用性の検証。結果は [REPORT.md](REPORT.md) にまとめた。
+> [!IMPORTANT]
+> **pit is an experiment, and for everyday work you should use [Git](https://git-scm.com/).**
+> It was written to find out how well Puy serves for a program of this size. It is slower than Git, supports fewer
+> options, and has known differences. If you try it on a repository that matters, make a backup first.
 
-## 使い方
+pit is an independent project. It is not affiliated with or endorsed by the Git project or Software Freedom Conservancy.
 
-[Releases](https://github.com/tokibito/pit/releases) の zip(Linux、macOS、Windows の x64 と arm64)を展開すると、`pit` をそのまま使える。
+## Features
 
-- macOS 版は ad-hoc 署名だけで、Apple の公証を受けていない。ブラウザーでダウンロードしたものは起動を止められるので、
-  展開した所で `xattr -d com.apple.quarantine ./pit` を実行してから使う。
-- Windows 版は署名がなく、SmartScreen の警告が出ることがある。
+- About 110 commands, from `init`, `add` and `commit` to `rebase -i`, `bisect`, `worktree`, `submodule` and `fast-import`
+- `clone`, `fetch` and `push` over HTTP(S), ssh, `git://`, local paths and bundles
+- SHA-1 and SHA-256 repositories, packs, commit-graph, multi-pack-index and reftable
+- Hooks, attributes and filters (such as git-lfs), and OpenPGP and ssh signatures
+- A single executable that needs neither Git nor other libraries. As Git does, it starts the programs you configure,
+  such as editors, hooks, ssh and gpg.
 
-ソースからビルドするには次のようにする(Windows では `install.ps1` を使う)。
+## Installation
+
+Download the zip for your system from [Releases](https://github.com/tokibito/pit/releases), unpack it, and put `pit` in a
+directory on your `PATH`. There are builds for Linux, macOS and Windows, each for x64 and arm64.
+
+| System | Tested in CI | Notes |
+| --- | --- | --- |
+| Linux | x64 | |
+| macOS | arm64 | Not notarized by Apple. If macOS blocks a copy downloaded with a browser, run `xattr -d com.apple.quarantine ./pit`. |
+| Windows | x64 | Not signed, so SmartScreen may warn. Hooks and shell aliases need an `sh`, such as the one of Git for Windows. |
+
+The other builds are compiled but not tested.
+
+## Usage
+
+The arguments are those of `git`:
 
 ```
-curl -fsSL https://github.com/puy-lang/puy/releases/download/v0.4.0/install.sh | PUY_VERSION=0.4.0 sh
-export PATH="$HOME/.puy/bin:$PATH"
-puy build
-dist/linux-x64/pit init demo
+pit init demo
+cd demo
+echo hello > hello.txt
+pit add hello.txt
+pit commit -m "First commit"
+pit log --oneline --graph
 ```
 
-引数は `git` と同じ。約 110 のコマンドに対応する。一覧と、対応しないもの、`git` との違いは REPORT.md にある。
-`git` は要らない。エディター、フック、ssh、gpg などは、`git` と同じく設定に従って呼ぶ。
+pit reads the same configuration files as Git, such as `~/.gitconfig`. Its messages name commands as `git ...`; the same
+arguments work with `pit`.
 
-GitHub の https の URL で認証するには、認証情報ヘルパーを決めておく。`store`(ファイル)と `cache`(メモリー、Windows 以外)は内蔵で、
-OS のもの(`osxkeychain`、`manager` など)も入れてあれば使える。
+To sign in to GitHub over HTTPS, choose a credential helper first. `store` (a plain text file) and `cache` (in memory, not
+on Windows) are built in. Helpers of the system, such as `osxkeychain` and `manager`, work if they are installed.
 
 ```
 pit config --global credential.helper store
 pit clone https://github.com/OWNER/REPO
 ```
 
-動作は Linux(x64)、macOS(arm64)、Windows(x64)で、CI により確かめている。ほかはビルドだけ。Windows でフックやシェルのエイリアスを使うには、
-Git for Windows などの `sh` が要る。
+Pushing to GitHub and cloning private repositories have not been tried against GitHub itself, only against local servers.
 
-## 開発
+## Limitations
+
+Not supported:
+
+- **Commands**: `gui`, `gitk`, `send-email`, `svn`, `p4`, `daemon`, `http-backend`, `filter-branch`, `difftool`, `mergetool`,
+  `fsmonitor` and a few others
+- **Options**: only the main ones of each command. An option that would change the result is refused with `unknown option`,
+  not ignored.
+- **Transport**: the dumb HTTP protocol, `remote-xxx` helpers, signed pushes, `--bundle-uri`, and proxy authentication other
+  than Basic
+- **Formats**: single objects over 2 GiB, file names that are not UTF-8, and writing split or sparse indexes. Pack bitmaps
+  are skipped.
+- **Hooks**: `proc-receive`, `fsmonitor-watchman`, and those of p4 and send-email
+
+## Differences from Git
+
+pit is compared with Git 2.43.0. The results can differ in these cases, among others:
+
+- Merges where a conflict between a file and a symbolic link meets a rename
+- The place of a hunk, when several differences of the same length are possible. The patch is still correct.
+- `rev-list` and `log` that combine excluded commits (`^X`) with paths, in histories whose clocks were wrong
+- `blame --ignore-rev`, `-s subtree` without a path, and the commit that `bisect skip` picks next
+- Messages: long hints and help texts are worded differently, and some are left out. The order of some listings (`fsck`,
+  `name-rev --all`) and the compressed bytes of zip and tar.gz archives differ too.
+
+In a few places pit deliberately does not follow Git 2.43.0, mostly where that would lose files. For example, `mv -k` does
+not delete a file when the target directory is missing, and `tag -s` fails when the ssh signature fails.
+
+The random tests that compare the two programs still find differences now and then, so expect some that are not listed.
+The full list is in the [report](docs/reports/REPORT.md) (in Japanese).
+
+## Performance
+
+pit is fast enough for interactive use in small and medium repositories, but clearly slower than Git. Starting the program
+alone takes about 46 ms, which is most of the time of a short command.
+
+| Operation | git | pit |
+| --- | ---: | ---: |
+| `--version` | 1 ms | 46 ms |
+| `status` | 11 ms | 88 ms |
+| `log --oneline` (10,000 commits) | 41 ms | 387 ms |
+| `diff HEAD~100 HEAD` | 25 ms | 198 ms |
+| `blame` of a file | 45 ms | 2.29 s |
+| `add` of 1 file | 10 ms | 80 ms |
+| `commit` of 1 file | 13 ms | 59 ms |
+| `switch` (about 1,000 files) | 66 ms | 329 ms |
+| `clone` (`file://`) | 1.12 s | 4.64 s |
+| `repack -a -d` | 388 ms | 3.61 s |
+| `fsck` | 474 ms | 4.72 s |
+
+Elapsed time, the best of 3 runs, measured shortly before v0.1.0 with a generated repository of 10,000 commits, 1,000 files
+and a 13 MB pack, on a 4-core Xeon at 2.30 GHz with Linux and Git 2.43.0. More results are in the
+[benchmarks](docs/reports/BENCH.md) (in Japanese).
+
+## Building from source
+
+Install Puy 0.4.0 and build (on Windows, use `install.ps1` of the same release):
+
+```
+curl -fsSL https://github.com/puy-lang/puy/releases/download/v0.4.0/install.sh | PUY_VERSION=0.4.0 sh
+export PATH="$HOME/.puy/bin:$PATH"
+puy build
+dist/linux-x64/pit --version
+```
+
+## Development
+
+The tests run the pit of `dist/` next to `git`, in temporary directories, and compare the results. They need Git 2.43.0.
 
 ```
 puy fmt --check
-puy build && puy test    # テストは dist/linux-x64/pit を動かし、git と結果を比べる
-PIT_TEST_FORMAT=sha256 puy test    # 同じテストを SHA-256 のリポジトリで
-puy run tests/fuzz.pas -- --merges --packs --more --wider 1 20    # 乱数の操作列
+puy build && puy test
+PIT_TEST_FORMAT=sha256 puy test                                   # the same tests with SHA-256 repositories
+puy run tests/fuzz.pas -- --merges --packs --more --wider 1 20    # random operations
 ```
 
-テストには `git`(2.43.0 で確認)が要る。操作はすべて一時ディレクトリの中で行う。
+`.github/workflows/ci.yml` runs the tests on Linux, macOS and Windows for each pull request and each push to `main`.
+Publishing a release on GitHub starts `release.yml`, which tests, builds, and attaches the zip files. The version number is
+in `puy.toml`, `PitVersion` in `src/Pit/Misc.pas` and `Agent` in `src/Pit/Serving.pas`.
 
-PR と `main` への push のたびに `.github/workflows/ci.yml` が 3 つの OS でテストする。GitHub でリリースを公開すると、`release.yml` がテストと
-ビルドを行い、zip をリリースに添付する。版の番号は `puy.toml` と `src/Pit/Misc.pas` の `PitVersion` の 2 か所にある。
+## Reports on Puy
 
-| 文書 | 内容 |
+What was learned about Puy is written down in [docs/reports](docs/reports), in Japanese:
+
+| Document | Contents |
 | --- | --- |
-| [REPORT.md](REPORT.md) | 対応範囲、既知の不一致、Puy の評価 |
-| [FRICTION.md](FRICTION.md) | Puy の不具合、不足、書きにくさ(再現コード付き) |
-| [DECISIONS.md](DECISIONS.md) | 実装の判断 |
-| [BENCH.md](BENCH.md) | `git` との速度の比較 |
-| [PROGRESS.md](PROGRESS.md) | 現在地と次の作業 |
+| [REPORT.md](docs/reports/REPORT.md) | What is supported, the known differences, and an assessment of Puy |
+| [FRICTION.md](docs/reports/FRICTION.md) | Bugs, gaps and rough edges of Puy, with code to reproduce them |
+| [DECISIONS.md](docs/reports/DECISIONS.md) | Decisions made in the implementation |
+| [BENCH.md](docs/reports/BENCH.md) | Speed compared with Git |
+| [PROGRESS.md](docs/reports/PROGRESS.md) | Current state and next steps |
 
-## ライセンス
+## License
 
-MIT([LICENSE](LICENSE))。リリースの zip には、実行ファイルに含まれる Puy のランタイムと第三者のソフトウェアのライセンスを
-`THIRD-PARTY-LICENSES.txt` として入れてある。
+[MIT](LICENSE). The executables contain the runtime of Puy and other third-party software, whose licenses are in
+`THIRD-PARTY-LICENSES.txt` in each release zip.
+
+Git and the Git logo are either registered trademarks or trademarks of Software Freedom Conservancy, Inc., corporate home of
+the Git Project, in the United States and/or other countries.

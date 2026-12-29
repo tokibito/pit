@@ -1275,8 +1275,9 @@ procedure SaveAutoStash(const Repo: TRepo; const Id: TOid);
 begin
   StoreStash(Repo, Id, 'autostash');
   Note(
-    'Autostash exists; creating a new stash entry.'#10'Your changes are safe in the stash.'#10 +
-        'You can run "git stash pop" or "git stash drop" at any time.'
+    'Autostash exists; creating a new stash entry.'#10 +
+        'Your changes are in the stash. Get them back with "git stash pop", or delete'#10 +
+        'them with "git stash drop".'
   );
 end;
 
@@ -1303,8 +1304,9 @@ begin
   end;
   StoreStash(Repo, Id, 'autostash');
   Note(
-    'Applying autostash resulted in conflicts.'#10'Your changes are safe in the stash.'#10 +
-        'You can run "git stash pop" or "git stash drop" at any time.'
+    'Applying autostash resulted in conflicts.'#10 +
+        'Your changes are in the stash. Get them back with "git stash pop", or delete'#10 +
+        'them with "git stash drop".'
   );
 end;
 

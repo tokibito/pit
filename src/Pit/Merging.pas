@@ -595,8 +595,8 @@ begin
     var Hint := '';
     if Mode = TCleanup.Scissors then
       Hint := ScissorsText(Comment) + NewLine;
-    Hint := Hint + 'Please enter a commit message to explain why this merge is necessary,'#10 +
-        'especially if it merges an updated upstream into a topic branch.'#10#10;
+    Hint := Hint + 'Write a commit message that tells what this merge is for, above all when'#10 +
+        'it brings a newer upstream into a topic branch.'#10#10;
     if Mode = TCleanup.Scissors then
       Hint := Hint + 'An empty message aborts the commit.'#10
     else
@@ -1309,8 +1309,8 @@ begin
   if TIndex.Create(Repo.IndexPath, Repo.WorkTree).HasConflicts then
     raise EPit.CreateError(
       'Merging is not possible because you have unmerged files.'#10 +
-          'hint: Fix them up in the work tree, and then use ''git add/rm <file>'''#10 +
-          'hint: as appropriate to mark resolution and make a commit.'#10 +
+          'hint: Resolve the conflicts in the files, tell about each one with'#10 +
+          'hint: ''git add <file>'' or ''git rm <file>'', and commit the result.'#10 +
           'fatal: Exiting because of an unresolved conflict.',
       128
     );
@@ -1868,9 +1868,9 @@ begin
       Status.ShowLong(False);
       if Options.Action = TPickAction.Pick then
         Note(
-          'The previous cherry-pick is now empty, possibly due to conflict resolution.'#10 +
-              'If you wish to commit it anyway, use:'#10#10'    git commit --allow-empty'#10#10 +
-              'Otherwise, please use ''git cherry-pick --skip'''
+          'Nothing is left of this commit, maybe because of how conflicts were resolved.'#10 +
+              'To keep it as an empty commit, use:'#10#10'    git commit --allow-empty'#10#10 +
+              'To leave it out, use ''git cherry-pick --skip'''
         );
       Exit(1);
     end;
@@ -2029,8 +2029,8 @@ begin
   if TIndex.Create(Repo.IndexPath, Repo.WorkTree).HasConflicts then
     raise EPit.CreateError(
       Doing + ' is not possible because you have unmerged files.'#10 +
-          'hint: Fix them up in the work tree, and then use ''git add/rm <file>'''#10 +
-          'hint: as appropriate to mark resolution and make a commit.'#10 +
+          'hint: Resolve the conflicts in the files, tell about each one with'#10 +
+          'hint: ''git add <file>'' or ''git rm <file>'', and commit the result.'#10 +
           'fatal: ' + WordOf(Action) + ' failed',
       128
     );

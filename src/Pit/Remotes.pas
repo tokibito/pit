@@ -2081,13 +2081,12 @@ begin
     else
     begin
       Note(
-        'error: The destination you provided is not a full refname (i.e.,'#10 +
-            'starting with "refs/"). We tried to guess what you meant by:'#10#10 +
-            '- Looking for a ref that matches ''' + Target + ''' on the remote side.'#10 +
-            '- Checking if the <src> being pushed (''' + Spec.Source + ''')'#10 +
-            '  is a ref in "refs/{heads,tags}/". If so we add a corresponding'#10 +
-            '  refs/{heads,tags}/ prefix on the remote side.'#10#10 +
-            'Neither worked, so we gave up. You must fully qualify the ref.'
+        'error: The destination ''' + Target + ''' is not a full refname (one that starts'#10 +
+            'with "refs/"), and its full name is not clear:'#10#10 +
+            '- The remote side has no ref that matches it.'#10 +
+            '- The source ''' + Spec.Source + ''' is neither a branch nor a tag, which would'#10 +
+            '  have told the kind of the new ref.'#10#10 +
+            'Write the destination in full.'
       );
       var Kind: TObjectKind;
       var Size: Integer;
@@ -2095,21 +2094,19 @@ begin
         case Kind of
           TObjectKind.Commit:
             Note(
-              'hint: The <src> part of the refspec is a commit object.'#10 +
-                  'hint: Did you mean to create a new branch by pushing to'#10'hint: ''' +
-                  Spec.Source + ':refs/heads/' + Target + '''?'
+              'hint: The source is a commit. This would make a new branch of it:'#10'hint: ''' +
+                  Spec.Source + ':refs/heads/' + Target + ''''
             );
           TObjectKind.Tag:
             Note(
-              'hint: The <src> part of the refspec is a tag object.'#10 +
-                  'hint: Did you mean to create a new tag by pushing to'#10'hint: ''' +
-                  Spec.Source + ':refs/tags/' + Target + '''?'
+              'hint: The source is a tag object. This would make a new tag of it:'#10'hint: ''' +
+                  Spec.Source + ':refs/tags/' + Target + ''''
             );
           TObjectKind.Tree, TObjectKind.Blob:
             Note(
-              'hint: The <src> part of the refspec is a ' + KindNames[Kind] +
-                  ' object.'#10'hint: Did you mean to tag a new ' + KindNames[Kind] +
-                  ' by pushing to'#10'hint: ''' + Spec.Source + ':refs/tags/' + Target + '''?'
+              'hint: The source is a ' + KindNames[Kind] +
+                  '. This would make a new tag of it:'#10'hint: ''' + Spec.Source + ':refs/tags/' +
+                  Target + ''''
             );
         end;
       Fail('');
@@ -2520,32 +2517,26 @@ begin
       end;
   var Text := '';
   if IsCurrent then
-    Text := 'Updates were rejected because the tip of your current branch is behind'#10 +
-        'its remote counterpart. If you want to integrate the remote changes,'#10 +
-        'use ''git pull'' before pushing again.'#10 +
-        'See the ''Note about fast-forwards'' in ''git push --help'' for details.'
+    Text := 'Updates were rejected because the remote branch has commits that your'#10 +
+        'current branch lacks. Bring them in first, for example with ''git pull'','#10 +
+        'and push again. ''git push --help'' explains fast-forwards.'
   else if IsOther then
-    Text := 'Updates were rejected because a pushed branch tip is behind its remote'#10 +
-        'counterpart. If you want to integrate the remote changes, use ''git pull'''#10 +
-        'before pushing again.'#10 +
-        'See the ''Note about fast-forwards'' in ''git push --help'' for details.'
+    Text := 'Updates were rejected because the remote has commits that one of the'#10 +
+        'pushed branches lacks. Switch to that branch, bring them in with'#10 +
+        '''git pull'', and push again. ''git push --help'' explains fast-forwards.'
   else if Exists then
     Text := 'Updates were rejected because the tag already exists in the remote.'
   else if FetchFirst then
-    Text := 'Updates were rejected because the remote contains work that you do not'#10 +
-        'have locally. This is usually caused by another repository pushing to'#10 +
-        'the same ref. If you want to integrate the remote changes, use'#10 +
-        '''git pull'' before pushing again.'#10 +
-        'See the ''Note about fast-forwards'' in ''git push --help'' for details.'
+    Text := 'Updates were rejected because the remote ref points at something that is'#10 +
+        'not in this repository yet; most likely someone else has pushed.'#10 +
+        'Get it with ''git pull'' (or ''git fetch'') and push again.'
   else if NeedsForce then
-    Text := 'You cannot update a remote ref that points at a non-commit object,'#10 +
-        'or update a remote ref to make it point at a non-commit object,'#10 +
-        'without using the ''--force'' option.'
+    Text := 'Only ''--force'' can replace a remote ref when the old or the new object'#10 +
+        'is not a commit.'
   else if IsStale then
-    Text := 'Updates were rejected because the tip of the remote-tracking branch has'#10 +
-        'been updated since the last checkout. If you want to integrate the'#10 +
-        'remote changes, use ''git pull'' before pushing again.'#10 +
-        'See the ''Note about fast-forwards'' in ''git push --help'' for details.';
+    Text := 'Updates were rejected because the remote-tracking branch has moved since'#10 +
+        'you last had it checked out. Look at what is new there, bring it in with'#10 +
+        '''git pull'', and push again.';
   if Text <> '' then
     for var Line in Text.Split([NewLine]) do
       Note('hint: ' + Line);
@@ -2714,8 +2705,8 @@ begin
   if Branch = '' then
     raise EPit.Create(
       'You are not currently on a branch.'#10 +
-          'To push the history leading to the current (detached HEAD)'#10 +
-          'state now, use'#10#10'    git push ' + RemoteName + ' HEAD:<name-of-remote-branch>'#10
+          'To push the commits of the detached HEAD, name a branch of the remote:'#10#10 +
+          '    git push ' + RemoteName + ' HEAD:<name-of-remote-branch>'#10
     );
   var Short := ShortRefName(Branch);
   // Pushing to another remote than one fetches from
@@ -2736,9 +2727,8 @@ begin
   end;
   if IsTriangular then
     raise EPit.CreateFmt(
-      'You are pushing to remote ''%s'', which is not the upstream of'#10 +
-          'your current branch ''%s'', without telling me what to push'#10 +
-          'to update which remote branch.',
+      'The remote ''%s'' is not the upstream of your current branch ''%s'','#10 +
+          'so name what to push and the remote branch to update.',
       [RemoteName, Short]
     );
   if Upstream = '' then
@@ -2752,10 +2742,9 @@ begin
     end;
     raise EPit.Create(
       'The current branch ' + Short + ' has no upstream branch.'#10 +
-          'To push the current branch and set the remote as upstream, use'#10#10 +
+          'This pushes it and makes the remote branch its upstream:'#10#10 +
           '    git push --set-upstream ' + RemoteName + ' ' + Short + #10#10 +
-          'To have this happen automatically for branches without a tracking'#10 +
-          'upstream, see ''push.autoSetupRemote'' in ''git help config''.'#10
+          'The setting push.autoSetupRemote does so for every new branch.'#10
     );
   end;
   if Length(Merges) > 1 then
@@ -2766,15 +2755,13 @@ begin
   if (Mode = 'simple') and (Upstream <> Branch) then
     raise EPit.Create(
       'The upstream branch of your current branch does not match'#10 +
-          'the name of your current branch.  To push to the upstream branch'#10 +
-          'on the remote, use'#10#10'    git push ' + RemoteName + ' HEAD:' +
+          'the name of your current branch.  Say which of the two to push to.'#10 +
+          'The upstream branch:'#10#10'    git push ' + RemoteName + ' HEAD:' +
           ShortRefName(Upstream) + #10#10 +
-          'To push to the branch of the same name on the remote, use'#10#10'    git push ' +
-          RemoteName + ' HEAD'#10#10 +
-          'To choose either option permanently, see push.default in ''git help config''.'#10#10 +
-          'To avoid automatically configuring an upstream branch when its name'#10 +
-          'won''t match the local branch, see option ''simple'' of branch.autoSetupMerge'#10 +
-          'in ''git help config''.'#10
+          'The branch with the same name:'#10#10'    git push ' + RemoteName + ' HEAD'#10#10 +
+          'The setting push.default makes the choice for good. With'#10 +
+          'branch.autoSetupMerge=simple, new branches only get an upstream of the'#10 +
+          'same name.'#10
     );
   Result := [TRefSpec.Parse(Branch + ':' + Upstream)];
 end;
@@ -2806,9 +2793,8 @@ begin
       (Length(RemoteNames(Repo.Config)) = 0) then
     raise EPit.Create(
       'No configured push destination.'#10 +
-          'Either specify the URL from the command-line or configure a remote repository using'#10 +
-          #10'    git remote add <name> <url>'#10#10 +
-          'and then push using the remote name'#10#10'    git push <name>'#10
+          'Name a URL on the command line, or add a remote and push to it:'#10#10 +
+          '    git remote add <name> <url>'#10'    git push <name>'#10
     );
   Options.Force := Args.Has('force');
   Options.Delete := Args.Has('delete');

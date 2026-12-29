@@ -69,11 +69,11 @@ function RunResetPatch(
 function ReadAnswer(out Line: string): Boolean;
 
 const
-  ChoiceHelp = 'Prompt help:'#10'1          - select a single item'#10 +
-      '3-5        - select a range of items'#10'2-3,6-9    - select multiple ranges'#10 +
-      'foo        - select item based on unique prefix'#10 +
-      '-...       - unselect specified items'#10'*          - choose all items'#10 +
-      '           - (empty) finish selecting'#10;
+  ChoiceHelp = 'Prompt help:'#10'1          - the item with this number'#10 +
+      '3-5        - the items from 3 to 5'#10'2-3,6-9    - several ranges'#10 +
+      'foo        - the only item that starts with this'#10 +
+      '-...       - take these out of the choice'#10'*          - all items'#10 +
+      '           - (empty) done'#10;
 
 // Changes what is chosen from a list by an answer such as `1-3 5 -2` or `*`. Returns whether it
 // was all of them. Refuse gets the words that name nothing.
@@ -825,12 +825,10 @@ begin
   var Text := '# Manual hunk edit mode -- see bottom for a quick guide.'#10 + Hunk.Text +
       '# ---'#10'# To remove ''' + Gone + ''' lines, make them '' '' lines (context).'#10 +
       '# To remove ''' + Added + ''' lines, delete them.'#10 +
-      '# Lines starting with # will be removed.'#10 +
-      '# If the patch applies cleanly, the edited hunk will immediately be marked for ' +
-      Words.Marked + '.'#10 +
-      '# If it does not apply cleanly, you will be given an opportunity to'#10 +
-      '# edit again.  If all lines of the hunk are removed, then the edit is'#10 +
-      '# aborted and the hunk is left unchanged.'#10;
+      '# Lines that start with # are left out.'#10 +
+      '# A hunk that applies is marked for ' + Words.Marked + ' at once.'#10 +
+      '# Otherwise you can go on editing it. Delete all of its lines to give up'#10 +
+      '# and keep the hunk as it was.'#10;
   var From := Patch.Old;
   if Words.Reversed then
     From := Patch.New;
@@ -1992,9 +1990,9 @@ begin
     if Line = '?' then
     begin
       Emit(
-        'Prompt help:'#10'1          - select a numbered item'#10 +
-            'foo        - select item based on unique prefix'#10 +
-            '           - (empty) select nothing'#10
+        'Prompt help:'#10'1          - the item with this number'#10 +
+            'foo        - the only item that starts with this'#10 +
+            '           - (empty) nothing'#10
       );
       Continue;
     end;
@@ -2013,12 +2011,12 @@ begin
       6: Break;
       7:
         Emit(
-          'status        - show paths with changes'#10 +
-              'update        - add working tree state to the staged set of changes'#10 +
-              'revert        - revert staged set of changes back to the HEAD version'#10 +
-              'patch         - pick hunks and update selectively'#10 +
-              'diff          - view diff between HEAD and index'#10 +
-              'add untracked - add contents of untracked files to the staged set of changes'#10
+          'status        - list the changed paths'#10 +
+              'update        - stage whole files'#10 +
+              'revert        - unstage whole files'#10 +
+              'patch         - choose the hunks to stage'#10 +
+              'diff          - show what is staged'#10 +
+              'add untracked - stage files that are not tracked yet'#10
         );
     else
       FPainter.Error('Huh (' + Line + ')?');

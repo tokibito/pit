@@ -104,7 +104,7 @@ type
   end;
 
 const
-  Agent = 'pit/0.1.0';
+  Agent = 'pit/0.1.1';
   // `--unshallow`
   InfiniteDepth = 2147483647;
 
@@ -988,17 +988,13 @@ begin
       var Setting: string;
       if not FRepo.Config.TryGet('receive.denycurrentbranch', Setting) then
         Tell(
-          'error: By default, updating the current branch in a non-bare repository'#10 +
-              'is denied, because it will make the index and work tree inconsistent'#10 +
-              'with what you pushed, and will require ''git reset --hard'' to match'#10 +
-              'the work tree to HEAD.'#10#10 +
-              'You can set the ''receive.denyCurrentBranch'' configuration variable'#10 +
-              'to ''ignore'' or ''warn'' in the remote repository to allow pushing into'#10 +
-              'its current branch; however, this is not recommended unless you'#10 +
-              'arranged to update its work tree to match what you pushed in some'#10 +
-              'other way.'#10#10 +
-              'To squelch this message and still keep the default behaviour, set'#10 +
-              '''receive.denyCurrentBranch'' configuration variable to ''refuse''.'
+          'error: This is the current branch of a repository with a work tree. A push'#10 +
+              'would move the branch but not the files and the index, which would then'#10 +
+              'look like changes that undo the push.'#10#10 +
+              'The setting receive.denyCurrentBranch of the remote repository decides'#10 +
+              'about this: ''ignore'' and ''warn'' allow such a push, after which the work'#10 +
+              'tree has to be brought up to date there, and ''refuse'' denies it without'#10 +
+              'this message.'
         );
       Exit('branch is currently checked out');
     end;

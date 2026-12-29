@@ -527,7 +527,7 @@ begin
   if not Trusted then
     raise EPit.CreateFmt(
       'detected dubious ownership in repository at ''%s'''#10 +
-          'To add an exception for this directory, call:'#10#10 +
+          'If you trust its owner, allow it with:'#10#10 +
           #9'git config --global --add safe.directory %s',
       [Shown, Shown]
     );

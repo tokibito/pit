@@ -66,7 +66,7 @@ end;
 
 { Small streams }
 
-// The streams of the library take about 20 microseconds to set up (FRICTION.md F-05), which is more than
+// The streams of the library take about 20 microseconds to set up (docs/reports/FRICTION.md F-05), which is more than
 // everything else that is done with a small delta. Most of them only have blocks without
 // compression or with the fixed codes of RFC 1951, 3.2.6, which need no setup: those are read here.
 

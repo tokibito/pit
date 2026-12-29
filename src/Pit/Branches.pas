@@ -381,15 +381,13 @@ begin
       Repo.Config.GetBool('advice.detachedhead', True) then
     Note(
       'Note: switching to ''' + Name + '''.'#10#10 +
-          'You are in ''detached HEAD'' state. You can look around, make experimental'#10 +
-          'changes and commit them, and you can discard any commits you make in this'#10 +
-          'state without impacting any branches by switching back to a branch.'#10#10 +
-          'If you want to create a new branch to retain commits you create, you may'#10 +
-          'do so (now or later) by using -c with the switch command. Example:'#10#10 +
+          'HEAD is now detached: it names a commit, not a branch. You can look around'#10 +
+          'and also commit, but no branch will have the new commits, and they are lost'#10 +
+          'from sight once you switch away.'#10#10 +
+          'To keep them, make a branch here at any time before that:'#10#10 +
           '  git switch -c <new-branch-name>'#10#10 +
-          'Or undo this operation with:'#10#10 +
-          '  git switch -'#10#10 +
-          'Turn off this advice by setting config variable advice.detachedHead to false'#10
+          'To go back to where you were:'#10#10'  git switch -'#10#10 +
+          'The setting advice.detachedHead=false turns this message off.'#10
     );
   if Full = '' then
     Note(

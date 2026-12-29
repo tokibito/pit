@@ -787,8 +787,8 @@ begin
     Note('Stopped at ' + FRepo.Objects.Abbreviate(Commit.Id) + '...  ' + Item.Text);
   end;
   Note(
-    'You can amend the commit now, with'#10#10'  git commit --amend '#10#10 +
-        'Once you are satisfied with your changes, run'#10#10'  git rebase --continue'
+    'Change the commit with'#10#10'  git commit --amend '#10#10 +
+        'and when it is as you want it, go on with'#10#10'  git rebase --continue'
   );
   Result := 0;
 end;
@@ -803,11 +803,10 @@ begin
   var Short := Repo.Objects.Abbreviate(Commit.Id);
   Note(
     'error: could not apply ' + Short + '... ' + Commit.Subject + NewLine +
-        'hint: Resolve all conflicts manually, mark them as resolved with'#10 +
-        'hint: "git add/rm <conflicted_files>", then run "git rebase --continue".'#10 +
-        'hint: You can instead skip this commit: run "git rebase --skip".'#10 +
-        'hint: To abort and get back to the state before "git rebase", run ' +
-        '"git rebase --abort".'
+        'hint: Edit the files with conflicts, tell about each one with "git add" or'#10 +
+        'hint: "git rm", and go on with "git rebase --continue".'#10 +
+        'hint: "git rebase --skip" leaves this commit out.'#10 +
+        'hint: "git rebase --abort" undoes the whole rebase.'
   );
   RememberConflicts(Repo, AutoUpdate);
   Note('Could not apply ' + Short + '... ' + Subject);
@@ -911,9 +910,9 @@ begin
       SaveStop(Commit, Load('message-squash'));
       Save('amend', Head.ToHex + NewLine);
       Note(
-        'You asked to amend the most recent commit, but doing so would make'#10 +
-            'it empty. You can repeat your command with --allow-empty, or you can'#10 +
-            'remove the commit entirely with "git reset HEAD^".'
+        'Nothing would be left of the most recent commit after this amend.'#10 +
+            'Use --allow-empty to keep it as an empty commit, or drop it with'#10 +
+            '"git reset HEAD^".'
       );
       var Status := TStatus.Create(FRepo, nil, True, TUntrackedMode.Normal, False);
       // Compared with what would be left of the commit
@@ -975,9 +974,9 @@ begin
         WriteText(FRepo.GitPath('MERGE_MSG'), Commit.Message);
         FRepo.Refs.SetDirect('CHERRY_PICK_HEAD', Commit.Id);
         Note(
-          'The previous cherry-pick is now empty, possibly due to conflict resolution.'#10 +
-              'If you wish to commit it anyway, use:'#10#10'    git commit --allow-empty'#10#10 +
-              'Otherwise, please use ''git rebase --skip'''
+          'Nothing is left of this commit, maybe because of how conflicts were resolved.'#10 +
+              'To keep it as an empty commit, use:'#10#10'    git commit --allow-empty'#10#10 +
+              'To leave it out, use ''git rebase --skip'''
         );
         var Text := Capture(
           procedure
@@ -1043,8 +1042,8 @@ begin
   else if IsDirty then
   begin
     Advice := 'warning: execution succeeded: ' + Item.Text + NewLine +
-        'but left changes to the index and/or the working tree.'#10 +
-        'Commit or stash your changes, and then run'#10#10'  git rebase --continue'#10#10;
+        'It has changed files or the index, though.'#10 +
+        'Commit or stash that, and go on with'#10#10'  git rebase --continue'#10#10;
     Result := 1;
   end;
   if Advice <> '' then
@@ -1497,10 +1496,9 @@ begin
   begin
     Note(
       'error: you have staged changes in your working tree'#10 +
-          'If these changes are meant to be squashed into the previous commit, run:'#10#10 +
-          '  git commit --amend '#10#10'If they are meant to go into a new commit, run:'#10#10 +
-          '  git commit '#10#10'In both cases, once you''re done, continue with:'#10#10 +
-          '  git rebase --continue'#10
+          'Commit them before the rebase goes on, either into the previous commit:'#10#10 +
+          '  git commit --amend '#10#10'or as a new one:'#10#10'  git commit '#10#10 +
+          'and then run:'#10#10'  git rebase --continue'#10
     );
     Exit(False);
   end;
@@ -1678,8 +1676,8 @@ begin
 end;
 
 const
-  FixAdvice = 'You can fix this with ''git rebase --edit-todo'' and then run ' +
-      '''git rebase --continue''.'#10'Or you can abort the rebase with ''git rebase --abort''.';
+  FixAdvice = 'Correct the list with ''git rebase --edit-todo'' and go on with ' +
+      '''git rebase --continue'','#10'or give up with ''git rebase --abort''.';
 
 // Tells about mistakes in a list. Returns False when the rebase cannot go on with it
 function CheckTodo(
@@ -1712,9 +1710,9 @@ begin
     Text := Text + ' - ' + Repo.Objects.Abbreviate(Item.Id) + ' ' +
         Repo.Objects.ReadCommit(Item.Id).Subject + NewLine;
   Note(
-    Text + 'To avoid this message, use "drop" to explicitly remove a commit.'#10#10 +
-        'Use ''git config rebase.missingCommitsCheck'' to change the level of warnings.'#10 +
-        'The possible behaviours are: ignore, warn, error.'#10#10 + FixAdvice
+    Text + 'Mark commits with "drop" when they are meant to go.'#10#10 +
+        'The setting rebase.missingCommitsCheck decides what happens without that:'#10 +
+        'ignore, warn or error.'#10#10 + FixAdvice
   );
   Result := Level <> 'error';
 end;
@@ -1772,12 +1770,10 @@ begin
   if Folder.StartsWith(Repo.WorkTree + '/') then
     Folder := Folder.Substring(Length(Repo.WorkTree) + 1);
   raise EPit.Create(
-    'It seems that there is already a rebase-merge directory, and'#10 +
-        'I wonder if you are in the middle of another rebase.  If that is the'#10 +
-        'case, please try'#10#9'git rebase (--continue | --abort | --skip)'#10 +
-        'If that is not the case, please'#10#9'rm -fr "' + Folder + '"'#10 +
-        'and run me again.  I am stopping in case you still have something'#10 +
-        'valuable there.'#10
+    'There is already a rebase-merge directory, so another rebase seems to be'#10 +
+        'under way. Finish that one first:'#10#9'git rebase (--continue | --abort | --skip)'#10 +
+        'If there is none, the directory is a leftover, which can be deleted once'#10 +
+        'nothing in it is needed:'#10#9'rm -fr "' + Folder + '"'#10
   );
 end;
 

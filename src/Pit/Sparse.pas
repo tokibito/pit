@@ -341,13 +341,11 @@ begin
   Result := Length(FRefused) > 0;
   if Result then
     Note(
-      'The following paths and/or pathspecs matched paths that exist'#10 +
-          'outside of your sparse-checkout definition, so will not be'#10 +
-          'updated in the index:'#10 + string.Join(NewLine, FRefused) + #10 +
-          'hint: If you intend to update such entries, try one of the following:'#10 +
-          'hint: * Use the --sparse option.'#10 +
-          'hint: * Disable or modify the sparsity rules.'#10 +
-          'hint: Disable this message with "git config advice.updateSparsePath false"'
+      'These paths and pathspecs only match files outside of the sparse checkout,'#10 +
+          'which stay as they are in the index:'#10 + string.Join(NewLine, FRefused) + #10 +
+          'hint: To change them anyway, use the option --sparse, or widen the sparse'#10 +
+          'hint: checkout.'#10 +
+          'hint: "git config advice.updateSparsePath false" turns this message off.'
     );
 end;
 

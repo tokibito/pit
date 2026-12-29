@@ -6,7 +6,7 @@ unit Pit.Misc;
 interface
 
 const
-  PitVersion = '0.1.0';
+  PitVersion = '0.1.1';
 
 procedure RegisterMisc;
 

@@ -487,12 +487,13 @@ begin
       end;
       5:
         Emit(
-          'clean               - start cleaning'#10 +
-              'filter by pattern   - exclude items from deletion'#10 +
-              'select by numbers   - select items to be deleted by numbers'#10 +
-              'ask each            - confirm each deletion (like "rm -i")'#10 +
-              'quit                - stop cleaning'#10'help                - this screen'#10 +
-              '?                   - help for prompt selection'#10
+          'clean               - delete what is listed'#10 +
+              'filter by pattern   - keep the items that match a pattern'#10 +
+              'select by numbers   - choose the items to delete from a list'#10 +
+              'ask each            - decide about one item after the other'#10 +
+              'quit                - leave without deleting'#10 +
+              'help                - show this list'#10 +
+              '?                   - show how to choose from a list'#10
         );
     else
       EmitLine('Huh (' + Line + ')?');

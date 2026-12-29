@@ -340,10 +340,10 @@ begin
     begin
       if Repo.Config.GetBool('advice.submodulealternateerrorstrategydie', True) then
         Note(
-          'hint: An alternate computed from a superproject''s alternate is invalid.'#10 +
-              'hint: To allow Git to clone without an alternate in such a case, set'#10 +
-              'hint: submodule.alternateErrorStrategy to ''info'' or, equivalently, clone with'#10 +
-              'hint: ''--reference-if-able'' instead of ''--reference''.'
+          'hint: The superproject has an alternate, but the one derived from it for this'#10 +
+              'hint: submodule is not usable. To clone without it, use ''--reference-if-able'''#10 +
+              'hint: in place of ''--reference'', or set submodule.alternateErrorStrategy to'#10 +
+              'hint: ''info''.'
         );
       raise EPit.CreateFmt(
         'submodule ''%s'' cannot add alternate: path ''%s'' does not exist',
@@ -492,10 +492,9 @@ begin
           Text := Text + #10'  ' + Remote + #9 + Inner.Get('remote.' + Remote + '.url');
         Note(Text);
         raise EPit.Create(
-          'If you want to reuse this local git directory instead of cloning again from'#10'  ' +
-              Url + #10'use the ''--force'' option. If the local git directory is not the ' +
-              'correct repo'#10'or you are unsure what this means choose another name with ' +
-              'the ''--name'' option.'
+          'Use ''--force'' to take this local git directory again instead of cloning from'#10'  ' +
+              Url + #10'If it belongs to another repository, or if in doubt, choose another ' +
+              'name for the submodule with ''--name''.'
         );
       end;
       if not Quiet then
@@ -1652,10 +1651,10 @@ begin
   if Mode = 'check' then
   begin
     Note(
-      'The following submodule paths contain changes that can'#10'not be found on any remote:'#10 +
-          '  ' + string.Join(#10'  ', Missing) +
-          #10#10'Please try'#10#10#9'git push --recurse-submodules=on-demand'#10#10 +
-          'or cd to the path and use'#10#10#9'git push'#10#10'to push them to a remote.'#10
+      'These submodules have commits that no remote has:'#10'  ' + string.Join(#10'  ', Missing) +
+          #10#10'Push them together with the superproject:'#10#10#9 +
+          'git push --recurse-submodules=on-demand'#10#10 +
+          'or run this in each of the directories first:'#10#10#9'git push'#10
     );
     raise EPit.Create('Aborting.');
   end;

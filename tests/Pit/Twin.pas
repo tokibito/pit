@@ -110,6 +110,7 @@ begin
     if Line <> '' then
       Result := Result + Line + #10;
   end;
+  Result := WithoutAdvice(Result);
 end;
 
 procedure TTwin.Compare(const What, Left, Right: string);
@@ -326,8 +327,8 @@ begin
   if IsExact then
     Compare(
       'output of `' + Line + '`',
-      Results[0].Output.Replace(FBox.PathOf('g'), 'ROOT'),
-      Results[1].Output.Replace(FBox.PathOf('p'), 'ROOT')
+      WithoutAdvice(Results[0].Output.Replace(FBox.PathOf('g'), 'ROOT')),
+      WithoutAdvice(Results[1].Output.Replace(FBox.PathOf('p'), 'ROOT'))
     );
   Compare('files after `' + Line + '`', Contents('g'), Contents('p'));
 end;

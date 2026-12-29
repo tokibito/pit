@@ -667,18 +667,17 @@ begin
     else
     begin
       EmitLine(
-        'No changes - did you forget to use ''git add''?'#10 +
-            'If there is nothing left to stage, chances are that something else'#10 +
-            'already introduced the same changes; you might want to skip this patch.'
+        'No changes - is a ''git add'' missing?'#10 +
+            'If there is nothing to add, the branch may have these changes already.'#10 +
+            'In that case, leave the patch out with ''git am --skip''.'
       );
       StopHere;
     end;
   if Index.HasConflicts then
   begin
     EmitLine(
-      'You still have unmerged paths in your index.'#10 +
-          'You should ''git add'' each file with resolved conflicts to mark them as such.'#10 +
-          'You might run `git rm` on a file to accept "deleted by them" for it.'
+      'There are still files with conflicts in your index.'#10 +
+          'Use ''git add'' on each one that is resolved, or ''git rm'' if the file is to go.'
     );
     StopHere;
   end;

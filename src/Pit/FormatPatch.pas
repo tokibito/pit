@@ -432,9 +432,9 @@ begin
     var Tip: TOid;
     if (Upstream = '') or not Repo.Refs.TryRead(Upstream, Tip) then
       raise EPit.Create(
-        'failed to get upstream, if you want to record base commit automatically,'#10 +
-            'please use git branch --set-upstream-to to track a remote branch.'#10 +
-            'Or you could specify base commit by --base=<base-commit-id> manually'
+        'failed to get upstream, which an automatic base commit needs.'#10 +
+            'Set one with ''git branch --set-upstream-to'', or name the base with'#10 +
+            '--base=<base-commit-id>.'
       );
     var Bases := MergeBases(Repo.Objects, Repo.HeadCommit, Tip);
     if Length(Bases) <> 1 then

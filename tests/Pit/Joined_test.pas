@@ -218,7 +218,7 @@ begin
   var Seen: TArray<string> := [];
   for var Side in Names do
     Seen := Seen + [Pair.Sandbox.ReadFile(Side + '-seen')];
-  if Seen[0] <> Seen[1] then
+  if WithoutAdvice(Seen[0]) <> WithoutAdvice(Seen[1]) then
     raise EMismatch.Create(
       'other texts in the editor of ' + Line + ':'#10 + Seen[0] + #10'and'#10 + Seen[1]
     );
