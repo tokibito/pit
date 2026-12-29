@@ -84,7 +84,8 @@ pit is compared with Git 2.43.0. The results can differ in these cases, among ot
   `name-rev --all`) and the compressed bytes of zip and tar.gz archives differ too.
 
 In a few places pit deliberately does not follow Git 2.43.0, mostly where that would lose files. For example, `mv -k` does
-not delete a file when the target directory is missing, and `tag -s` fails when the ssh signature fails.
+not delete a file when the target directory is missing, and `tag -s` fails when the ssh signature fails. It also warns when
+`http.sslVerify` or `GIT_SSL_NO_VERIFY` has turned off the verification of TLS certificates, where Git says nothing.
 
 The random tests that compare the two programs still find differences now and then, so expect some that are not listed.
 The full list is in the [report](docs/reports/REPORT.md) (in Japanese).

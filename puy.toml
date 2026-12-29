@@ -4,3 +4,7 @@ version = "0.1.1"
 license = "MIT"
 edition = "2027"
 toolchain = "0.4.0"
+
+[runtime]
+# pit says it in one line of its own (`WarnUnverified` in src/Pit/Transport.pas)
+runtime-warnings = "tls-verification-disabled=off"

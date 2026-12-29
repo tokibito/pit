@@ -166,6 +166,10 @@ const
   Unreadable = 'Could not read from remote repository.'#10#10 +
       'Please make sure you have the correct access rights'#10'and the repository exists.';
 
+var
+  // Those that WarnUnverified has named
+  UnverifiedHosts: TArray<string>;
+
 function DefaultOptions: TRemoteOptions;
 begin
   Result := Default(TRemoteOptions);
@@ -677,7 +681,11 @@ type
     FAskedVersion: Integer;
     // Whether `Authorization` of http.extraHeader may be sent
     FIsOriginal: Boolean;
+    // Which setting turns off the verification of certificates; empty when they are verified
+    FUnverifiedBy: string;
     procedure Configure;
+    // Says once for each host that anyone could answer in its place
+    procedure WarnUnverified;
     procedure UsePassword;
     function ReadNetrc: Boolean;
     function Send(
@@ -874,8 +882,12 @@ begin
   if HttpValue(FConfig, FBase, 'pinnedpubkey') <> '' then
     raise EPit.Create('http.pinnedPubkey is not supported');
   var Tls := FClient.TlsOptions;
-  if HasEnvVar('GIT_SSL_NO_VERIFY') or not HttpBool(FConfig, FBase, 'sslverify', True) then
-    Tls.DangerousAcceptAnyCertificate := True;
+  FUnverifiedBy := '';
+  if HasEnvVar('GIT_SSL_NO_VERIFY') then
+    FUnverifiedBy := 'GIT_SSL_NO_VERIFY is set'
+  else if not HttpBool(FConfig, FBase, 'sslverify', True) then
+    FUnverifiedBy := 'http.sslVerify is false';
+  Tls.DangerousAcceptAnyCertificate := FUnverifiedBy <> '';
   var Certificates := '';
   var Path := EnvVar('GIT_SSL_CAINFO');
   if Path = '' then
@@ -957,6 +969,21 @@ begin
           [Parsed]
         );
     end;
+end;
+
+procedure THttpRemote.WarnUnverified;
+begin
+  var Target: TUrl;
+  if (FUnverifiedBy = '') or not TUrl.TryParse(FBase, Target) or (Target.Scheme <> 'https') or
+      TArray.Contains<string>(UnverifiedHosts, Target.Host) then
+    Exit;
+  UnverifiedHosts := UnverifiedHosts + [Target.Host];
+  Note(
+    Format(
+      'warning: TLS certificate verification is disabled for %s (%s)',
+      [Target.Host, FUnverifiedBy]
+    )
+  );
 end;
 
 function THttpRemote.IsStateless: Boolean;
@@ -1058,6 +1085,7 @@ begin
     end;
     if (FAuthorization <> '') and not HasOwnAuthorization then
       Headers.Add('Authorization', FAuthorization);
+    WarnUnverified;
     var Response: IHTTPResponse;
     try
       var Source: TStream := nil;
