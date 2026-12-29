@@ -43,6 +43,8 @@ procedure AppendText(const Path, Contents: string);
 procedure MakeDirectories(const Path: string);
 procedure RemoveFile(const Path: string);
 procedure RemoveTree(const Path: string);
+// For files whose name tells their contents
+procedure SetReadOnly(const Path: string);
 // Removes a directory that has only directories in it; raises an exception otherwise
 procedure RemoveEmptyTree(const Path: string);
 // Removes Directory and its parents as long as they are empty, up to but without Top
@@ -77,6 +79,7 @@ type
 implementation
 
 uses
+  Pit.Platform,
   Puy.OS,
   Puy.Random,
   System.Classes,
@@ -87,7 +90,7 @@ var
 
 function JoinPath(const Directory, Name: string): string;
 begin
-  if (Directory = '') or Name.StartsWith('/') then
+  if (Directory = '') or IsRooted(Name) then
     Result := Name
   else if Name = '' then
     Result := Directory
@@ -97,14 +100,22 @@ begin
     Result := Directory + '/' + Name;
 end;
 
+// Several times faster than LastIndexOf for names of this length
+function LastSlash(const Path: string): Integer;
+begin
+  Result := Length(Path);
+  while (Result > 0) and (Path[Result] <> '/') do
+    Dec(Result);
+end;
+
 function ParentOf(const Path: string): string;
 begin
-  Result := Copy(Path, 1, Path.LastIndexOf('/'));
+  Result := Copy(Path, 1, LastSlash(Path) - 1);
 end;
 
 function NameOf(const Path: string): string;
 begin
-  Result := Path.Substring(Path.LastIndexOf('/') + 1);
+  Result := Path.Substring(LastSlash(Path));
 end;
 
 function StateOf(const Path: string): TFileState;
@@ -128,6 +139,9 @@ begin
       Result.User := Info.UserId;
       Result.Group := Info.GroupId;
     end;
+    // git keeps the time of the creation there on Windows
+    if IsWindows and Info.HasCreated then
+      Result.Changed := Info.Created;
     Result.Executable := Info.HasPermissions and
         (TFilePermission.fpOwnerExecute in Info.Permissions);
   except
@@ -157,6 +171,34 @@ begin
   Result := TextOf(TFile.ReadAllBytes(Path));
 end;
 
+// Windows refuses for a moment what another process has open, or a name that is being deleted
+function IsBusy(const Error: EInOutError): Boolean;
+begin
+  Result := IsWindows and (Error.ErrorKind <> TIOErrorKind.ekNotFound) and
+      (Error.ErrorKind <> TIOErrorKind.ekAlreadyExists);
+end;
+
+procedure RenameOver(const Source, Target: string);
+const
+  MaxTries = 50;
+begin
+  for var Try_ := 1 to MaxTries do
+  begin
+    try
+      TFileSystem.Host.Rename(Source, Target);
+      Exit;
+    except
+      on E: EInOutError do
+        if (Try_ = MaxTries) or not IsBusy(E) then
+          raise;
+    end;
+    // Nor does it replace a file that is read-only
+    if FileExists(Target, False) then
+      TFileSystem.Host.SetReadOnly(Target, False);
+    Sleep(10);
+  end;
+end;
+
 procedure WriteFile(const Path: string; const Contents: TBytes);
 begin
   Inc(TempCounter);
@@ -168,7 +210,7 @@ begin
     Temp := '/' + Temp;
   try
     TFile.WriteAllBytes(Temp, Contents);
-    TFileSystem.Host.Rename(Temp, Path);
+    RenameOver(Temp, Path);
   except
     DeleteFile(Temp);
     raise;
@@ -198,13 +240,37 @@ end;
 
 procedure RemoveFile(const Path: string);
 begin
-  DeleteFile(Path);
+  if DeleteFile(Path) or not IsWindows then
+    Exit;
+  // Windows does not delete a file that is read-only
+  if StateOf(Path).Exists then
+  begin
+    TFileSystem.Host.SetReadOnly(Path, False);
+    DeleteFile(Path);
+  end;
+end;
+
+procedure MakeWritable(const Directory: string);
+begin
+  for var Entry in TFileSystem.Host.ListDirectory(Directory) do
+    if Entry.Kind = TFileKind.fkDirectory then
+      MakeWritable(Directory + '/' + Entry.Name)
+    else if Entry.Kind = TFileKind.fkFile then
+      TFileSystem.Host.SetReadOnly(Directory + '/' + Entry.Name, False);
 end;
 
 procedure RemoveTree(const Path: string);
 begin
-  if IsDirectory(Path) then
-    TDirectory.Delete(Path, True);
+  if not DirectoryExists(Path, False) then
+    Exit;
+  if IsWindows then
+    MakeWritable(Path);
+  TDirectory.Delete(Path, True);
+end;
+
+procedure SetReadOnly(const Path: string);
+begin
+  TFileSystem.Host.SetReadOnly(Path, True);
 end;
 
 procedure RemoveEmptyTree(const Path: string);
@@ -270,7 +336,8 @@ begin
       FHeld := True;
     except
       on E: EInOutError do
-        if E.ErrorKind = TIOErrorKind.ekAlreadyExists then
+        if (E.ErrorKind = TIOErrorKind.ekAlreadyExists) or
+            IsBusy(E) and FileExists(Path + '.lock', False) then
         begin
           if (Timeout >= 0) and (Waited >= Timeout) then
             raise EPit.CreateFmt('Unable to create ''%s.lock'': File exists.', [Path]);
@@ -279,7 +346,8 @@ begin
         begin
           // Another process may have removed the directory while it was empty
           Inc(Missing);
-          if (E.ErrorKind <> TIOErrorKind.ekNotFound) or (Missing > MaxMissing) then
+          if (E.ErrorKind <> TIOErrorKind.ekNotFound) and not IsBusy(E) or
+              (Missing > MaxMissing) then
             raise;
         end;
     end;
@@ -306,7 +374,7 @@ begin
   TFile.WriteAllBytes(FPath + '.lock', Contents);
   // Once it has its name, another process can already have replaced it
   Result := StateOf(FPath + '.lock');
-  TFileSystem.Host.Rename(FPath + '.lock', FPath);
+  RenameOver(FPath + '.lock', FPath);
   FHeld := False;
 end;
 

@@ -127,4 +127,17 @@ begin
   RunFuzz(Options);
 end;
 
+// Stashes, lists for a rebase, mails, sparse checkouts and the like, with files in the way
+[TestCase(103)]
+[TestCase(125)]
+[TestCase(126)]
+[TestCase(139)]
+procedure AgreesOnNewerCommands(Seed: Integer);
+begin
+  var Options := OptionsOf(Seed);
+  Options.Merges := True;
+  Options.Newer := True;
+  RunFuzz(Options);
+end;
+
 end.

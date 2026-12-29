@@ -22,6 +22,8 @@ type
     // A line with its line break
     function LineText(Index: Integer): string;
     function LineBytes(Index: Integer): TBytes;
+    // Becomes a copy of some lines
+    procedure Take(const Source: TTextLines; First, ACount: Integer);
     property Items: TArray<string> read FItems;
     property Utf8: Boolean read FUtf8;
     // The last line has no line break
@@ -34,14 +36,43 @@ type
     NewStart, NewCount: Integer;
   end;
 
-  TDiffAlgorithm = (Myers, Histogram);
+  TDiffAlgorithm = (Myers, Histogram, Patience, Minimal);
+
+  // How lines are compared (git-diff, `-w` and so on)
+  TDiffSettings = record
+    Algorithm: TDiffAlgorithm;
+    // Where a run of changed lines can be at several places, the last one is taken
+    IgnoreIndent: Boolean;
+    IgnoreAllSpace, IgnoreSpaceChange, IgnoreSpaceAtEnd, IgnoreCarriageReturn: Boolean;
+    // Changes that only have such lines do not count
+    IgnoreBlankLines: Boolean;
+    IgnoreLines: TFunc<string, Boolean>;
+    function IgnoresSpace: Boolean;
+    function IgnoresAny: Boolean;
+    function KeyOf(const Line: string): string;
+  end;
+
+  // Whether a line is the heading of what follows it, and what is shown of it
+  THeadingFinder = reference to function(const Line: string; out Text: string): Boolean;
 
   TTextDiff = class(TRefObject)
   public
+    // nil for the usual rule
+    FindHeading: THeadingFinder;
     OldLines, NewLines: TTextLines;
     Hunks: TArray<THunk>;
+    // The hunks that are only shown together with others; empty when there are none
+    Minor: TArray<Boolean>;
+    // Everything old goes, and everything new comes
+    procedure ReplaceAll;
     function Added: Integer;
     function Deleted: Integer;
+  end;
+
+  // Hunks that are written as one, with the lines around them
+  THunkGroup = record
+    First, Last: Integer;
+    OldStart, OldEnd, NewStart, NewEnd: Integer;
   end;
 
 function IsBinary(const Data: TBytes): Boolean;
@@ -49,7 +80,28 @@ function IsBinary(const Data: TBytes): Boolean;
 function CompareTexts(
   const OldData, NewData: TBytes;
   Algorithm: TDiffAlgorithm = TDiffAlgorithm.Myers
-): TTextDiff;
+): TTextDiff; overload;
+function CompareTexts(
+  const OldData, NewData: TBytes;
+  const Settings: TDiffSettings
+): TTextDiff; overload;
+function CompareTexts(
+  const OldLines, NewLines: TTextLines;
+  const Settings: TDiffSettings
+): TTextDiff; overload;
+
+// Joins hunks whose context touches, or has at most Between lines between. WholeFunctions shows
+// all of the functions with changes.
+function GroupHunks(
+  const Diff: TTextDiff;
+  Context: Integer;
+  Between: Integer = 0;
+  WholeFunctions: Boolean = False
+): TArray<THunkGroup>;
+// Whether the line is one that HeadingBefore looks for
+function IsHeading(const Lines: TTextLines; At: Integer; const Finder: THeadingFinder): Boolean;
+// `@@ -1,3 +1,4 @@`
+function GroupHeader(const Group: THunkGroup): string;
 
 // The changed parts of two texts given as numbers, where equal lines have equal numbers. Keys are
 // the lines of the new and the old text for the choice between equally good places, or nil.
@@ -60,11 +112,19 @@ function CompareNumbers(
 ): TArray<THunk>;
 
 // Gives the lines of several texts numbers that are equal for equal lines
-function NumberLines(const Texts: array of TTextLines): TArray<TArray<Integer>>;
+function NumberLines(
+  const Texts: array of TTextLines;
+  // What counts of a line. nil for all of it
+  const KeyOf: TFunc<string, string> = nil
+): TArray<TArray<Integer>>;
 
 // The heading after the second @@: the last line before the hunk that looks like the start of a
 // function, that is with a letter, `_` or `$` in the first column
-function HeadingBefore(const Lines: TTextLines; At: Integer): string;
+function HeadingBefore(
+  const Lines: TTextLines;
+  At: Integer;
+  const Finder: THeadingFinder = nil
+): string;
 
 // Writes the hunks in the unified format
 procedure WriteUnified(const Target: TByteBuilder; const Diff: TTextDiff; Context: Integer);
@@ -122,7 +182,23 @@ begin
   Result := FromLossless(LineText(Index), FUtf8);
 end;
 
+procedure TTextLines.Take(const Source: TTextLines; First, ACount: Integer);
+begin
+  FItems := Copy(Source.FItems, First, ACount);
+  FUtf8 := Source.FUtf8;
+  FNoNewLine := Source.FNoNewLine and (First + ACount = Source.Count);
+end;
+
 { TTextDiff }
+
+procedure TTextDiff.ReplaceAll;
+begin
+  var Hunk := Default(THunk);
+  Hunk.OldCount := OldLines.Count;
+  Hunk.NewCount := NewLines.Count;
+  Hunks := [Hunk];
+  Minor := [];
+end;
 
 function TTextDiff.Added: Integer;
 begin
@@ -138,7 +214,10 @@ begin
     Inc(Result, Hunk.OldCount);
 end;
 
-function NumberLines(const Texts: array of TTextLines): TArray<TArray<Integer>>;
+function NumberLines(
+  const Texts: array of TTextLines;
+  const KeyOf: TFunc<string, string>
+): TArray<TArray<Integer>>;
 begin
   SetLength(Result, Length(Texts));
   var Numbers := TDictionary<string, Integer>.Create;
@@ -151,10 +230,13 @@ begin
       for var I := 0 to High(Items) do
       begin
         var Number: Integer;
-        if not Numbers.TryGetValue(Items[I], Number) then
+        var Key := Items[I];
+        if Assigned(KeyOf) then
+          Key := KeyOf(Key);
+        if not Numbers.TryGetValue(Key, Number) then
         begin
           Number := Numbers.Count;
-          Numbers.Add(Items[I], Number);
+          Numbers.Add(Key, Number);
         end;
         Line[I] := Number;
       end;
@@ -187,6 +269,9 @@ type
       out ASplit, BSplit: Integer
     );
     procedure Histogram(OldLow, OldHigh, NewLow, NewHigh: Integer);
+    procedure Patience(OldLow, OldHigh, NewLow, NewHigh: Integer);
+    // Marks what the other algorithm finds in a part
+    procedure CompareRest(OldLow, OldHigh, NewLow, NewHigh: Integer);
     procedure Slide(
       const Lines: TArray<Integer>;
       const Keys: TArray<string>;
@@ -487,15 +572,7 @@ begin
       else
       begin
         // Only very frequent lines are common
-        var OldPart := Copy(FOld, OldLow, OldHigh - OldLow);
-        var NewPart := Copy(FNew, NewLow, NewHigh - NewLow);
-        for var Hunk in CompareNumbers(OldPart, NewPart, nil, nil) do
-          MarkAll(
-            OldLow + Hunk.OldStart,
-            OldLow + Hunk.OldStart + Hunk.OldCount,
-            NewLow + Hunk.NewStart,
-            NewLow + Hunk.NewStart + Hunk.NewCount
-          );
+        CompareRest(OldLow, OldHigh, NewLow, NewHigh);
       end;
       Exit;
     end;
@@ -503,6 +580,112 @@ begin
     OldLow := BestOld + BestSize;
     NewLow := BestNew + BestSize;
   end;
+end;
+
+procedure TComparison.CompareRest(OldLow, OldHigh, NewLow, NewHigh: Integer);
+begin
+  var OldPart := Copy(FOld, OldLow, OldHigh - OldLow);
+  var NewPart := Copy(FNew, NewLow, NewHigh - NewLow);
+  for var Hunk in CompareNumbers(OldPart, NewPart, nil, nil) do
+    MarkAll(
+      OldLow + Hunk.OldStart,
+      OldLow + Hunk.OldStart + Hunk.OldCount,
+      NewLow + Hunk.NewStart,
+      NewLow + Hunk.NewStart + Hunk.NewCount
+    );
+end;
+
+// Finds the lines that are there once on both sides, keeps the longest sequence of them that has
+// the same order, and goes on between them
+procedure TComparison.Patience(OldLow, OldHigh, NewLow, NewHigh: Integer);
+begin
+  while (OldLow < OldHigh) and (NewLow < NewHigh) and (FOld[OldLow] = FNew[NewLow]) do
+  begin
+    Inc(OldLow);
+    Inc(NewLow);
+  end;
+  while (OldLow < OldHigh) and (NewLow < NewHigh) and (FOld[OldHigh - 1] = FNew[NewHigh - 1]) do
+  begin
+    Dec(OldHigh);
+    Dec(NewHigh);
+  end;
+  if (OldLow = OldHigh) or (NewLow = NewHigh) then
+  begin
+    MarkAll(OldLow, OldHigh, NewLow, NewHigh);
+    Exit;
+  end;
+  // The place of each line on both sides, or -1 when it is there more than once
+  var InOld := TDictionary<Integer, Integer>.Create;
+  var InNew := TDictionary<Integer, Integer>.Create;
+  var Olds := TVec<Integer>.Create;
+  var News := TVec<Integer>.Create;
+  try
+    for var I := OldLow to OldHigh - 1 do
+      if InOld.ContainsKey(FOld[I]) then
+        InOld[FOld[I]] := -1
+      else
+        InOld.Add(FOld[I], I);
+    for var I := NewLow to NewHigh - 1 do
+      if InNew.ContainsKey(FNew[I]) then
+        InNew[FNew[I]] := -1
+      else
+        InNew.Add(FNew[I], I);
+    for var I := OldLow to OldHigh - 1 do
+    begin
+      var Other: Integer;
+      if (InOld[FOld[I]] >= 0) and InNew.TryGetValue(FOld[I], Other) and (Other >= 0) then
+      begin
+        Olds.Add(I);
+        News.Add(Other);
+      end;
+    end;
+  finally
+    InOld.Free;
+    InNew.Free;
+  end;
+  if Olds.Count = 0 then
+  begin
+    CompareRest(OldLow, OldHigh, NewLow, NewHigh);
+    Exit;
+  end;
+  // The longest rising sequence of the places in the new text, by piles
+  var Tops: TArray<Integer> := [];
+  var Before: TArray<Integer>;
+  SetLength(Before, Olds.Count);
+  for var I := 0 to Olds.Count - 1 do
+  begin
+    var Low := 0;
+    var High_ := Length(Tops);
+    while Low < High_ do
+    begin
+      var Middle := (Low + High_) div 2;
+      if News[Tops[Middle]] < News[I] then
+        Low := Middle + 1
+      else
+        High_ := Middle;
+    end;
+    Before[I] := -1;
+    if Low > 0 then
+      Before[I] := Tops[Low - 1];
+    if Low = Length(Tops) then
+      Tops := Tops + [I]
+    else
+      Tops[Low] := I;
+  end;
+  var Chain: TArray<Integer> := [];
+  var At := Tops[High(Tops)];
+  while At >= 0 do
+  begin
+    Chain := [At] + Chain;
+    At := Before[At];
+  end;
+  for var Item in Chain do
+  begin
+    Patience(OldLow, Olds[Item], NewLow, News[Item]);
+    OldLow := Olds[Item] + 1;
+    NewLow := News[Item] + 1;
+  end;
+  Patience(OldLow, OldHigh, NewLow, NewHigh);
 end;
 
 // The columns of white space before the text of a line, or -1 for a blank line
@@ -690,13 +873,137 @@ begin
   // One more at the end, which is never changed
   SetLength(Comparison.FOldChanged, Length(Old) + 1);
   SetLength(Comparison.FNewChanged, Length(New) + 1);
-  if Algorithm = TDiffAlgorithm.Myers then
-    Comparison.RunMyers
+  case Algorithm of
+    TDiffAlgorithm.Histogram: Comparison.Histogram(0, Length(Old), 0, Length(New));
+    TDiffAlgorithm.Patience: Comparison.Patience(0, Length(Old), 0, Length(New));
   else
-    Comparison.Histogram(0, Length(Old), 0, Length(New));
+    Comparison.RunMyers;
+  end;
   Comparison.Slide(Old, OldKeys, Comparison.FOldChanged, Comparison.FNewChanged);
   Comparison.Slide(New, NewKeys, Comparison.FNewChanged, Comparison.FOldChanged);
   Result := Comparison.Hunks;
+end;
+
+function TDiffSettings.IgnoresSpace: Boolean;
+begin
+  Result := IgnoreAllSpace or IgnoreSpaceChange or IgnoreSpaceAtEnd or IgnoreCarriageReturn;
+end;
+
+function TDiffSettings.IgnoresAny: Boolean;
+begin
+  Result := IgnoresSpace or IgnoreBlankLines or Assigned(IgnoreLines);
+end;
+
+function TDiffSettings.KeyOf(const Line: string): string;
+const
+  Spaces = [' ', #9, #13, #10];
+begin
+  Result := Line;
+  var HasMark := Result.EndsWith(NoNewLineMark);
+  if HasMark then
+    Result := Copy(Result, 1, Length(Result) - Length(NoNewLineMark));
+  if IgnoreAllSpace or IgnoreSpaceChange then
+  begin
+    var Text := '';
+    var Pending := False;
+    var From := 1;
+    for var I := 1 to Length(Result) + 1 do
+    begin
+      var IsSpace := (I <= Length(Result)) and CharInSet(Result[I], Spaces);
+      if not IsSpace and (I <= Length(Result)) then
+        Continue;
+      if I > From then
+      begin
+        if Pending then
+          Text := Text + ' ';
+        Text := Text + Copy(Result, From, I - From);
+      end;
+      Pending := IgnoreSpaceChange and not IgnoreAllSpace;
+      From := I + 1;
+    end;
+    Exit(Text);
+  end;
+  if IgnoreSpaceAtEnd then
+    Exit(Result.TrimRight([' ', #9, #13]));
+  if not HasMark and Result.EndsWith(#13) then
+    Result := Copy(Result, 1, Length(Result) - 1);
+end;
+
+function CompareTexts(
+  const OldData, NewData: TBytes;
+  const Settings: TDiffSettings
+): TTextDiff;
+begin
+  var Utf8 := IsUtf8(OldData) and IsUtf8(NewData);
+  Result := CompareTexts(
+    TTextLines.Create(OldData, Utf8),
+    TTextLines.Create(NewData, Utf8),
+    Settings
+  );
+end;
+
+function CompareTexts(
+  const OldLines, NewLines: TTextLines;
+  const Settings: TDiffSettings
+): TTextDiff;
+begin
+  Result := TTextDiff.Create;
+  var Utf8 := OldLines.Utf8;
+  Result.OldLines := OldLines;
+  Result.NewLines := NewLines;
+  var Numbers: TArray<TArray<Integer>>;
+  if Settings.IgnoresSpace then
+  begin
+    var Sides: TArray<TTextLines> := [Result.OldLines, Result.NewLines];
+    var Keys: TArray<TTextLines> := [];
+    for var Side in Sides do
+    begin
+      var Copy_ := TTextLines.Create([], Utf8);
+      SetLength(Copy_.FItems, Side.Count);
+      for var I := 0 to Side.Count - 1 do
+        Copy_.FItems[I] := Settings.KeyOf(Side.Items[I]);
+      Keys := Keys + [Copy_];
+    end;
+    Numbers := NumberLines(Keys);
+  end
+  else
+    Numbers := NumberLines([Result.OldLines, Result.NewLines]);
+  if Settings.IgnoreIndent then
+    Result.Hunks := CompareNumbers(Numbers[0], Numbers[1], nil, nil, Settings.Algorithm)
+  else
+    Result.Hunks := CompareNumbers(
+      Numbers[0],
+      Numbers[1],
+      Result.OldLines.Items,
+      Result.NewLines.Items,
+      Settings.Algorithm
+    );
+  if not Settings.IgnoreBlankLines and not Assigned(Settings.IgnoreLines) then
+    Exit;
+  SetLength(Result.Minor, Length(Result.Hunks));
+  for var H := 0 to High(Result.Hunks) do
+  begin
+    var Hunk := Result.Hunks[H];
+    var Lines := Copy(Result.OldLines.Items, Hunk.OldStart, Hunk.OldCount) +
+        Copy(Result.NewLines.Items, Hunk.NewStart, Hunk.NewCount);
+    var IsBlank := Settings.IgnoreBlankLines;
+    var IsKnown := Assigned(Settings.IgnoreLines);
+    for var Line in Lines do
+    begin
+      var Text := Line;
+      if Text.EndsWith(NoNewLineMark) then
+        Text := Copy(Text, 1, Length(Text) - Length(NoNewLineMark));
+      if IsBlank then
+        if Settings.IgnoresSpace then
+          IsBlank := Text.Trim = ''
+        else
+          IsBlank := Text = '';
+      // The line break belongs to the line here
+      IsKnown := IsKnown and
+          (Settings.IgnoreLines(Text) or (Text = Line) and Settings.IgnoreLines(Text + #10));
+    end;
+    Result.Minor[H] := IsBlank or IsKnown;
+  end;
 end;
 
 function CompareTexts(const OldData, NewData: TBytes; Algorithm: TDiffAlgorithm): TTextDiff;
@@ -715,11 +1022,25 @@ begin
   );
 end;
 
-function HeadingBefore(const Lines: TTextLines; At: Integer): string;
+function HeadingBefore(
+  const Lines: TTextLines;
+  At: Integer;
+  const Finder: THeadingFinder
+): string;
 begin
   for var I := At - 1 downto 0 do
   begin
     var Line := Lines.Items[I];
+    if Assigned(Finder) then
+    begin
+      var Text: string;
+      if not Finder(Line.TrimRight([#10, #13]), Text) then
+        Continue;
+      var Bytes := FromLossless(Text, Lines.Utf8);
+      if Length(Bytes) > 80 then
+        Text := ToLossless(Copy(Bytes, 0, 80), Lines.Utf8);
+      Exit((' ' + Text).TrimRight);
+    end;
     if Line = '' then
       Continue;
     var C := Line[1];
@@ -744,6 +1065,161 @@ begin
     Result := Result + ',' + Count.ToString;
 end;
 
+function GroupHeader(const Group: THunkGroup): string;
+begin
+  Result := '@@ -' + RangeText(Group.OldStart, Group.OldEnd - Group.OldStart) + ' +' +
+      RangeText(Group.NewStart, Group.NewEnd - Group.NewStart) + ' @@';
+end;
+
+function IsHeading(const Lines: TTextLines; At: Integer; const Finder: THeadingFinder): Boolean;
+begin
+  var Line := Lines.Items[At];
+  if Assigned(Finder) then
+  begin
+    var Text: string;
+    Exit(Finder(Line.TrimRight([#10, #13]), Text));
+  end;
+  Result := (Line <> '') and
+      CharInSet(Line[1], ['a'..'z', 'A'..'Z', '_', '$']);
+end;
+
+// The lines of the functions around the hunks from First to Last, and Last with more hunks when
+// their functions meet
+procedure FindFunctions(
+  const Diff: TTextDiff;
+  Context, First: Integer;
+  var Last, Start, Stop: Integer
+);
+begin
+  var Lines := Diff.OldLines;
+  var IsBlank: TFunc<Integer, Boolean> :=
+      function(At: Integer): Boolean
+      begin
+        Result := Lines.LineText(At).Trim = '';
+      end;
+  // Where the function with a hunk starts, with the comment before it
+  var StartOf: TFunc<Integer, Integer> :=
+      function(Index: Integer): Integer
+      begin
+        Result := Min(Diff.Hunks[Index].OldStart, Lines.Count - 1);
+        while (Result >= 0) and not IsHeading(Lines, Result, Diff.FindHeading) do
+          Dec(Result);
+        Result := Max(Result, 0);
+        while (Result > 0) and not IsBlank(Result - 1) and
+            not IsHeading(Lines, Result - 1, Diff.FindHeading) do
+          Dec(Result);
+      end;
+  Start := Min(Start, StartOf(First));
+  while True do
+  begin
+    var After := Diff.Hunks[Last].OldStart + Diff.Hunks[Last].OldCount;
+    Stop := Min(After + Context, Lines.Count);
+    while (After < Lines.Count) and not IsHeading(Lines, After, Diff.FindHeading) do
+      Inc(After);
+    // Without the empty lines before the next function
+    if After < Lines.Count then
+      while (After > 0) and IsBlank(After - 1) do
+        Dec(After);
+    Stop := Max(Stop, After);
+    if Last = High(Diff.Hunks) then
+      Break;
+    var Next := Diff.Hunks[Last + 1].OldStart;
+    if Next - Context > Stop then
+    begin
+      // They still belong together when no function starts between
+      var Between := Min(Next, Lines.Count - 1);
+      while (Between > Stop) and not IsHeading(Lines, Between, Diff.FindHeading) do
+        Dec(Between);
+      if Between > Stop then
+        Break;
+    end;
+    Inc(Last);
+  end;
+end;
+
+function GroupHunks(
+  const Diff: TTextDiff;
+  Context: Integer;
+  Between: Integer;
+  WholeFunctions: Boolean
+): TArray<THunkGroup>;
+begin
+  Result := [];
+  var IsMinor: TFunc<Integer, Boolean> :=
+      function(Index: Integer): Boolean
+      begin
+        Result := (Length(Diff.Minor) > 0) and Diff.Minor[Index];
+      end;
+  // The unchanged lines before a hunk
+  var GapBefore: TFunc<Integer, Integer> :=
+      function(Index: Integer): Integer
+      begin
+        Result := Diff.Hunks[Index].OldStart;
+        if Index > 0 then
+          Dec(Result, Diff.Hunks[Index - 1].OldStart + Diff.Hunks[Index - 1].OldCount);
+      end;
+  var I := 0;
+  while I < Length(Diff.Hunks) do
+  begin
+    // Minor hunks count when they are in the context of others
+    var First := I;
+    while (I < Length(Diff.Hunks)) and IsMinor(I) do
+    begin
+      Inc(I);
+      if (I < Length(Diff.Hunks)) and (GapBefore(I) >= Context) then
+        First := I;
+    end;
+    if I = Length(Diff.Hunks) then
+      Break;
+    var Last := I;
+    var Next := I + 1;
+    // The lines that minor hunks since then have added
+    var Skipped := 0;
+    while (Next < Length(Diff.Hunks)) and (GapBefore(Next) <= 2 * Context + Between) do
+    begin
+      // The lines since the last hunk that counts
+      var Distance := Diff.Hunks[Next].OldStart - Diff.Hunks[Last].OldStart -
+          Diff.Hunks[Last].OldCount;
+      var IsNear := GapBefore(Next) < Context;
+      if not IsNear and (Next > Last + 1) and (Distance + Skipped > 2 * Context + Between) then
+        Break;
+      if IsMinor(Next) and not (IsNear and (Next = Last + 1)) then
+        Inc(Skipped, Diff.Hunks[Next].NewCount)
+      else
+      begin
+        Last := Next;
+        Skipped := 0;
+      end;
+      Inc(Next);
+    end;
+    var Group := Default(THunkGroup);
+    Group.First := First;
+    Group.Last := Last;
+    var Lead := Min(Context, Diff.Hunks[First].OldStart);
+    if WholeFunctions and (Diff.OldLines.Count > 0) then
+    begin
+      Group.OldStart := Diff.Hunks[First].OldStart - Lead;
+      FindFunctions(Diff, Context, First, Last, Group.OldStart, Group.OldEnd);
+      Group.Last := Last;
+      Group.NewStart := Diff.Hunks[First].NewStart - (Diff.Hunks[First].OldStart - Group.OldStart);
+      Group.NewEnd := Group.OldEnd + Diff.Hunks[Last].NewStart + Diff.Hunks[Last].NewCount -
+          (Diff.Hunks[Last].OldStart + Diff.Hunks[Last].OldCount);
+      Result := Result + [Group];
+      I := Last + 1;
+      Continue;
+    end;
+    Group.OldStart := Diff.Hunks[First].OldStart - Lead;
+    Group.NewStart := Diff.Hunks[First].NewStart - Lead;
+    Group.OldEnd := Diff.Hunks[Last].OldStart + Diff.Hunks[Last].OldCount;
+    Group.NewEnd := Diff.Hunks[Last].NewStart + Diff.Hunks[Last].NewCount;
+    var Tail := Min(Context, Diff.OldLines.Count - Group.OldEnd);
+    Inc(Group.OldEnd, Tail);
+    Inc(Group.NewEnd, Tail);
+    Result := Result + [Group];
+    I := Last + 1;
+  end;
+end;
+
 procedure WriteUnified(const Target: TByteBuilder; const Diff: TTextDiff; Context: Integer);
 begin
   var WriteLines: TProc<Char, TTextLines, Integer, Integer> :=
@@ -757,32 +1233,15 @@ begin
             Target.AddText(#10'\ No newline at end of file'#10);
         end;
       end;
-  var I := 0;
-  while I < Length(Diff.Hunks) do
+  for var Group in GroupHunks(Diff, Context) do
   begin
-    // Hunks whose context touches are written as one
-    var Last := I;
-    while (Last < High(Diff.Hunks)) and
-        (Diff.Hunks[Last + 1].OldStart - Diff.Hunks[Last].OldStart - Diff.Hunks[Last].OldCount <=
-        2 * Context) do
-      Inc(Last);
-    var Lead := Min(Context, Diff.Hunks[I].OldStart);
-    var OldStart := Diff.Hunks[I].OldStart - Lead;
-    var NewStart := Diff.Hunks[I].NewStart - Lead;
-    var OldEnd := Diff.Hunks[Last].OldStart + Diff.Hunks[Last].OldCount;
-    var Tail := Min(Context, Diff.OldLines.Count - OldEnd);
-    var NewEnd := Diff.Hunks[Last].NewStart + Diff.Hunks[Last].NewCount + Tail;
-    Inc(OldEnd, Tail);
-    Target.AddText(
-      '@@ -' + RangeText(OldStart, OldEnd - OldStart) + ' +' +
-          RangeText(NewStart, NewEnd - NewStart) + ' @@'
-    );
-    var Heading := HeadingBefore(Diff.OldLines, OldStart);
+    Target.AddText(GroupHeader(Group));
+    var Heading := HeadingBefore(Diff.OldLines, Group.OldStart, Diff.FindHeading);
     if Heading <> '' then
       Target.Add(FromLossless(Heading, Diff.OldLines.Utf8));
     Target.AddByte(10);
-    var At := OldStart;
-    for var H := I to Last do
+    var At := Group.OldStart;
+    for var H := Group.First to Group.Last do
     begin
       var Hunk := Diff.Hunks[H];
       WriteLines(' ', Diff.OldLines, At, Hunk.OldStart);
@@ -790,8 +1249,7 @@ begin
       WriteLines('+', Diff.NewLines, Hunk.NewStart, Hunk.NewStart + Hunk.NewCount);
       At := Hunk.OldStart + Hunk.OldCount;
     end;
-    WriteLines(' ', Diff.OldLines, At, OldEnd);
-    I := Last + 1;
+    WriteLines(' ', Diff.OldLines, At, Group.OldEnd);
   end;
 end;
 

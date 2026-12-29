@@ -13,6 +13,13 @@
 - [x] 7. 性能
 - [x] 差分テストの操作を増やす(`--merges`、`--packs`、`--more`、`--wider`)
 - [x] REPORT.md
+- [x] 8. SHA-256、Windows と macOS、3 つの OS の CI
+- [x] 9. ssh、認証情報、浅い clone、部分 clone、バンドル、サーバー側
+- [x] 10. stash、clean、rebase -i、add -p、bisect、rerere、octopus
+- [x] 11. log --graph と -S / -L / --follow、blame、grep、diff の残り
+- [x] 12. フック、属性、署名、archive
+- [x] 13. apply、am、format-patch、describe、notes、range-diff、fast-export / fast-import
+- [x] 14. worktree、submodule、reftable、sparse-checkout、commit-graph、multi-pack-index
 
 全体のまとめは `REPORT.md`、判断は `DECISIONS.md`、Puy で困った点は `FRICTION.md`。
 
@@ -25,7 +32,7 @@ puy build && puy test
 ```
 
 テストは `dist/linux-x64/pit` を動かすので、先に `puy build` が要る(`PIT_BIN` で変えられる)。
-4 コアで約 2 分かかる。
+4 コアで約 8 分かかる。
 
 不一致を探す手順:
 
@@ -35,6 +42,10 @@ puy build && puy test
 3. `git` の挙動を小さなリポジトリで確かめ、直す。シードは `tests/Pit/Fuzz_test.pas`、操作を絞ったものは
    ほかの `*_test.pas` に足す。
 
+SHA-256 で動かすには `PIT_TEST_FORMAT=sha256`、reftable で動かすには新しい `git` を PATH に置いて `PIT_TEST_REFS=reftable` を付ける。
+
+CI の記録は `gh run view --log` で見る。Windows と macOS だけで失敗したときは、まず `sed -i` など道具の違いを疑う(`Harness.SedInPlace`)。
+
 既存の生成の順番を変えると、これまでのシードの意味が変わる。新しい操作は `TFuzzOptions` に項目を足して加える。
 
 `tests/diffcheck.pas` は差分のハンクだけを `git diff` と比べる。`bench/make_history.pas` は性能測定用の
@@ -42,9 +53,10 @@ puy build && puy test
 
 ## 次の作業
 
-- 乱数テストにないコマンドを足す: `config`、`clone` と `push` の引数、サブディレクトリからの実行、`-z` の出力。
-- `stash`、`log --graph`、`diff -R`、`clean`、`rebase -i` などの未対応の機能。
-- 性能: 索引の TREE 拡張(`status`、`commit`)と commit-graph(`log`、`merge-base`)の読み込み。
+- 性能: 大きな履歴を読む操作と clone(`BENCH.md`)。起動時間は Puy の側の問題(F-23)。
+- 対応しないもの(`REPORT.md`)のうち要るもの: ビットマップ、dumb HTTP、`--bundle-uri`、`daemon`。
+- GitHub への push と、非公開リポジトリの clone を実際に試す(認証の流れは手元のサーバーでだけ確かめた)。
+- arm64 の Linux と Windows で動かす。CI は Linux と Windows が x64、macOS が arm64 だけ。
 
 ## 未解決
 

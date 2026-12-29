@@ -94,15 +94,29 @@ function IsDigits(const Text: string): Boolean;
 function OctalToInt(const Text: string): Integer;
 function IntToOctal(Value: Integer): string;
 function EnvVar(const Name: string): string;
+// Whether it has a value
 function HasEnvVar(const Name: string): Boolean;
+// Whether it is there, even if it is empty
+function IsEnvSet(const Name: string): Boolean;
+// While they are hidden, GIT_DIR and the like are as if they were not set: for another repository
+procedure HideRepoVariables(Hide: Boolean);
 
 // A path as git shows it: in quotes with C escapes when it has special characters
 function QuotePath(const Path: string; AlsoSpaces: Boolean = False): string;
+// Each line with Indent before it
+function IndentText(const Text, Indent: string): string;
+// Takes a text in quotes with C escapes from the start of Text. Returns False when it is not one.
+function TakeQuoted(var Text: string; out Value: string): Boolean;
+
+var
+  // Characters that are not ASCII are escaped too, unless core.quotePath is off
+  QuotesAll: Boolean = True;
 
 implementation
 
 uses
   Puy.Bytes,
+  Puy.OS,
   System.Generics.Collections;
 
 { EPit }
@@ -390,8 +404,19 @@ begin
     Result := Copy(Text, 1, At - 1);
 end;
 
+var
+  TwoDigits: TArray<string>;
+
 function PadNumber(Value, Digits: Integer): string;
 begin
+  // Mostly a part of a time
+  if (Digits = 2) and (Value >= 0) and (Value < 100) then
+  begin
+    if TwoDigits = nil then
+      for var I := 0 to 99 do
+        TwoDigits := TwoDigits + [I.ToString.PadLeft(2, '0')];
+    Exit(TwoDigits[Value]);
+  end;
   Result := Value.ToString.PadLeft(Digits, '0');
 end;
 
@@ -416,6 +441,12 @@ end;
 
 function IntToOctal(Value: Integer): string;
 begin
+  // The modes of files, of which there are many
+  case Value of
+    $81A4: Exit('100644');
+    $81ED: Exit('100755');
+    $4000: Exit('40000');
+  end;
   Result := '';
   repeat
     Result := Chr(Ord('0') + Value and 7) + Result;
@@ -423,21 +454,57 @@ begin
   until Value = 0;
 end;
 
+const
+  RepoVariables: array[0..11] of string = (
+    'GIT_DIR',
+    'GIT_WORK_TREE',
+    'GIT_COMMON_DIR',
+    'GIT_INDEX_FILE',
+    'GIT_PREFIX',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_NO_REPLACE_OBJECTS',
+    'GIT_REPLACE_REF_BASE',
+    'GIT_SHALLOW_FILE',
+    'GIT_GRAFT_FILE',
+    'GIT_NAMESPACE'
+  );
+
+var
+  AreHidden: Boolean = False;
+
+procedure HideRepoVariables(Hide: Boolean);
+begin
+  AreHidden := Hide;
+end;
+
 function EnvVar(const Name: string): string;
 begin
+  if AreHidden then
+    for var Item in RepoVariables do
+      if Item = Name then
+        Exit('');
   Result := GetEnvironmentVariable(Name);
 end;
 
 function HasEnvVar(const Name: string): Boolean;
 begin
-  Result := GetEnvironmentVariable(Name) <> '';
+  Result := EnvVar(Name) <> '';
+end;
+
+function IsEnvSet(const Name: string): Boolean;
+begin
+  Result := False;
+  for var Item in GetEnvironmentVariables do
+    Result := Result or (Item.Name = Name);
 end;
 
 function QuotePath(const Path: string; AlsoSpaces: Boolean): string;
 begin
   var Special := False;
   for var C in Path do
-    if (C < ' ') or (C = '"') or (C = '\') or (C >= #127) or (AlsoSpaces and (C = ' ')) then
+    if (C < ' ') or (C = '"') or (C = '\') or (C = #127) or QuotesAll and (C > #127) or
+        (AlsoSpaces and (C = ' ')) then
     begin
       Special := True;
       Break;
@@ -445,24 +512,92 @@ begin
   if not Special then
     Exit(Path);
   Result := '"';
-  for var B in BytesOf(Path) do
-    case B of
-      7: Result := Result + '\a';
-      8: Result := Result + '\b';
-      9: Result := Result + '\t';
-      10: Result := Result + '\n';
-      11: Result := Result + '\v';
-      12: Result := Result + '\f';
-      13: Result := Result + '\r';
-      34: Result := Result + '\"';
-      92: Result := Result + '\\';
-    else
-      if (B < 32) or (B >= 127) then
-        Result := Result + '\' + IntToOctal(B).PadLeft(3, '0')
-      else
-        Result := Result + Chr(B);
+  for var C in Path do
+  begin
+    if (C > #127) and not QuotesAll then
+    begin
+      Result := Result + C;
+      Continue;
     end;
+    for var B in BytesOf(C.ToString) do
+      case B of
+        7: Result := Result + '\a';
+        8: Result := Result + '\b';
+        9: Result := Result + '\t';
+        10: Result := Result + '\n';
+        11: Result := Result + '\v';
+        12: Result := Result + '\f';
+        13: Result := Result + '\r';
+        34: Result := Result + '\"';
+        92: Result := Result + '\\';
+      else
+        if (B < 32) or (B >= 127) then
+          Result := Result + '\' + IntToOctal(B).PadLeft(3, '0')
+        else
+          Result := Result + Chr(B);
+      end;
+  end;
   Result := Result + '"';
+end;
+
+function TakeQuoted(var Text: string; out Value: string): Boolean;
+begin
+  Value := '';
+  if not Text.StartsWith('"') then
+    Exit(False);
+  var Target := TByteBuilder.Create;
+  var I := 2;
+  while I <= Length(Text) do
+  begin
+    var C := Text[I];
+    Inc(I);
+    if C = '"' then
+    begin
+      Value := TextOf(Target.ToBytes);
+      Text := Copy(Text, I, Length(Text));
+      Exit(True);
+    end;
+    if (C <> '\') or (I > Length(Text)) then
+    begin
+      Target.AddText(C.ToString);
+      Continue;
+    end;
+    C := Text[I];
+    Inc(I);
+    case C of
+      'a': Target.AddByte(7);
+      'b': Target.AddByte(8);
+      't': Target.AddByte(9);
+      'n': Target.AddByte(10);
+      'v': Target.AddByte(11);
+      'f': Target.AddByte(12);
+      'r': Target.AddByte(13);
+      '"', '\': Target.AddByte(Ord(C));
+      '0'..'3':
+      begin
+        if (I + 1 > Length(Text)) or not CharInSet(Text[I], ['0'..'7']) or
+            not CharInSet(Text[I + 1], ['0'..'7']) then
+          Exit(False);
+        Target.AddByte(
+          (Ord(C) - 48) * 64 + (Ord(Text[I]) - 48) * 8 + Ord(Text[I + 1]) - 48
+        );
+        Inc(I, 2);
+      end;
+    else
+      Exit(False);
+    end;
+  end;
+  Result := False;
+end;
+
+function IndentText(const Text, Indent: string): string;
+begin
+  if Text = '' then
+    Exit('');
+  var Lines := Chomp(Text);
+  if Lines.Contains(NewLine) then
+    Lines := Lines.Replace(NewLine, NewLine + Indent);
+  Result := Indent + Lines + NewLine;
 end;
 
 end.

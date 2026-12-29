@@ -41,6 +41,8 @@ type
     // Moves the time of the commits on
     procedure Tick(Seconds: Integer = 1);
     procedure SetVariable(const Name, Value: string);
+    // Makes new repositories with SHA-256
+    procedure UseSha256;
     function Git(
       const Directory: string;
       const Args: TArray<string>;
@@ -76,6 +78,7 @@ type
     // Compares the standard output too
     CompareOutput: Boolean;
     CompareReflogs: Boolean;
+    IgnoreEmptyFolders: Boolean;
     constructor Create; overload;
     constructor Create(const InitArgs: TArray<string>); overload;
     // Runs the same command with both and compares the results. Returns the one of git.
@@ -106,28 +109,62 @@ type
     procedure CheckPatch;
     function Has(const Name: string): Boolean;
     property Sandbox: TSandbox read FSandbox;
+    // Adds a line to the history, for what is done without these methods
+    procedure Remember(const Line: string);
     // What was done, as a shell script
     property History: TArray<string> read FHistory;
   end;
 
 // The program under test: PIT_BIN, or the one `puy build` has made
 function PitProgram: string;
+// An editor that changes the file with a script of sed: `sed -i` has other arguments on macOS
+function SedInPlace(const Script: string): string;
+// PIT_TEST_FORMAT=sha256 makes all repositories with SHA-256
+function UsesSha256: Boolean;
 
 implementation
 
 uses
+  Pit.Platform,
   Puy.OS,
   Puy.Random,
   System.Generics.Collections,
   System.IOUtils;
 
+function SedInPlace(const Script: string): string;
+begin
+  Result := 'f() { sed ' + QuoteForShell(Script) + ' "$1" > "$1.new" && mv "$1.new" "$1"; }; f';
+end;
+
 function PitProgram: string;
 begin
   Result := GetEnvironmentVariable('PIT_BIN');
   if Result = '' then
-    Result := TPath.GetFullPath('dist/linux-x64/pit');
+  begin
+    // The build for this computer
+    var Targets: TArray<string> := ['linux-x64', 'linux-arm64'];
+    case TOSVersion.Platform of
+      TOSVersion.TPlatform.pfMacOS: Targets := ['macos-arm64', 'macos-x64'];
+      TOSVersion.TPlatform.pfWindows: Targets := ['windows-x64', 'windows-arm64'];
+    end;
+    for var Target in Targets do
+    begin
+      var Path := TPath.GetFullPath('dist/' + Target + '/pit');
+      if Target.StartsWith('windows') then
+        Path := Path + '.exe';
+      if (Result = '') and FileExists(Path) then
+        Result := Path;
+    end;
+  end;
+  // For command lines of a shell
+  Result := SlashPath(Result);
   if not FileExists(Result) then
-    raise Exception.Create('build pit first (puy build): there is no ' + Result);
+    raise Exception.Create('build pit first (puy build): there is no program in dist');
+end;
+
+function UsesSha256: Boolean;
+begin
+  Result := GetEnvironmentVariable('PIT_TEST_FORMAT') = 'sha256';
 end;
 
 function TRunResult.Text: string;
@@ -141,10 +178,10 @@ constructor TSandbox.Create;
 begin
   inherited Create;
   FRoot := TPath.Combine(
-    TPath.GetTempPath,
+    TPath.GetTempPath.Replace('\', '/'),
     'pit-test-' + Int64(GetProcessId).ToString + '-' +
         TRandom.Create.NextInt64(High(Int64)).ToString
-  );
+  ).Replace('\', '/');
   TDirectory.CreateDirectory(FRoot + '/home');
   FClock := 1700000000;
   TFile.WriteAllText(
@@ -160,6 +197,12 @@ begin
   SetVariable('GIT_EDITOR', 'true');
   SetVariable('LC_ALL', 'C');
   SetVariable('TZ', 'UTC');
+  // Runs any test with the other format
+  if UsesSha256 then
+    UseSha256;
+  // The same for the storage of references. It needs a git that knows the format in PATH
+  if GetEnvironmentVariable('PIT_TEST_REFS') <> '' then
+    SetVariable('GIT_DEFAULT_REF_FORMAT', GetEnvironmentVariable('PIT_TEST_REFS'));
   Tick(0);
 end;
 
@@ -187,6 +230,11 @@ begin
   FEnvironment := FEnvironment + [Name + '=' + Value];
 end;
 
+procedure TSandbox.UseSha256;
+begin
+  SetVariable('GIT_DEFAULT_HASH', 'sha256');
+end;
+
 procedure TSandbox.Tick(Seconds: Integer);
 begin
   Inc(FClock, Seconds);
@@ -201,7 +249,11 @@ function TSandbox.CommandFor(
 begin
   Result := TCommand.Create(Name).Args(Args).Dir(PathOf(Directory));
   Result.EnvClear;
-  Result.Env('PATH', GetEnvironmentVariable('PATH'));
+  // Windows needs some of them to start programs
+  var Kept: TArray<string> := ['PATH', 'SystemRoot', 'PATHEXT', 'ProgramFiles', 'TEMP', 'TMP'];
+  for var Item in Kept do
+    if GetEnvironmentVariable(Item) <> '' then
+      Result.Env(Item, GetEnvironmentVariable(Item));
   for var Item in FEnvironment do
     if not Item.EndsWith('=') then
       Result.Env(
@@ -256,6 +308,8 @@ function TSandbox.Git(
 ): TRunResult;
 begin
   Result := RunProgram('git', Directory, Args, TEncoding.UTF8.GetBytes(Input));
+  // The version at the end of a mail
+  Result.Output := Result.Output.Replace('2.43.0.windows.1', '2.43.0');
 end;
 
 function TSandbox.Pit(
@@ -351,7 +405,10 @@ begin
   var Line := 'git';
   for var Item in Args do
     Line := Line + ' ' + ShellQuote(Item);
-  FHistory := FHistory + [Line];
+  if Input <> '' then
+    FHistory := FHistory + ['printf %s ' + ShellQuote(Input) + ' | ' + Line]
+  else
+    FHistory := FHistory + [Line];
   Result := FSandbox.Git(GitSide, Args, Input);
   var Mine := FSandbox.Pit(PitSide, Args, Input);
   if (Result.Code = 0) <> (Mine.Code = 0) then
@@ -392,6 +449,11 @@ begin
       ];
   FSandbox.WriteBytes(GitSide + '/' + Name, Contents);
   FSandbox.WriteBytes(PitSide + '/' + Name, Contents);
+end;
+
+procedure TPair.Remember(const Line: string);
+begin
+  FHistory := FHistory + [Line];
 end;
 
 procedure TPair.Write(const Name, Contents: string);
@@ -540,6 +602,10 @@ begin
       begin
         var Lines := FSandbox.Tool('find', Side, Listing).Output.Split([#10]);
         TArray.Sort<string>(Lines);
+        if IgnoreEmptyFolders then
+          for var I := High(Lines) downto 0 do
+            if Lines[I].EndsWith('/') then
+              Delete(Lines, I, 1);
         Result := string.Join(#10, Lines);
       end;
   Check('files', SortedListing(GitSide), SortedListing(PitSide));
@@ -582,9 +648,12 @@ end;
 
 procedure TPair.Script(const Text: string);
 begin
+  // Windows has no names with quotes
   for var Item in Text.Split([#10]) do
   begin
     var Line := Item.Trim;
+    if IsWindows then
+      Line := Line.Replace('q"', 'q~');
     if (Line = '') or Line.StartsWith('#') then
       Continue;
     var Words := SplitWords(Line);

@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 24.04 has git 2.43, which the tests expect
+          - { runner: ubuntu-24.04, target: linux-x64 }
+          - { runner: macos-15, target: macos-arm64 }
+          - { runner: windows-2025, target: windows-x64 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Keep in step with `toolchain` in puy.toml
+      PUY_VERSION: 0.4.0
+    steps:
+      - name: Keep line breaks
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - name: Install Puy
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://github.com/puy-lang/puy/releases/download/v${PUY_VERSION}/install.sh" | sh
+          echo "$HOME/.puy/bin" >> "$GITHUB_PATH"
+      - name: Install Puy
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm "https://github.com/puy-lang/puy/releases/download/v$env:PUY_VERSION/install.ps1" | iex
+          "$HOME/.puy/bin" >> $env:GITHUB_PATH
+      - name: Install git 2.43
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          version="$(apt-cache madison git | awk '$3 ~ /^1:2\.43\./ { print $3; exit }')"
+          test -n "$version"
+          sudo apt-get install -y --allow-downgrades "git=$version" "git-man=$version"
+      # The tests expect git 2.43 on every system
+      - name: Install git 2.43
+        if: runner.os == 'Windows'
+        run: |
+          curl -fsSL -o portable.exe https://github.com/git-for-windows/git/releases/download/v2.43.0.windows.1/PortableGit-2.43.0-64-bit.7z.exe
+          ./portable.exe -y -o"$(cygpath -w "$RUNNER_TEMP/git243")" > /dev/null
+          rm portable.exe
+          cygpath -w "$RUNNER_TEMP/git243/cmd" >> "$GITHUB_PATH"
+          # The usual directory has a short name (RUNNER~1), which git spells out
+          mkdir -p /d/t
+          echo 'TEMP=D:\t' >> "$GITHUB_ENV"
+          echo 'TMP=D:\t' >> "$GITHUB_ENV"
+      - name: Install PCRE for git
+        if: runner.os == 'macOS'
+        run: brew list pcre2 > /dev/null 2>&1 || brew install pcre2
+      - name: Restore git 2.43
+        if: runner.os == 'macOS'
+        id: git-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/git243
+          key: git-2.43.0-pcre-${{ matrix.runner }}
+      - name: Build git 2.43
+        if: runner.os == 'macOS' && steps.git-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.0.tar.gz | tar xz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/git-2.43.0"
+          make -j4 prefix="$HOME/git243" NO_GETTEXT=1 NO_TCLTK=1 NO_PYTHON=1 NO_EXPAT=1 NO_FINK=1 NO_DARWIN_PORTS=1 USE_LIBPCRE=1 LIBPCREDIR="$(brew --prefix pcre2)" all > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          make prefix="$HOME/git243" NO_GETTEXT=1 NO_TCLTK=1 NO_PYTHON=1 NO_EXPAT=1 NO_FINK=1 NO_DARWIN_PORTS=1 USE_LIBPCRE=1 LIBPCREDIR="$(brew --prefix pcre2)" install > /dev/null 2>&1
+      - name: Use git 2.43
+        if: runner.os == 'macOS'
+        run: echo "$HOME/git243/bin" >> "$GITHUB_PATH"
+      - run: puy fmt --check
+      - run: puy build
+      - name: Test
+        run: |
+          # The shell of Windows puts its own git first
+          if [ -d "$RUNNER_TEMP/git243/cmd" ]; then
+            export PATH="$(cygpath "$RUNNER_TEMP/git243/cmd"):$PATH"
+          fi
+          git --version
+          puy test --timeout 300

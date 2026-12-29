@@ -6,6 +6,7 @@ interface
 
 uses
   Pit.Base,
+  Pit.Index,
   Pit.Repo,
   System.Generics.Collections;
 
@@ -25,6 +26,8 @@ type
     FRepo: TRepo;
     FGlobal: TArray<TIgnoreRule>;
     FByDirectory: TDictionary<string, TArray<TIgnoreRule>>;
+    // For the files outside of a sparse checkout, when they are needed
+    FIndex: TIndex;
     function RulesOf(const Directory: string): TArray<TIgnoreRule>;
   public
     constructor Create(const ARepo: TRepo);
@@ -41,6 +44,7 @@ implementation
 
 uses
   Pit.Files,
+  Pit.Platform,
   Pit.Wild,
   System.SysUtils;
 
@@ -102,11 +106,11 @@ begin
   begin
     Path := EnvVar('XDG_CONFIG_HOME');
     if Path = '' then
-      Path := JoinPath(EnvVar('HOME'), '.config');
+      Path := JoinPath(HomeDirectory, '.config');
     Path := Path + '/git/ignore';
   end
-  else if Path.StartsWith('~/') then
-    Path := JoinPath(EnvVar('HOME'), Path.Substring(2));
+  else
+    Path := ExpandHome(Path);
   var Files: TArray<string> := [Path, ARepo.GitPath('info/exclude')];
   // The later one has the higher precedence
   for var Name in Files do
@@ -128,7 +132,15 @@ begin
   var Path := FRepo.FullPath(JoinPath(Directory, '.gitignore'));
   // A link is not followed
   if FileExists(Path, False) and (StateOf(Path).Kind = TFileKind.fkFile) then
-    Result := ParseIgnoreRules(ReadText(Path));
+    Result := ParseIgnoreRules(ReadText(Path))
+  else if FRepo.Config.GetBool('core.sparsecheckout', False) then
+  begin
+    if FIndex = nil then
+      FIndex := TIndex.Create(FRepo.IndexPath, FRepo.WorkTree);
+    var Entry: TIndexEntry;
+    if FIndex.TryGet(JoinPath(Directory, '.gitignore'), Entry) and Entry.SkipWorktree then
+      Result := ParseIgnoreRules(TextOf(FRepo.Objects.ReadBlob(Entry.Id)));
+  end;
   FByDirectory.Add(Directory, Result);
 end;
 

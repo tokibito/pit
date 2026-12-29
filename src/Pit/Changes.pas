@@ -19,19 +19,27 @@ type
   end;
 
   TChange = record
-    // A, D, M, T, R or U
+    // A, D, M, T, R, C or U
     Status: Char;
     Path: string;
-    // Of a rename
+    // Of a rename or a copy
     OldPath: string;
     OldMode, NewMode: Integer;
     OldId, NewId: TOid;
-    // Percent of a rename
+    // Percent of a rename. A change (`M`) with a score is a file that was written anew
     Score: Integer;
+    // The contents were compared, so that NewId is the one of a file in the work tree
+    IsKnown: Boolean;
+    function IsRewrite: Boolean;
+    // Of a submodule in the work tree: a sum of the constants below
+    Dirt: Integer;
   end;
 
 const
   DefaultRenameScore = 50;
+  DirtCommits = 1;
+  DirtModified = 2;
+  DirtUntracked = 4;
 
 // The files of a tree in the order of the index
 function FlattenTree(const Objects: TObjectStore; const Tree: TOid): TArray<TFileEntry>;
@@ -60,15 +68,32 @@ type
 
 // Joins deleted and added files that are alike to renames. Empty files count only when
 // RenameEmpty is set. Only the sources Relevant accepts are compared by contents; files that are
-// exactly the same are always found.
+// exactly the same are always found. Submodules are only joined when they have the same commit.
 function DetectRenames(
   const Objects: TObjectStore;
   const Changes: TArray<TChange>;
   MinScore: Integer = DefaultRenameScore;
   RenameEmpty: Boolean = True;
   const Relevant: TSourceFilter = nil;
+  const ReadNew: TContentReader = nil;
+  WithSubmodules: Boolean = True
+): TArray<TChange>;
+
+// As DetectRenames, but files that are still there can also be a source of others (`C`). More are
+// sources besides those of the changes.
+function DetectCopies(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  const More: TArray<TFileEntry>;
+  MinScore: Integer;
   const ReadNew: TContentReader = nil
 ): TArray<TChange>;
+// In a partial clone, gets the contents of all the files in one go
+procedure PrefetchChanges(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  WithNew: Boolean
+);
 
 // M, or T when a file became a link or the other way round
 function StatusOf(OldMode, NewMode: Integer): Char;
@@ -76,8 +101,20 @@ function StatusOf(OldMode, NewMode: Integer): Char;
 // How much of the contents is the same, from 0 to MaxSimilarity
 function Similarity(const A, B: TBytes): Integer;
 
+// The bytes that were removed from the old and added to the new contents
+function DamageOf(const Old, New: TBytes): Int64;
+type
+  TExtent = record
+    Removed, Added: Int64;
+  end;
+// Both numbers
+function ExtentOf(const Old, New: TBytes): TExtent;
+
 const
   MaxSimilarity = 60000;
+
+// A score as `-M` takes it: `90%`, or `9`, the digits of a fraction
+function TryParseScore(const Text: string; out Score: Integer): Boolean;
 
 implementation
 
@@ -147,6 +184,25 @@ begin
   Result.NewId := NewId;
 end;
 
+procedure PrefetchChanges(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  WithNew: Boolean
+);
+begin
+  if Objects.Promisor = nil then
+    Exit;
+  var Ids := TVec<TOid>.Create;
+  for var Change in Changes do
+  begin
+    if (Change.OldMode <> 0) and (Change.OldMode <> ModeSubmodule) then
+      Ids.Add(Change.OldId);
+    if WithNew and (Change.NewMode <> 0) and (Change.NewMode <> ModeSubmodule) then
+      Ids.Add(Change.NewId);
+  end;
+  Objects.Prefetch(Ids.ToArray);
+end;
+
 function StatusOf(OldMode, NewMode: Integer): Char;
 begin
   Result := 'M';
@@ -195,6 +251,13 @@ begin
   while (I < Length(Old)) or (J < Length(New)) do
   begin
     var Order := 0;
+    if (I < Length(Old)) and (J < Length(New)) and (Old[I].Id = New[J].Id) and
+        (Old[I].Mode = New[J].Mode) and (Old[I].Name = New[J].Name) then
+    begin
+      Inc(I);
+      Inc(J);
+      Continue;
+    end;
     if I = Length(Old) then
       Order := 1
     else if J = Length(New) then
@@ -211,12 +274,6 @@ begin
         Order := -1
       else if X > Y then
         Order := 1;
-    end;
-    if (Order = 0) and (Old[I].Id = New[J].Id) and (Old[I].Mode = New[J].Mode) then
-    begin
-      Inc(I);
-      Inc(J);
-      Continue;
     end;
     if Assigned(Filter) then
     begin
@@ -345,9 +402,70 @@ function DiffTreeIndex(const Objects: TObjectStore; const Tree: TOid; const Inde
   TChange
 >;
 begin
+  // Only what is not known to be the same: directories whose cached tree is the one of Tree are
+  // left out on both sides
+  var Items := Index.Entries;
+  var At := 0;
+  var Old := TVec<TFileEntry>.Create;
+  var New := TVec<TFileEntry>.Create;
+  var AddNew: TProc :=
+      procedure
+      begin
+        var Item := Items[At];
+        Inc(At);
+        if (Item.Stage > 0) or Item.IntentToAdd then
+          Exit;
+        var Entry := Default(TFileEntry);
+        Entry.Path := Item.Path;
+        Entry.Mode := Item.Mode;
+        Entry.Id := Item.Id;
+        New.Add(Entry);
+      end;
+  var Compare: TProc<TCachedTree, TOid, string> := nil;
+  Compare :=
+      procedure(Node: TCachedTree; Id: TOid; Prefix: string)
+      begin
+        if (Node <> nil) and (Node.Count >= 0) and (Node.Id = Id) then
+        begin
+          Inc(At, Node.Count);
+          Exit;
+        end;
+        for var Entry in Objects.ReadTree(Id) do
+        begin
+          var Path := Prefix + Entry.Name;
+          if Entry.IsTree then
+            Path := Path + '/';
+          while (At < Length(Items)) and (Items[At].Path < Path) do
+            AddNew();
+          if Entry.IsTree then
+          begin
+            var Child: TCachedTree := nil;
+            if Node <> nil then
+              Child := Node.Find(Entry.Name);
+            Compare(Child, Entry.Id, Path);
+            Continue;
+          end;
+          if (At < Length(Items)) and (Items[At].Path = Path) and (Items[At].Stage = 0) and
+              (Items[At].Id = Entry.Id) and (Items[At].Mode = Entry.Mode) and
+              not Items[At].IntentToAdd then
+          begin
+            Inc(At);
+            Continue;
+          end;
+          var Item := Default(TFileEntry);
+          Item.Path := Path;
+          Item.Mode := Entry.Mode;
+          Item.Id := Entry.Id;
+          Old.Add(Item);
+        end;
+      end;
+  Compare(Index.Trees, Tree, '');
+  Compare := nil;
+  while At < Length(Items) do
+    AddNew();
   // Unmerged paths are not in the result: the caller shows them in its own way
   var Changes := TVec<TChange>.Create;
-  for var Change in DiffFiles(FlattenTree(Objects, Tree), IndexFiles(Index)) do
+  for var Change in DiffFiles(Old.ToArray, New.ToArray) do
     if not Index.IsUnmerged(Change.Path) then
       Changes.Add(Change);
   Result := Changes.ToArray;
@@ -382,12 +500,18 @@ begin
   // One character has to stand for one byte
   if Length(Text) <> Length(Data) then
     Text := ToLossless(Data, False);
+  var IsText := IndexOfByte(Data, 0, 0) < 0;
   var Lines := Text.Split([NewLine]);
   for var I := 0 to High(Lines) do
   begin
     var Line := Lines[I];
     if I < High(Lines) then
-      Line := Line + NewLine
+    begin
+      // The two characters of a line break count as one
+      if IsText and Line.EndsWith(#13) then
+        Line := Copy(Line, 1, Length(Line) - 1);
+      Line := Line + NewLine;
+    end
     else
       // git does not count what is left after the last full part
       Line := Copy(Line, 1, Length(Line) div ChunkSize * ChunkSize);
@@ -429,6 +553,33 @@ begin
   Result := CompareChunks(MakeChunks(A), MakeChunks(B));
 end;
 
+function TChange.IsRewrite: Boolean;
+begin
+  Result := (Status = 'M') and (Score > 0);
+end;
+
+function DamageOf(const Old, New: TBytes): Int64;
+begin
+  var Extent := ExtentOf(Old, New);
+  Result := Extent.Removed + Extent.Added;
+end;
+
+function ExtentOf(const Old, New: TBytes): TExtent;
+begin
+  var A := MakeChunks(Old);
+  var B := MakeChunks(New);
+  Result := Default(TExtent);
+  Result.Removed := Length(Old);
+  for var Pair in B.Bytes do
+  begin
+    var Other: Integer;
+    if not A.Bytes.TryGetValue(Pair.Key, Other) then
+      Other := 0;
+    Dec(Result.Removed, Min(Pair.Value, Other));
+    Inc(Result.Added, Max(Pair.Value - Other, 0));
+  end;
+end;
+
 type
   TPair = record
     Source, Target: Integer;
@@ -446,7 +597,8 @@ function DetectRenames(
   MinScore: Integer;
   RenameEmpty: Boolean;
   const Relevant: TSourceFilter;
-  const ReadNew: TContentReader
+  const ReadNew: TContentReader;
+  WithSubmodules: Boolean
 ): TArray<TChange>;
 begin
   var Sources := TVec<Integer>.Create;
@@ -454,10 +606,10 @@ begin
   var EmptyBlob := HashObject(TObjectKind.Blob, []);
   for var I := 0 to High(Changes) do
   begin
-    if (Changes[I].Status = 'D') and (Changes[I].OldMode <> ModeSubmodule) and
+    if (Changes[I].Status = 'D') and (WithSubmodules or (Changes[I].OldMode <> ModeSubmodule)) and
         (RenameEmpty or (Changes[I].OldId <> EmptyBlob)) then
       Sources.Add(I);
-    if (Changes[I].Status = 'A') and (Changes[I].NewMode <> ModeSubmodule) and
+    if (Changes[I].Status = 'A') and (WithSubmodules or (Changes[I].NewMode <> ModeSubmodule)) and
         (RenameEmpty or (Changes[I].NewId <> EmptyBlob)) then
       Targets.Add(I);
   end;
@@ -521,6 +673,18 @@ begin
 
   if MinScore < 100 then
   begin
+    var Doubtful: TArray<TChange> := [];
+    if Objects.Promisor <> nil then
+    begin
+      for var Source in Sources.ToArray do
+        if not Used[Source] then
+          Doubtful := Doubtful + [Changes[Source]];
+      if Length(Doubtful) > 0 then
+        for var Target in Targets.ToArray do
+          if SourceOf[Target] < 0 then
+            Doubtful := Doubtful + [Changes[Target]];
+    end;
+    PrefetchChanges(Objects, Doubtful, not Assigned(ReadNew));
     if Assigned(Relevant) then
     begin
       var Wanted := TVec<Integer>.Create;
@@ -544,6 +708,9 @@ begin
       var ScoreOf: TFunc<Integer, Integer, Integer> :=
           function(Source, Target: Integer): Integer
           begin
+            // These have no contents here
+            if Changes[Source].OldMode = ModeSubmodule then
+              Exit(0);
             var A := ChunksOf(Changes[Source].OldId);
             var B: TChunks;
             if Assigned(ReadNew) and not Cache.TryGetValue(Changes[Target].NewId, B) then
@@ -658,6 +825,160 @@ begin
     Joined.Add(Change);
   end;
   Result := Joined.ToArray;
+end;
+
+function DetectCopies(
+  const Objects: TObjectStore;
+  const Changes: TArray<TChange>;
+  const More: TArray<TFileEntry>;
+  MinScore: Integer;
+  const ReadNew: TContentReader
+): TArray<TChange>;
+type
+  TSource = record
+    Item: TFileEntry;
+    // The change that deletes it, or -1
+    Deleted: Integer;
+  end;
+begin
+  var Sources: TArray<TSource> := [];
+  var Known := THashSet<string>.Create;
+  try
+    for var I := 0 to High(Changes) do
+      if (Changes[I].OldMode <> 0) and (Changes[I].OldMode <> ModeSubmodule) and
+          (Changes[I].Status <> 'U') then
+      begin
+        var Source := Default(TSource);
+        Source.Item.Path := Changes[I].OldPath;
+        Source.Item.Mode := Changes[I].OldMode;
+        Source.Item.Id := Changes[I].OldId;
+        Source.Deleted := -1;
+        if Changes[I].Status = 'D' then
+          Source.Deleted := I;
+        Sources := Sources + [Source];
+        Known.Add(Source.Item.Path);
+      end;
+    for var Item in More do
+      if (Item.Mode <> ModeSubmodule) and Known.Add(Item.Path) then
+      begin
+        var Source := Default(TSource);
+        Source.Item := Item;
+        Source.Deleted := -1;
+        Sources := Sources + [Source];
+      end;
+  finally
+    Known.Free;
+  end;
+  var SourceOf: TArray<Integer>;
+  SetLength(SourceOf, Length(Changes));
+  var Scores: TArray<Integer>;
+  SetLength(Scores, Length(Changes));
+  var Limit := MinScore * MaxSimilarity div 100;
+  var Cache := TDictionary<TOid, TChunks>.Create;
+  try
+    for var T := 0 to High(Changes) do
+    begin
+      SourceOf[T] := -1;
+      if (Changes[T].Status <> 'A') or (Changes[T].NewMode = ModeSubmodule) then
+        Continue;
+      var IsNamed := False;
+      var Target: TChunks := nil;
+      for var IsExact := True downto False do
+      begin
+        if not IsExact and ((SourceOf[T] >= 0) or (MinScore >= 100)) then
+          Break;
+        for var S := 0 to High(Sources) do
+        begin
+          if (Sources[S].Item.Mode and $F000) <> (Changes[T].NewMode and $F000) then
+            Continue;
+          var Score := 0;
+          if IsExact then
+          begin
+            if Sources[S].Item.Id <> Changes[T].NewId then
+              Continue;
+            Score := MaxSimilarity;
+          end
+          else
+          begin
+            if Target = nil then
+              if Assigned(ReadNew) then
+                Target := MakeChunks(ReadNew(Changes[T]))
+              else
+                Target := MakeChunks(Objects.ReadBlob(Changes[T].NewId));
+            var Chunks: TChunks;
+            if not Cache.TryGetValue(Sources[S].Item.Id, Chunks) then
+            begin
+              Chunks := MakeChunks(Objects.ReadBlob(Sources[S].Item.Id));
+              Cache.Add(Sources[S].Item.Id, Chunks);
+            end;
+            Score := CompareChunks(Chunks, Target);
+            if Score < Limit then
+              Continue;
+          end;
+          var SameName := NameOf(Sources[S].Item.Path) = NameOf(Changes[T].Path);
+          if (SourceOf[T] < 0) or (Score > Scores[T]) or
+              (Score = Scores[T]) and SameName and not IsNamed then
+          begin
+            SourceOf[T] := S;
+            Scores[T] := Score;
+            IsNamed := SameName;
+          end;
+        end;
+      end;
+    end;
+  finally
+    Cache.Free;
+  end;
+  // A deleted file is renamed to the last of its copies
+  var Last: TArray<Integer>;
+  SetLength(Last, Length(Sources));
+  for var S := 0 to High(Last) do
+    Last[S] := -1;
+  for var T := 0 to High(Changes) do
+    if SourceOf[T] >= 0 then
+      Last[SourceOf[T]] := T;
+  var Gone: TArray<Boolean>;
+  SetLength(Gone, Length(Changes));
+  for var S := 0 to High(Sources) do
+    if (Last[S] >= 0) and (Sources[S].Deleted >= 0) then
+      Gone[Sources[S].Deleted] := True;
+  var Joined := TVec<TChange>.Create;
+  for var T := 0 to High(Changes) do
+  begin
+    if Gone[T] then
+      Continue;
+    var Change := Changes[T];
+    if SourceOf[T] >= 0 then
+    begin
+      var Source := Sources[SourceOf[T]];
+      Change.Status := 'C';
+      if (Source.Deleted >= 0) and (Last[SourceOf[T]] = T) then
+        Change.Status := 'R';
+      Change.OldPath := Source.Item.Path;
+      Change.OldMode := Source.Item.Mode;
+      Change.OldId := Source.Item.Id;
+      Change.Score := Integer(Int64(Scores[T]) * 100 div MaxSimilarity);
+    end;
+    Joined.Add(Change);
+  end;
+  Result := Joined.ToArray;
+end;
+
+function TryParseScore(const Text: string; out Score: Integer): Boolean;
+begin
+  Score := 0;
+  var Number: Integer;
+  if Text.EndsWith('%') then
+    Result := TryStrToInt(Text.Substring(0, Length(Text) - 1), Number)
+  else
+  begin
+    Result := (Length(Text) < 9) and TryStrToInt(Text, Number);
+    if Result and (Number > 0) then
+      Number := Round(100 * Double.Parse('0.' + Text));
+  end;
+  Result := Result and (Number >= 0);
+  if Result then
+    Score := Min(Number, 100);
 end;
 
 end.

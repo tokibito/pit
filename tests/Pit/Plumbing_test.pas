@@ -77,7 +77,7 @@ begin
   Pair.Ok('cat-file -p ' + Second);
   Pair.Ok('update-ref refs/heads/main ' + Second);
   Pair.Ok(
-    'update-ref -m reason refs/heads/other ' + First + ' 0000000000000000000000000000000000000000'
+    'update-ref -m reason refs/heads/other ' + First + ' ' + StringOfChar('0', Length(First))
   );
   Pair.Do_('update-ref refs/heads/other ' + Second + ' ' + Second);
   Pair.Ok('rev-parse HEAD HEAD^ HEAD~1 main other HEAD^{tree} HEAD:a/y/z :a0');
@@ -114,8 +114,8 @@ begin
   );
   // Damaged contents are an error and not other contents
   var Id := Box.Git('r', ['rev-parse', 'HEAD:a']).Text;
-  Box.Tool('chmod', 'r', ['u+w', '.git/objects/' + Copy(Id, 1, 2) + '/' + Copy(Id, 3, 38)]);
-  Box.WriteFile('r/.git/objects/' + Copy(Id, 1, 2) + '/' + Copy(Id, 3, 38), 'damaged');
+  Box.Tool('chmod', 'r', ['u+w', '.git/objects/' + Copy(Id, 1, 2) + '/' + Copy(Id, 3, 62)]);
+  Box.WriteFile('r/.git/objects/' + Copy(Id, 1, 2) + '/' + Copy(Id, 3, 62), 'damaged');
   Assert(Box.Pit('r', ['cat-file', '-p', Id]).Code <> 0);
 end;
 

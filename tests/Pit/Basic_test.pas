@@ -6,6 +6,7 @@ implementation
 
 uses
   Pit.Harness,
+  Pit.Platform,
   Puy.Testing,
   System.IOUtils,
   System.SysUtils;
@@ -526,7 +527,9 @@ begin
   Sleep(1100);
   Pair.Script('git status -s');
   Pair.Ok('add b');
-  Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
+  // Windows keeps no time that would tell, and git misses the change there too
+  if not IsWindows then
+    Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
 end;
 
 [Test]
@@ -565,7 +568,9 @@ begin
     git diff
     '''
   );
-  Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
+  // Windows keeps no time that would tell, and git misses the change there too
+  if not IsWindows then
+    Assert(Pair.Sandbox.Git('p', ['status', '-s']).Output.Contains(' M a'));
 end;
 
 [Test]
@@ -602,6 +607,9 @@ end;
 [Test]
 procedure NeedsNoOtherPrograms;
 begin
+  // There are no executable bits, and links need a privilege
+  if IsWindows then
+    Exit;
   var Box := TSandbox.Create;
   var Run: TProc<TArray<string>> :=
       procedure(Args: TArray<string>)
@@ -622,6 +630,33 @@ begin
   Assert('' = Box.Pit('r', ['status', '--porcelain']).Output);
   Assert(TFilePermission.fpOwnerExecute in TFile.GetPermissions(Box.PathOf('r/run.sh')));
   Assert('run.sh' = TFile.GetSymLinkTarget(Box.PathOf('r/link')));
+end;
+
+[Test]
+procedure RemovesWhatHasChangedItsKind;
+begin
+  TPair.Create.Script(
+    '''
+    write src 'a\n'
+    write k 'k\n'
+    git add .
+    git commit -m one
+    rm src
+    write src/n 'n\n'
+    git rm -- src
+    git status --short
+    git rm -f src k
+    git status --short
+    git rm -f k src
+    git status --short
+    git reset -q --hard
+    write new '1\n'
+    git add -N new
+    git rm new
+    git rm --cached new
+    git status --short
+    '''
+  );
 end;
 
 [Test]
