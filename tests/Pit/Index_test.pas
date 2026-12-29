@@ -191,7 +191,12 @@ begin
   var Same: TProc :=
       procedure
       begin
-        var Commands: TArray<string> := ['ls-files -s', 'status --short', 'diff --cached'];
+        // `status` of pit would write the index as a whole one when it refreshes it
+        var Commands: TArray<string> := [
+          'ls-files -s',
+          '--no-optional-locks status --short',
+          'diff --cached'
+        ];
         for var Line in Commands do
           SameText(
             Pair.Sandbox.Git('g', Line.Split([' '])).Output,

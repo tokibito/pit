@@ -49,6 +49,21 @@ const
     'Friday',
     'Saturday'
   );
+  ShortDays: array[0..6] of string = ('Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat');
+  ShortMonths: array[1..12] of string = (
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec'
+  );
   MonthNames: array[1..12] of string = (
     'January',
     'February',
@@ -92,6 +107,10 @@ begin
   Result := Result + PadNumber(Abs(Minutes) div 60, 2) + PadNumber(Abs(Minutes) mod 60, 2);
 end;
 
+var
+  // The answer of MomentOf before: commits next to each other are often of one day
+  LastMoment: TMoment;
+
 function MomentOf(const Seconds: Int64; const Zone: string): TMoment;
 begin
   Result := Default(TMoment);
@@ -103,15 +122,26 @@ begin
     Inc(Rest, 86400);
     Dec(Result.Days);
   end;
-  var Date: TDateTime := UnixDateDelta + Result.Days;
-  Result.Year := Date.Year;
-  Result.Month := Date.Month;
-  Result.Day := Date.Day;
+  // Year 0 is no answer yet
+  if (Result.Days = LastMoment.Days) and (LastMoment.Year > 0) then
+  begin
+    Result.Year := LastMoment.Year;
+    Result.Month := LastMoment.Month;
+    Result.Day := LastMoment.Day;
+  end
+  else
+  begin
+    var Date: TDateTime := UnixDateDelta + Result.Days;
+    Result.Year := Date.Year;
+    Result.Month := Date.Month;
+    Result.Day := Date.Day;
+  end;
   Result.Hour := Rest div 3600;
   Result.Minute := Rest div 60 mod 60;
   Result.Second := Rest mod 60;
   // 1970-01-01 was a Thursday
   Result.WeekDay := Integer((Result.Days mod 7 + 11) mod 7);
+  LastMoment := Result;
 end;
 
 function TMoment.DayOfYear: Integer;
@@ -216,7 +246,7 @@ end;
 
 function StandardText(const Moment: TMoment): string;
 begin
-  Result := Copy(DayNames[Moment.WeekDay], 1, 3) + ' ' + Copy(MonthNames[Moment.Month], 1, 3) +
+  Result := ShortDays[Moment.WeekDay] + ' ' + ShortMonths[Moment.Month] +
       ' ' + Moment.Day.ToString.PadLeft(2) + ' ' + Moment.Clock + ' ' + Moment.Year.ToString;
 end;
 
@@ -252,9 +282,9 @@ begin
     IsoWeek(Moment, Year, Week);
     var Part := '';
     case C of
-      'a': Part := Copy(DayNames[Moment.WeekDay], 1, 3);
+      'a': Part := ShortDays[Moment.WeekDay];
       'A': Part := DayNames[Moment.WeekDay];
-      'b', 'h': Part := Copy(MonthNames[Moment.Month], 1, 3);
+      'b', 'h': Part := ShortMonths[Moment.Month];
       'B': Part := MonthNames[Moment.Month];
       'c': Part := StandardText(Moment);
       'C': Part := PadNumber(Moment.Year div 100, 2);
@@ -307,10 +337,10 @@ begin
   var Now := CurrentSeconds;
   var NowZone := LocalZone(Now);
   var Today := MomentOf(Now, NowZone);
-  var Months := Copy(MonthNames[Moment.Month], 1, 3) + ' ' + Moment.Day.ToString;
+  var Months := ShortMonths[Moment.Month] + ' ' + Moment.Day.ToString;
   if Moment.Year <> Today.Year then
     Exit(Months + ' ' + Moment.Year.ToString);
-  var WeekDay := Copy(DayNames[Moment.WeekDay], 1, 3);
+  var WeekDay := ShortDays[Moment.WeekDay];
   var Clock := Moment.Clock.Substring(0, 5);
   if Moment.Month = Today.Month then
   begin
@@ -333,8 +363,10 @@ begin
   if Local then
     ShownZone := LocalZone(Seconds);
   var Moment := MomentOf(Seconds, ShownZone);
-  var Day := PadNumber(Moment.Year, 4) + '-' + PadNumber(Moment.Month, 2) + '-' +
-      PadNumber(Moment.Day, 2);
+  var Day := '';
+  if Style in [TDateStyle.Iso, TDateStyle.IsoStrict, TDateStyle.Short] then
+    Day := PadNumber(Moment.Year, 4) + '-' + PadNumber(Moment.Month, 2) + '-' +
+        PadNumber(Moment.Day, 2);
   case Style of
     TDateStyle.Iso: Result := Day + ' ' + Moment.Clock + ' ' + ShownZone;
     TDateStyle.IsoStrict:
@@ -346,8 +378,8 @@ begin
         Result := Result + ShownZone;
     end;
     TDateStyle.Rfc:
-      Result := Copy(DayNames[Moment.WeekDay], 1, 3) + ', ' + Moment.Day.ToString + ' ' +
-          Copy(MonthNames[Moment.Month], 1, 3) + ' ' + Moment.Year.ToString + ' ' + Moment.Clock +
+      Result := ShortDays[Moment.WeekDay] + ', ' + Moment.Day.ToString + ' ' +
+          ShortMonths[Moment.Month] + ' ' + Moment.Year.ToString + ' ' + Moment.Clock +
           ' ' +
           ShownZone;
     TDateStyle.Short: Result := Day;
@@ -357,8 +389,8 @@ begin
     TDateStyle.Human: Result := HumanText(Moment, Seconds, ShownZone);
     TDateStyle.Custom: Result := FormatCustom(Template, Moment, Seconds, ShownZone, Local);
   else
-    Result := Copy(DayNames[Moment.WeekDay], 1, 3) + ' ' +
-        Copy(MonthNames[Moment.Month], 1, 3) + ' ' + Moment.Day.ToString + ' ' + Moment.Clock +
+    Result := ShortDays[Moment.WeekDay] + ' ' +
+        ShortMonths[Moment.Month] + ' ' + Moment.Day.ToString + ' ' + Moment.Clock +
         ' ' + Moment.Year.ToString;
     if not Local then
       Result := Result + ' ' + ShownZone;
@@ -367,11 +399,9 @@ end;
 
 function TDateMode.ShowIdent(const Ident: string): string;
 begin
-  var Name: string;
-  var Email: string;
   var Seconds: Int64;
   var Zone: string;
-  SplitIdent(Ident, Name, Email, Seconds, Zone);
+  SplitTime(Ident, Seconds, Zone);
   Result := Show(Seconds, Zone);
 end;
 

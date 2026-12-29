@@ -404,8 +404,19 @@ begin
     Result := Copy(Text, 1, At - 1);
 end;
 
+var
+  TwoDigits: TArray<string>;
+
 function PadNumber(Value, Digits: Integer): string;
 begin
+  // Mostly a part of a time
+  if (Digits = 2) and (Value >= 0) and (Value < 100) then
+  begin
+    if TwoDigits = nil then
+      for var I := 0 to 99 do
+        TwoDigits := TwoDigits + [I.ToString.PadLeft(2, '0')];
+    Exit(TwoDigits[Value]);
+  end;
   Result := Value.ToString.PadLeft(Digits, '0');
 end;
 
@@ -583,7 +594,10 @@ function IndentText(const Text, Indent: string): string;
 begin
   if Text = '' then
     Exit('');
-  Result := Indent + Chomp(Text).Replace(NewLine, NewLine + Indent) + NewLine;
+  var Lines := Chomp(Text);
+  if Lines.Contains(NewLine) then
+    Lines := Lines.Replace(NewLine, NewLine + Indent);
+  Result := Indent + Lines + NewLine;
 end;
 
 end.

@@ -308,6 +308,8 @@ function TSandbox.Git(
 ): TRunResult;
 begin
   Result := RunProgram('git', Directory, Args, TEncoding.UTF8.GetBytes(Input));
+  // The version at the end of a mail
+  Result.Output := Result.Output.Replace('2.43.0.windows.1', '2.43.0');
 end;
 
 function TSandbox.Pit(

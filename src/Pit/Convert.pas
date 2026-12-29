@@ -58,6 +58,9 @@ type
     FIndex: TIndex;
     FAutoCrlf: string;
     FEol: string;
+    // What Resolve says for a path without attributes
+    FPlain: TConversion;
+    FHasPlain: Boolean;
     FProcesses: TDictionary<string, TFilterProcess>;
     function Resolve(const Attributes: TAttributes; const Path: string): TConversion;
     function Setting(const Filter, Name: string): string;
@@ -347,6 +350,10 @@ end;
 
 function TConverter.Resolve(const Attributes: TAttributes; const Path: string): TConversion;
 begin
+  // Without attributes it is always the same
+  var IsPlain := Length(Attributes.All(Path)) = 0;
+  if IsPlain and FHasPlain then
+    Exit(FPlain);
   Result := Default(TConversion);
   var Items := Attributes.Find(
     Path,
@@ -397,6 +404,11 @@ begin
     TAttributeState.HasValue:
       if CharsetOf(Items[5].Value) <> TCharset.Utf8 then
         Result.Encoding := Items[5].Value;
+  end;
+  if IsPlain then
+  begin
+    FPlain := Result;
+    FHasPlain := True;
   end;
 end;
 

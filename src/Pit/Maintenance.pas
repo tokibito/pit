@@ -129,9 +129,15 @@ begin
       if Info.IsCurrent then
         IndexPath := Repo.IndexPath;
       if IsFile(IndexPath) then
-        for var Entry in TIndex.Create(IndexPath, '').Entries do
+      begin
+        var Index := TIndex.Create(IndexPath, '');
+        for var Entry in Index.Entries do
           if Entry.Mode <> ModeSubmodule then
             Add(Entry.Id);
+        // The next commit uses the trees that the index remembers without looking for them
+        for var Id in Index.Trees.AllIds do
+          Add(Id);
+      end;
     end;
   finally
     Seen.Free;
@@ -758,13 +764,18 @@ begin
                   if not Id.IsZero then
                     AddRoot(Id, Info.RefName(Name));
       end;
-      if IsFile(IndexPath) then
-        for var Entry in TIndex.Create(IndexPath, '').Entries do
-          if (Entry.Mode <> ModeSubmodule) and not Entry.IntentToAdd then
-            if FKinds.ContainsKey(Entry.Id) then
-              Pending.Add(Entry.Id)
-            else if not IsPromised(Entry.Id) then
-              Missing.Add(Entry.Id);
+      if not IsFile(IndexPath) then
+        Continue;
+      var Index := TIndex.Create(IndexPath, '');
+      for var Id in Index.Trees.AllIds do
+        if FKinds.ContainsKey(Id) then
+          Pending.Add(Id);
+      for var Entry in Index.Entries do
+        if (Entry.Mode <> ModeSubmodule) and not Entry.IntentToAdd then
+          if FKinds.ContainsKey(Entry.Id) then
+            Pending.Add(Entry.Id)
+          else if not IsPromised(Entry.Id) then
+            Missing.Add(Entry.Id);
     end;
     while Pending.Count > 0 do
     begin

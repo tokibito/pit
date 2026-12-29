@@ -41,6 +41,9 @@ type
     // nil without --graph
     FGraph: TGraph;
     FAbbrevSize: Integer;
+    FShortens: Boolean;
+    // Only names are shown
+    FIsBare: Boolean;
     // Also lists trees and files
     FObjects: Boolean;
     // The hidden commits next to the others, whose contents the reader of the list knows
@@ -76,14 +79,14 @@ begin
     FObjects := FObjects or FArgs.Has(Name);
   FInput := TRevInput.Create(FRepo, FArgs, FObjects);
   FSpec := TPathSpec.Create(FRepo, FInput.Paths);
+  case FArgs.LastOf('abbrev-commit oneline no-abbrev-commit') of
+    'abbrev-commit', 'oneline': FShortens := True;
+  end;
 end;
 
 function TRevLister.IdText(const Id: TOid): string;
 begin
-  if FArgs.LastOf('abbrev-commit oneline no-abbrev-commit').Replace('no-', '') <>
-      FArgs.LastOf('abbrev-commit oneline no-abbrev-commit') then
-    Exit(Id.ToHex);
-  if not FArgs.Has('abbrev-commit') and not FArgs.Has('oneline') then
+  if not FShortens then
     Exit(Id.ToHex);
   if FAbbrevSize > 0 then
     Result := FRepo.Objects.Abbreviate(Id, FAbbrevSize)
@@ -139,6 +142,11 @@ end;
 
 procedure TRevLister.ShowOne(const Item: TRevItem);
 begin
+  if FIsBare and not Item.IsBoundary then
+  begin
+    EmitLine(IdText(Item.Commit.Id));
+    Exit;
+  end;
   var Text := TextOfItem(Item);
   if FGraph = nil then
   begin
@@ -330,10 +338,11 @@ begin
   var Lines := TVec<string>.Create;
   var Seen := THashSet<TOid>.Create;
   try
+    var HidesNames := FArgs.Has('no-object-names');
     var Add: TProc<TOid, string> :=
         procedure(Id: TOid; Path: string)
         begin
-          if FArgs.Has('no-object-names') then
+          if HidesNames then
             Lines.Add(Id.ToHex)
           else
             Lines.Add(Id.ToHex + ' ' + Path);
@@ -458,13 +467,33 @@ begin
   if FArgs.LastOf('oneline pretty format') <> '' then
     FFormat := FormatFrom(FRepo, FArgs, Options);
 
+  FIsBare := (FGraph = nil) and (FFormat = nil);
+  var Extras: TArray<string> := [
+    'timestamp',
+    'parents',
+    'children',
+    'header',
+    'left-right',
+    'cherry-mark',
+    'cherry'
+  ];
+  for var Name in Extras do
+    FIsBare := FIsBare and not FArgs.Has(Name);
+
   // Everything else needs all commits first
   var IsPlain := not Bisects and not FObjects and not FArgs.Has('count') and
       not FArgs.Has('disk-usage') and not FArgs.Has('quiet');
   var Found := TVec<TRevItem>.Create;
   FEdges := TVec<TOid>.Create;
   FPassed := TVec<TOid>.Create;
-  if FObjects then
+  // Only the number of the commits
+  var OnlyCounts := FArgs.Has('count') and not Bisects and not FObjects and
+      not FArgs.Has('disk-usage') and not FArgs.Has('left-right') and
+      not FArgs.Has('cherry-mark') and
+      not FArgs.Has('cherry');
+  var Number := 0;
+  // Without hidden commits there is no edge
+  if FObjects and (Length(Walk.Hidden) > 0) then
     Walk.OnEdge :=
         procedure(Id: TOid; Passed: Boolean)
         begin
@@ -479,7 +508,9 @@ begin
     function(Item: TRevItem): Boolean
     begin
       Result := True;
-      if IsPlain then
+      if OnlyCounts then
+        Inc(Number)
+      else if IsPlain then
         ShowOne(Item)
       else
         Found.Add(Item);
@@ -487,6 +518,11 @@ begin
   );
   if IsPlain then
     Exit;
+  if OnlyCounts then
+  begin
+    EmitLine(Number.ToString);
+    Exit;
+  end;
   var Commits: TArray<TCommit> := [];
   SetLength(Commits, Found.Count);
   for var I := 0 to Found.Count - 1 do
@@ -498,14 +534,16 @@ begin
   end;
   var Counts: TArray<Integer> := [];
   var Objects: TArray<string> := [];
-  if FObjects then
+  if FObjects and FArgs.Has('in-commit-order') then
     Objects := ObjectsOf(
       Commits,
       procedure(Count: Integer)
       begin
         Counts := Counts + [Count];
       end
-    );
+    )
+  else if FObjects then
+    Objects := ObjectsOf(Commits, nil);
   if FArgs.Has('disk-usage') then
   begin
     var Total: Int64 := 0;

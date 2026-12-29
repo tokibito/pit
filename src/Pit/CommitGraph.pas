@@ -59,6 +59,8 @@ type
     function TreeAt(Position: Integer): TOid;
     function TimeAt(Position: Integer): Int64;
     function ParentsAt(Position: Integer): TArray<Integer>;
+    // The only parent, -1 when there is none, or -2 when there are more
+    function OnlyParentAt(Position: Integer): Integer;
     // All of these at once, which is faster
     procedure LoadAt(
       Position: Integer;
@@ -335,6 +337,20 @@ begin
   Result := Integer(Layer.Cell(Position, OidSize div 4 + 2) shr 2);
 end;
 
+function TCommitGraph.OnlyParentAt(Position: Integer): Integer;
+begin
+  var Layer := LayerOf(Position);
+  var At: Integer;
+  var Row := Layer.RowOf(Position, At);
+  Inc(At, OidSize shr 2);
+  if Row[At + 1] <> NoParent then
+    Result := -2
+  else if Row[At] = NoParent then
+    Result := -1
+  else
+    Result := Integer(Row[At]);
+end;
+
 function TCommitGraph.ParentsAt(Position: Integer): TArray<Integer>;
 begin
   var Layer := LayerOf(Position);
@@ -411,10 +427,16 @@ begin
   Tree := TOid.FromWords(Row, At);
   Inc(At, OidSize shr 2 + 2);
   Time := Int64(Row[At] and 3) shl 32 or Int64(Row[At + 1]);
-  if FHasDates then
-    Generation := GenerationAt(Whole)
-  else
+  if not FHasDates then
+  begin
     Generation := Int64(Row[At] shr 2);
+    Exit;
+  end;
+  var Offset := BE32(Layer.Data, Layer.FGenerations + 4 * Position);
+  if Offset < $80000000 then
+    Generation := Time + Int64(Offset)
+  else
+    Generation := GenerationAt(Whole);
 end;
 
 { Loading }

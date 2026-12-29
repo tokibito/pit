@@ -45,7 +45,7 @@ begin
     git archive v1 nothing
     git archive --mtime='2001-01-01 00:00:00 +0000' v1^{tree}
     git archive --add-virtual-file=x/y:text --prefix=r/ --add-file=a v1 a
-    git archive HEAD:sub
+    git archive --mtime='2001-01-01 00:00:00 +0000' HEAD:sub
     git -c tar.umask=077 archive HEAD
     git archive --format=zip -0 HEAD
     git archive -l

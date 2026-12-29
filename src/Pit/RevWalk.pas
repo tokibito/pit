@@ -17,8 +17,6 @@ type
   TRevItem = class(TRefObject)
   public
     Commit: TCommit;
-    // As the history has them after it was simplified
-    Parents: TArray<TOid>;
     // Those that also are in the graph
     Drawn: TArray<TOid>;
     Children: TArray<TOid>;
@@ -30,6 +28,10 @@ type
     // The name of the reference it was reached from
     Source: string;
   private
+    FParents: TArray<TOid>;
+    // They are the ones of the commit, which are only looked up when they are asked for
+    FIsPlain: Boolean;
+    FFirstOnly: Boolean;
     // As they count for the order
     FOrderParents: TArray<TOid>;
     // Does not change the paths
@@ -43,6 +45,11 @@ type
     FOldParents: TArray<TOid>;
     // On the way to one of the commits that are left out
     FOnPath: Boolean;
+    function GetParents: TArray<TOid>;
+    procedure SetParents(const Value: TArray<TOid>);
+  public
+    // As the history has them after it was simplified
+    property Parents: TArray<TOid> read GetParents write SetParents;
   end;
 
   TWalkTip = record
@@ -122,6 +129,24 @@ uses
   Pit.CommitPatch,
   Pit.History,
   Pit.Pack;
+
+function TRevItem.GetParents: TArray<TOid>;
+begin
+  if FIsPlain then
+  begin
+    FIsPlain := False;
+    FParents := Commit.Parents;
+    if FFirstOnly and (Length(FParents) > 1) then
+      FParents := [FParents[0]];
+  end;
+  Result := FParents;
+end;
+
+procedure TRevItem.SetParents(const Value: TArray<TOid>);
+begin
+  FIsPlain := False;
+  FParents := Value;
+end;
 
 class function TRevOptions.Default: TRevOptions;
 begin
@@ -260,6 +285,8 @@ type
     FFound: TVec<TRevItem>;
     // The commits do not all count, and the history is made simpler
     FLimits: Boolean;
+    // Nothing asks for a part of the commits only
+    FTakesAll: Boolean;
     // Tells quickly that a commit is like its first parent, or nil
     FUnchanged: TFunc<TCommit, Boolean>;
     FSkipped: Integer;
@@ -328,6 +355,10 @@ begin
     FOptions.LeftOnly := False;
     FOptions.RightOnly := False;
   end;
+  FTakesAll := not FLimits and (FOptions.MinParents <= 0) and (FOptions.MaxParents = MaxInt) and
+      (FOptions.Since = Low(Int64)) and (FOptions.Until_ = High(Int64)) and
+      not FOptions.LeftOnly and not FOptions.RightOnly and not FOptions.CherryPick and
+      not Assigned(FOptions.Filter);
 end;
 
 destructor TWalker.Destroy;
@@ -365,6 +396,8 @@ end;
 // Hidden commits only count for a merge when they were named
 function TWalker.Counts(const Parent: TOid): Boolean;
 begin
+  if FHidden.Count = 0 then
+    Exit(True);
   // With the full history the merges are looked at again in the end
   var Known := FKnown;
   if FOptions.FullHistory then
@@ -375,6 +408,8 @@ end;
 // The parents that make a commit a merge when parents are rewritten
 function TWalker.CountedParents(const Item: TRevItem): TArray<TOid>;
 begin
+  if FHidden.Count = 0 then
+    Exit(Before(Item));
   Result := [];
   for var Parent in Before(Item) do
     if not FHidden.Contains(Parent) or TArray.Contains<TOid>(FOptions.Hidden, Parent) then
@@ -428,9 +463,10 @@ begin
     if FOptions.ShowPulls and (I > 0) and (Same = 1) then
       Item.FIsKept := True;
   end;
-  var HasCounted := False;
-  for var Parent in Commit.Parents do
-    HasCounted := HasCounted or Counts(Parent);
+  var HasCounted := FHidden.Count = 0;
+  if not HasCounted then
+    for var Parent in Commit.Parents do
+      HasCounted := HasCounted or Counts(Parent);
   if HasCounted then
     Item.FSame := not Changes
   else
@@ -445,9 +481,12 @@ begin
   var Commit := Item.Commit;
   var Pull := Item.FIsKept;
   Item.FIsKept := False;
-  if (Length(Commit.Parents) < FOptions.MinParents) or
-      (Length(Commit.Parents) > FOptions.MaxParents) then
-    Exit(False);
+  if (FOptions.MinParents > 0) or (FOptions.MaxParents < MaxInt) then
+  begin
+    var Count := Commit.ParentCount;
+    if (Count < FOptions.MinParents) or (Count > FOptions.MaxParents) then
+      Exit(False);
+  end;
   if (Commit.Time < FOptions.Since) or (Commit.Time > FOptions.Until_) then
     Exit(False);
   if FOptions.LeftOnly and not Item.IsLeft or FOptions.RightOnly and Item.IsLeft then
@@ -516,16 +555,15 @@ begin
     Items[Commit.Number] := nil;
     if not FOptions.SinceFilters and (Commit.Time < FOptions.Since) then
       Continue;
-    Item.Parents := Commit.Parents;
-    if FOptions.FirstParent and (Length(Item.Parents) > 1) then
-      SetLength(Item.Parents, 1);
+    Item.FIsPlain := True;
+    Item.FFirstOnly := FOptions.FirstParent;
     for var Parent in FRepo.Objects.ReadParents(Commit) do
     begin
       Add(Parent, Item.IsLeft, Item.Source);
       if FOptions.FirstParent then
         Break;
     end;
-    if IsWanted(Item) and not Show(Item) then
+    if (FTakesAll or IsWanted(Item)) and not Show(Item) then
       Exit;
   end;
 end;

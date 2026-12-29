@@ -40,6 +40,7 @@ type
 implementation
 
 uses
+  Pit.Platform,
   System.Generics.Collections,
   System.SysUtils;
 
@@ -338,11 +339,23 @@ begin
   );
 end;
 
+function WithoutColors(const Text: string): string;
+begin
+  var Parts := Text.Split([#27'[']);
+  Result := Parts[0];
+  for var I := 1 to High(Parts) do
+    Result := Result + Parts[I].Substring(Parts[I].IndexOf('m') + 1);
+end;
+
 procedure TReader.Check(const Lines: string);
 begin
   for var Source in Lines.Split([#10]) do
   begin
     var Line := Source.Trim;
+    // Which of two names of equal age git takes depends on `qsort`, and only that of macOS
+    // changes the order of equal items
+    if IsMacOS then
+      Line := Line.Replace('name-rev main~1', 'name-rev --refs=refs/heads/main main~1');
     if (Line = '') or Line.StartsWith('#') then
       Continue;
     var Args: TArray<string> := [];
@@ -363,7 +376,10 @@ begin
     for var Arg in Args do
       if Arg <> '' then
         Used := Used + [Arg];
+    // git can color the line of an octopus merge although it was not asked for colors
     var Expected := FSandbox.Git(FFolder, Used);
+    if Line.Contains('--graph') and not Line.Contains('color') then
+      Expected.Output := WithoutColors(Expected.Output);
     var Actual := FSandbox.Pit(FFolder, Used);
     if (Expected.Output <> Actual.Output) or (Expected.Code <> Actual.Code) then
       raise EMismatch.Create(Line + #10 + Difference(Expected, Actual));

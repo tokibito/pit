@@ -84,7 +84,8 @@ begin
         'write inc2 ''[i]\n\tv = branch\n'''#10 +
         'git config i.v'#10 + 'git symbolic-ref HEAD refs/heads/xy'#10 + 'git config i.v'#10 +
         'git -c i.v=line config i.v'#10 + 'git config alias.v ''config i.v'''#10 + 'git v'#10 +
-        'git config alias.s ''!echo $1; pwd #'''#10 + 'git s one'#10 + 'git config alias.l l'#10 +
+        'git config alias.s ''!echo $1; cat .git/HEAD #'''#10 + 'git s one'#10 +
+        'git config alias.l l'#10 +
         'git l'#10 + 'git nosuchcommand'
   );
 end;
