@@ -24,6 +24,7 @@ jobs:
           # 24.04 has git 2.43, which the tests expect
           - { runner: ubuntu-24.04, target: linux-x64 }
           - { runner: macos-15-intel, target: macos-x64 }
+          - { runner: macos-15, target: macos-arm64 }
           - { runner: windows-2025, target: windows-x64 }
     defaults:
       run:
